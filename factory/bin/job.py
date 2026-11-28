@@ -4418,6 +4418,18 @@ def finish_merge_failure(job, facts):
         print(f"{job['id']}: needs-human: {decision.reason.splitlines()[0]}")
 
 
+def cmd_gate_preflight(job, round_number):
+    require(job["stage"] == "gate" and str(job["round"]) == round_number,
+            f"{job['id']} moved on from gate round {round_number}; see `job next {job['id']}`")
+    if conflict := base_preflight(job):
+        build = job_dir(job["id"]) / "build.md"
+        if build.is_file():
+            shutil.copyfile(build, round_dir(job) / build.name)
+        print(f"GATE: CONFLICT ({job['id']} round {job['round']})")
+        finish_merge_failure(job, conflict)
+        sys.exit(3)
+
+
 def cmd_merge(job):
     warn_dirty_protected_paths(jbase(job))
     sync(job)
@@ -5852,7 +5864,11 @@ def main(argv):
             return
         if cmd != "claim":
             refresh_claim()
-        if cmd == "queue":
+        if cmd == "_gate-preflight" and len(args) == 2:
+            job_id, round_number = args
+            require(Path(job_id).name == job_id and job_id not in {"", ".", ".."}, "invalid job ID")
+            cmd_gate_preflight(load(job_id), round_number)
+        elif cmd == "queue":
             cmd_queue(args)
         elif cmd == "claim":
             cmd_claim(list(args))
@@ -5881,14 +5897,6 @@ def main(argv):
                 job = apply_transition(job, decision)
                 if ci and ci.startswith("CI: FAIL\n"):
                     print(f"{job['id']}: {decision.reason}")
-            elif args[1] == "gate":
-                decision = transition_decision(job, "gate")
-                require(decision.action == "advance", decision.reason)
-                conflict = base_preflight(job)
-                job = apply_transition(job, decision)
-                if conflict:
-                    shutil.copyfile(job_dir(job["id"]) / "build.md", round_dir(job) / "build.md")
-                    return finish_merge_failure(job, conflict)
             else:
                 job = advance(job, args[1])
             save(sync(job))

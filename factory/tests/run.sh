@@ -392,7 +392,7 @@ gh_pr_set() {  # gh_pr_set <python statement on pr>: edit the fake's pr.json
   python3 -c "import json; p='$GH/pr.json'; pr=json.load(open(p)); $1; json.dump(pr, open(p, 'w'))"
 }
 
-gh_ready_build() {  # gh_ready_build <issue> [<file> <content>...]: READY build on GitHub, PR pushed
+gh_to_gate() {  # gh_to_gate <issue> [<file> <content>...]: create .. gate on GitHub, PR pushed
   local id; id=$(J create "$1") || return 1; shift  # the build commits y.txt, or the files given
   intake "$id" "${GH_TEST_RISK:-low}" "${GH_TEST_SURFACES:-none}"
   factory/bin/route "$id" >/dev/null && J advance "$id" spec >/dev/null || return 1
@@ -401,13 +401,7 @@ gh_ready_build() {  # gh_ready_build <issue> [<file> <content>...]: READY build 
   while (( $# )); do mkdir -p ".worktrees/$id/$(dirname "$1")"; build_commit "$id" "$1" "$2"; shift 2; done
   (cd ".worktrees/$id" && git push -q -u origin "factory/$id" 2>/dev/null &&
    gh pr create --draft --base master --head "factory/$id" --title "feat: t" --body b >/dev/null) || return 1
-  ready "$id" || return 1
-  echo "$id"
-}
-
-gh_to_gate() {  # gh_to_gate <issue> [<file> <content>...]: create .. gate on GitHub, PR pushed
-  local id; id=$(gh_ready_build "$@") || return 1
-  J advance "$id" gate >/dev/null || return 1
+  ready "$id"; J advance "$id" gate >/dev/null || return 1
   echo "$id"
 }
 
@@ -662,16 +656,17 @@ t_approval_preflight_returns_conflict_before_human() {
 
 t_gate_preflight_returns_conflict_before_checks() {
   new_gh_repo gate-conflict; gh_issue 1 One; set_config max_rounds 1
-  local id rd round out wt head
-  id=$(gh_ready_build 1 x.txt job) || return 1
+  local id rd round out wt head rc
+  id=$(gh_to_gate 1 x.txt job) || return 1
   wt=".worktrees/$id"
   gh_pr_set "pr['mergeable'] = 'CONFLICTING'"
   for round in 1 2 3; do
     rd="factory/jobs/$id/round-$round"
     "$GH/land" x.txt "base $round" >/dev/null || return 1
     head=$(git -C "$wt" rev-parse HEAD)
-    out=$(J advance "$id" gate) || return 1
-    [[ ! -e "$rd/checks.md" && ! -s "$GATES_LOG" && ! -e "$rd/review-code.md" ]] &&
+    out=$(factory/bin/gate "$id"); rc=$?
+    [[ $rc == 3 && ! -e "$rd/checks.md" && ! -s "$GATES_LOG" && ! -e "$rd/review-code.md" ]] &&
+    check "gate reports a conflict" "$out" "GATE: CONFLICT" &&
     [[ $(head -1 "$rd/ci.md") == 'CI: CONFLICT' ]] &&
     check "CI identifies the rejected head" "$(cat "$rd/ci.md")" "COMMIT: $head" &&
     check "the unreviewed round creates no review evidence" "$(field "$id" "d.get('carry')")" "None" || return 1
@@ -686,7 +681,7 @@ t_gate_preflight_returns_conflict_before_checks() {
     check "next points to the base conflict" "$(J next "$id")" "merge-back.md" || return 1
     (cd "$wt" && { git merge --no-edit origin/master >/dev/null; [[ $? == 1 ]]; } &&
       git checkout -q --ours x.txt && git add x.txt && git commit -q --no-edit && git push -q) || return 1
-    ready "$id" || return 1
+    ready "$id" && J advance "$id" gate >/dev/null || return 1
   done
 }
 
