@@ -392,7 +392,7 @@ gh_pr_set() {  # gh_pr_set <python statement on pr>: edit the fake's pr.json
   python3 -c "import json; p='$GH/pr.json'; pr=json.load(open(p)); $1; json.dump(pr, open(p, 'w'))"
 }
 
-gh_to_gate() {  # gh_to_gate <issue> [<file> <content>...]: create .. gate on GitHub, PR pushed
+gh_ready_build() {  # gh_ready_build <issue> [<file> <content>...]: READY build on GitHub, PR pushed
   local id; id=$(J create "$1") || return 1; shift  # the build commits y.txt, or the files given
   intake "$id" "${GH_TEST_RISK:-low}" "${GH_TEST_SURFACES:-none}"
   factory/bin/route "$id" >/dev/null && J advance "$id" spec >/dev/null || return 1
@@ -401,7 +401,13 @@ gh_to_gate() {  # gh_to_gate <issue> [<file> <content>...]: create .. gate on Gi
   while (( $# )); do mkdir -p ".worktrees/$id/$(dirname "$1")"; build_commit "$id" "$1" "$2"; shift 2; done
   (cd ".worktrees/$id" && git push -q -u origin "factory/$id" 2>/dev/null &&
    gh pr create --draft --base master --head "factory/$id" --title "feat: t" --body b >/dev/null) || return 1
-  ready "$id"; J advance "$id" gate >/dev/null || return 1
+  ready "$id" || return 1
+  echo "$id"
+}
+
+gh_to_gate() {  # gh_to_gate <issue> [<file> <content>...]: create .. gate on GitHub, PR pushed
+  local id; id=$(gh_ready_build "$@") || return 1
+  J advance "$id" gate >/dev/null || return 1
   echo "$id"
 }
 
@@ -654,6 +660,36 @@ t_approval_preflight_returns_conflict_before_human() {
   check "conflict handed to builder" "$(cat "factory/jobs/$id/round-2/merge-back.md")" "conflicts with master"
 }
 
+t_gate_preflight_returns_conflict_before_checks() {
+  new_gh_repo gate-conflict; gh_issue 1 One; set_config max_rounds 1
+  local id rd round out wt head
+  id=$(gh_ready_build 1 x.txt job) || return 1
+  wt=".worktrees/$id"
+  gh_pr_set "pr['mergeable'] = 'CONFLICTING'"
+  for round in 1 2 3; do
+    rd="factory/jobs/$id/round-$round"
+    "$GH/land" x.txt "base $round" >/dev/null || return 1
+    head=$(git -C "$wt" rev-parse HEAD)
+    out=$(J advance "$id" gate) || return 1
+    [[ ! -e "$rd/checks.md" && ! -s "$GATES_LOG" && ! -e "$rd/review-code.md" ]] &&
+    [[ $(head -1 "$rd/ci.md") == 'CI: CONFLICT' ]] &&
+    check "CI identifies the rejected head" "$(cat "$rd/ci.md")" "COMMIT: $head" &&
+    check "the unreviewed round creates no review evidence" "$(field "$id" "d.get('carry')")" "None" || return 1
+    if (( round == 3 )); then
+      check "third conflict needs a human" "$out" "needs-human: The branch conflicts with master" &&
+      check "rounds capped" "$(field "$id" "d['stage'], d['round'], d['round_limit']")" "('needs-human', 3, 3)"
+      return $?
+    fi
+    check "goes back to the builder" "$out" "back to the builder for round $((round + 1))" &&
+    check "extends the allowance" "$(field "$id" "d['stage'], d['round'], d['round_limit']")" \
+      "('build', $((round + 1)), $((round + 1)))" &&
+    check "next points to the base conflict" "$(J next "$id")" "merge-back.md" || return 1
+    (cd "$wt" && { git merge --no-edit origin/master >/dev/null; [[ $? == 1 ]]; } &&
+      git checkout -q --ours x.txt && git add x.txt && git commit -q --no-edit && git push -q) || return 1
+    ready "$id" || return 1
+  done
+}
+
 t_partial_continue_then_swap() {
   new_repo partial; ticket 01 One; commit_all
   distinct_fallback low || return 1
@@ -683,7 +719,9 @@ t_slices() {
   mkdir -p "target/factory-jobs/$id-s1" "target/factory-jobs/$id"
   check "slice 1 merged" "$(J slice-done "$id" 1)" "slice 1 done"
   [[ "$(ls target/factory-jobs)" == "$id" ]] || { echo "    FAIL: slice target dir not freed, or job dir gone: $(ls target/factory-jobs)"; return 1; }
-  J slice-start "$id" 2 >/dev/null
+  echo base-after-slice-1 > b/from-base.txt && git add b/from-base.txt && git commit -qm "update B on master" || return 1
+  J slice-start "$id" 2 >/dev/null || return 1
+  check "slice 2 is forked after refreshing the base" "$(cat ".worktrees/$id-s2/b/from-base.txt")" "base-after-slice-1" || return 1
   (cd ".worktrees/$id-s2" && test -f a/test_alpha.py && echo 'def test_beta(): pass' > b/test_beta.py && git add -A && git commit -qm "feat: s2")
   printf 'STATUS: READY\n\n## Acceptance criteria\n2. [x] Beta. Test: `b/test_beta.py::test_beta`\n\n## Self-review\nok\n' > "factory/jobs/$id/slice-2.md"
   check "all merged" "$(J slice-done "$id" 2)" "all 2 slices merged" &&
@@ -1633,7 +1671,7 @@ t_gh_merge_other_error_needs_human() {
 
 t_gh_ci_at_approve() {
   local case rollup want
-  for case in fail pass pending stale; do
+  for case in fail pass pending stale conflict; do
     new_gh_repo "ghci-$case"; gh_issue 1 One
     [[ $case == fail ]] && set_config max_rounds 1
     local id; id=$(gh_to_approve 1) || return 1
@@ -1642,10 +1680,12 @@ t_gh_ci_at_approve() {
       fail) rollup+=", {'__typename': 'StatusContext', 'context': 'ci/test', 'state': 'FAILURE', 'targetUrl': 'https://ci.example/test'}]"; want="CI: FAIL" ;;
       pending) rollup+=", {'__typename': 'CheckRun', 'name': 'lint', 'status': 'IN_PROGRESS', 'conclusion': ''}]"; want="CI: PENDING" ;;
       stale) rollup="[{'name': 'old check', 'status': 'COMPLETED', 'conclusion': 'FAILURE'}]"; want="CI: UNKNOWN" ;;
+      conflict) rollup="[]"; want="CI: CONFLICT" ;;
       *) rollup+="]"; want="CI: PASS" ;;
     esac
     gh_pr_set "pr['statusCheckRollup'] = $rollup"
     [[ $case == stale ]] && gh_pr_set "pr['headRefOid'] = 'f00ba44' * 5"
+    [[ $case == conflict ]] && gh_pr_set "pr['mergeable'] = 'CONFLICTING'"
     J advance "$id" approve >/dev/null || return 1
     local ci; ci=$(cat "factory/jobs/$id/round-1/ci.md")
     check "$case: verdict" "$(head -1 <<< "$ci")" "$want" || return 1
@@ -1655,6 +1695,8 @@ t_gh_ci_at_approve() {
       pending) check "pending: names the check" "$ci" "- lint: pending" ;;
       stale) check "stale: head note" "$ci" "The PR head f00ba44 isn't the reviewed commit" &&
              [[ "$ci" != *"old check"* && $(field "$id" "d['stage']") == approve ]] ;;
+      conflict) check "conflict is not treated as missing CI" "$(field "$id" "'no_pr_ci' in d")" "False" &&
+                check "approval still uses the base preflight" "$(field "$id" "d['stage']")" "approve" ;;
       pass) check "pass: no head note" "[$(grep -c "isn't the reviewed commit" <<< "$ci")]" "[0]" ;;
     esac || return 1
     if [[ $case == fail ]]; then
@@ -3350,6 +3392,23 @@ t_first_build_and_resume_sync_with_base() {
   check "resumed worktree has the base's work" "$(cat ".worktrees/$id2/m2.txt")" "m2"
 }
 
+t_empty_builder_start_fetches_base() {
+  new_gh_repo builder-start-sync; gh_issue 1 One
+  local id before
+  id=$(J create 1) || return 1
+  intake "$id" low none
+  factory/bin/route "$id" >/dev/null && J advance "$id" spec >/dev/null || return 1
+  echo "# Spec" > "factory/jobs/$id/spec.md"
+  J advance "$id" build >/dev/null || return 1
+  "$GH/land" x.txt newer >/dev/null || return 1
+  check "builder starts" "$(J start "$id" builder)" "started builder" &&
+  check "builder sees the fetched base" "$(cat ".worktrees/$id/x.txt")" "newer" || return 1
+  build_commit "$id" y.txt job || return 1
+  before=$(git rev-parse "factory/$id")
+  "$GH/land" x.txt latest >/dev/null || return 1
+  J start "$id" builder >/dev/null && [[ $(git rev-parse "factory/$id") == "$before" ]]
+}
+
 overlap_setup() {  # overlap_setup <name>: jobs A (builds src/a.ts) and B (its spec names src/a.ts); sets A, B
   new_repo "$1"; mkdir -p src; echo a > src/a.ts; echo b > src/b.ts; ticket 01 One; ticket 02 Two; commit_all
   A=$(to_build 01 low none) || return 1
@@ -3423,7 +3482,8 @@ t_overlap_clears_when_merged() {
   J advance "$A" approve >/dev/null; printf 'APPROVE\n\n## Why\nok\n' > "factory/jobs/$A/decision.md"
   check "A merges" "$(J merge "$A")" "merged factory/$A" &&
   check "B starts after A merged" "$(J next "$B")" "$B: start: factory/bin/job start $B builder" &&
-  check "start works" "$(J start "$B" builder)" "started builder"
+  check "start works" "$(J start "$B" builder)" "started builder" &&
+  check "B starts with the file A merged" "$(cat ".worktrees/$B/src/a.ts")" "a2"
 }
 
 # ---- protected-only tickets: work no builder may do stops before the build ----

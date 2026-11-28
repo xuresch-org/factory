@@ -1180,8 +1180,9 @@ def classify_checks(checks, head):
 def ci_checks(job, timeout=None):
     """The PR's CI checks (GitHub Checks and statuses), as classify_checks
     returns them for the PR's head. Raises Refused when `gh pr view` fails."""
-    pr = gh_json("pr", "view", str(job["pr"]), "--json", "statusCheckRollup,headRefOid", timeout=timeout)
-    return classify_checks(pr.get("statusCheckRollup") or [], pr.get("headRefOid", ""))
+    pr = gh_json("pr", "view", str(job["pr"]), "--json", "statusCheckRollup,headRefOid,mergeable", timeout=timeout)
+    return dict(classify_checks(pr.get("statusCheckRollup") or [], pr.get("headRefOid", "")),
+                mergeable=pr.get("mergeable"))
 
 
 def commit_checks(sha):
@@ -1207,8 +1208,12 @@ def ci_status(job, head=None, checks=None):
         return (f"CI: UNKNOWN\n{commit}\nThe PR head {ci['head'][:7] or '(missing)'} isn't the reviewed "
                 f"commit {head[:7]}.\n")
     verdict = "PENDING" if ci["verdict"] == "TIMEOUT" else ci["verdict"]
+    conflict = ci.get("mergeable") == "CONFLICTING"
+    if conflict and verdict == "NONE":
+        verdict = "CONFLICT"
     flaky = passed_on_rerun(job, ci)
     return (f"CI: {verdict}\n{commit}\n" + (f"Passed on rerun: {', '.join(flaky)}\n\n" if flaky else "")
+            + ("The PR conflicts with its base.\n\n" if conflict else "")
             + f"## Checks on PR #{job['pr']}\n" + ("\n".join(ci["rows"]) or "No checks reported.")
             + "\n")
 
@@ -1882,13 +1887,14 @@ def merge_conflict_reason(job, output, note=None):
             + (f"{note}\n\n" if note else "") + f"```\n{output}\n```")
 
 
-def approval_preflight(job):
-    """Test the reviewed head against the current base without touching the branch or index."""
+def base_preflight(job):
+    """Test HEAD against the current base without touching the branch or index."""
     if GITHUB:
         fetch_base(jbase(job), job["worktree"])
     res = git(job, "merge-tree", "--write-tree", "HEAD", jref(job), check=False)
     if res.returncode == 1:
         return lifecycle.Facts(merge_outcome="conflict",
+                               head=git(job, "rev-parse", "HEAD").stdout.strip(),
                                merge_reason=merge_conflict_reason(job, res.stdout.strip()))
     require(res.returncode == 0, f"couldn't check the merge with {jbase(job)}: {(res.stderr or res.stdout).strip()}")
     return None
@@ -2104,7 +2110,7 @@ def observe_transition(job, target=None, *, reading=None, review_ci=None):
             dirty = bool(git(job, "status", "--porcelain").stdout.strip())
             head = git(job, "rev-parse", "HEAD").stdout.strip()
             if not dirty and head == job.get("review_head") and (target in {"build", "needs-human"} or line == "ESCALATE"):
-                if conflict := approval_preflight(job):
+                if conflict := base_preflight(job):
                     return conflict
             return facts(report=line, dirty=dirty, head=head)
         return facts(report=line)
@@ -2112,7 +2118,7 @@ def observe_transition(job, target=None, *, reading=None, review_ci=None):
         line = first_line(d / "decision.md")
         approval = newer_report(d / "approval.md", d / "decision.md")
         if (target == "build" or (line == "ESCALATE" and not approval)) and job.get("review_head"):
-            if conflict := approval_preflight(job):
+            if conflict := base_preflight(job):
                 return conflict
         return facts(report=line, approval=approval)
     if stage == "needs-human":
@@ -2434,7 +2440,8 @@ def advance(job, stage):
 def request_human(job):
     d = job_dir(job["id"])
     body = f"### Factory: needs a human\n\n{(d / 'decision.md').read_text().split(chr(10), 1)[1].strip()}"
-    ci = ci_status(job)
+    head = git(job, "rev-parse", "HEAD").stdout.strip() if job["stage"] == "gate" else None
+    ci = ci_status(job, head)
     if ci:
         body += f"\n\n**CI:** {ci.split(chr(10), 1)[0].removeprefix('CI: ')}" + "".join(
             f"\n{l}" for l in ci.splitlines() if l.startswith("- ") and not l.endswith(": success"))
@@ -2697,6 +2704,7 @@ def start_slice(job, k):
             run(["git", "worktree", "add", where, branch])
             setup_worktree(where, job_dir(job["id"]) / f"worktree-setup-s{k}.log")
     else:
+        sync_with_base(job)
         run(["git", "worktree", "add", "-b", branch, where, job["branch"]])
         s["fork"] = run(["git", "rev-parse", job["branch"]]).stdout.strip()
         setup_worktree(where, job_dir(job["id"]) / f"worktree-setup-s{k}.log")
@@ -4849,7 +4857,7 @@ def cmd_approve(job):
     if git(job, "rev-parse", "HEAD").stdout.strip() != job.get("review_head"):
         die("the branch changed after review; give feedback so it is gated and reviewed again")
     if job.get("merge_conflict_blocked"):
-        if approval_preflight(job):
+        if base_preflight(job):
             die("the base still conflicts with the branch; use `job feedback --merge-only` to send it back")
         job.pop("merge_conflict_blocked")
     (job_dir(job["id"]) / "approval.md").write_text(
@@ -5294,6 +5302,9 @@ def start_worker(job, role, extra):
     if wait:
         die(f"{job['id']}: wait: {wait}; the builder starts once that job merges or leaves "
             f"build..merging (`{JOB} next {job['id']}` says when; config.json overlap_wait turns this off)")
+    if (role == "builder" and job["stage"] == "build"
+            and not changed_files(job["worktree"], jref(job))):
+        sync_with_base(job)
     lens = role.removeprefix("reviewer-")
     if job["stage"] == "review" and lens in (job.get("skipped_reviews") or {}):
         die(f"{role} is skipped in round {job['round']} ({job['skipped_reviews'][lens]}); "
@@ -5334,7 +5345,7 @@ def start_worker(job, role, extra):
         require(not git(job, "status", "--porcelain").stdout.strip()
                 and git(job, "rev-parse", "HEAD").stdout.strip() == job.get("review_head"),
                 "the branch changed after review")
-        if conflict := approval_preflight(job):
+        if conflict := base_preflight(job):
             return finish_merge_failure(job, conflict)
         lines.append(f"PR: {'#' + str(job['pr']) if job['pr'] else 'none'}. Final round: {job['round']}.")
     if role in {"intake", "spec"} and CONFIG.get("protected_paths"):
@@ -5870,6 +5881,14 @@ def main(argv):
                 job = apply_transition(job, decision)
                 if ci and ci.startswith("CI: FAIL\n"):
                     print(f"{job['id']}: {decision.reason}")
+            elif args[1] == "gate":
+                decision = transition_decision(job, "gate")
+                require(decision.action == "advance", decision.reason)
+                conflict = base_preflight(job)
+                job = apply_transition(job, decision)
+                if conflict:
+                    shutil.copyfile(job_dir(job["id"]) / "build.md", round_dir(job) / "build.md")
+                    return finish_merge_failure(job, conflict)
             else:
                 job = advance(job, args[1])
             save(sync(job))
