@@ -5158,7 +5158,7 @@ t_report_directory_changes_and_grouped_criteria() {
   cat >> "factory/jobs/$id/build.md" <<'MD'
 
 ## Changes
-- `server/src/`, `messages`: Change the server and add translations.
+- `server/src/`, `messages`: Change the server and add translations for `4.1.3`.
 - stable: Claimed change to an untouched directory.
 
 ## Acceptance criteria
@@ -5168,8 +5168,10 @@ t_report_directory_changes_and_grouped_criteria() {
      - Also check translations.
        1. Test: `tests/test_slices.py::test_three`
 ### Slice 2
-- [x] Second.
-  Test: `tests/test_slices.py::test_two`
+2. [x] Second.
+
+- Test: `tests/test_slices.py::test_two`
+- Test: `tests/test_slices.py::test_three`
 ## Validation
 - Ran checks.
 MD
@@ -5178,6 +5180,7 @@ MD
   check "first slice criterion and its continuation are read" "$report" 'Criterion 1, `tests/test_slices.py::test_one`.' &&
   check "nested list adds evidence to its parent" "$report" 'Criterion 1, `tests/test_slices.py::test_three`.' &&
   check "second slice criterion is read" "$report" 'Criterion 2, `tests/test_slices.py::test_two`.' &&
+  check "trailing Test bullets belong to the last criterion" "$report" 'Criterion 2, `tests/test_slices.py::test_three`.' &&
   check "untouched directory contradicts the report" "$report" 'names `stable`, which the diff does not touch' &&
   check "a matching prefix outside the directory is not covered" "$report" 'changes `server/src-extra/extra.py` without an entry' &&
   [[ $(grep -c 'without an entry' <<< "$report") == 1 ]] &&

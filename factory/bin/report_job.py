@@ -122,7 +122,8 @@ def claims(worktree, build, log, paths, inputs):
         block, indent = [], None
         for line in body.splitlines():
             match = CRITERION.match(line)
-            if match and (indent is None or len(match[1].expandtabs(4)) <= indent):
+            if (match and not match[2].startswith("Test:")
+                    and (indent is None or len(match[1].expandtabs(4)) <= indent)):
                 indent = len(match[1].expandtabs(4))
                 block.append(match[2])
             elif block and line.strip():
@@ -175,6 +176,8 @@ def claims(worktree, build, log, paths, inputs):
             if "`" in line:
                 for entry in re.findall(r"`([^`]+)`", line):
                     entry = entry.rstrip(",")
+                    if re.fullmatch(r"[0-9]+(?:\.[0-9]+)+", entry):
+                        continue
                     matches = by_basename.get(entry, [])
                     if len(matches) > 1:
                         candidates = ", ".join(f"`{path}`" for path in sorted(matches))
