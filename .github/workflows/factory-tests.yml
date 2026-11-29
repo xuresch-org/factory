@@ -18,14 +18,29 @@ permissions:
 
 jobs:
   test:
-    name: Factory tests
-    runs-on: ubuntu-24.04
+    name: ${{ matrix.name }}
+    # Set CI_RUNNER=homelab on private repositories with access to the homelab runners.
+    runs-on: ${{ github.event.repository.private && vars.CI_RUNNER == 'homelab' && matrix.runner || 'ubuntu-24.04' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: 'Factory shell tests (1/3)', suite: shell, shard: 1, runner: homelab}
+          - {name: 'Factory shell tests (2/3)', suite: shell, shard: 2, runner: homelab}
+          - {name: 'Factory shell tests (3/3)', suite: shell, shard: 3, runner: homelab}
+          - {name: Factory Python tests, suite: python, runner: homelab-small}
+          - {name: Factory Node tests, suite: node, runner: homelab-small}
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - uses: actions/setup-node@v7
+        # The shell suite also exercises dashboard and installation tests under Node.
+        if: matrix.suite != 'python'
         with:
           node-version: '24'
           package-manager-cache: false
-      - run: factory/tests/check.sh
+      - if: matrix.suite == 'shell'
+        run: factory/tests/check.sh shell --shard "${{ matrix.shard }}" 3
+      - if: matrix.suite != 'shell'
+        run: factory/tests/check.sh "${{ matrix.suite }}"

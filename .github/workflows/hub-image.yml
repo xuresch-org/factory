@@ -15,30 +15,71 @@ on:
 
 permissions:
   contents: read
-  packages: write
 
 jobs:
-  test:
-    runs-on: ubuntu-latest
+  lint:
+    name: Hub Rust lint
+    # Set CI_RUNNER=homelab on private repositories with access to the homelab runners.
+    runs-on: ${{ github.event.repository.private && vars.CI_RUNNER == 'homelab' && 'homelab-large' || 'ubuntu-24.04' }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with: {components: "clippy, rustfmt"}
       - uses: Swatinem/rust-cache@v2
         with: {workspaces: hub}
-      - name: fmt + clippy
+      - name: Check formatting
         working-directory: hub
-        run: cargo fmt --check && cargo clippy --release -- -D warnings
-      - name: build
+        run: cargo fmt --check
+      - name: Run Clippy
+        working-directory: hub
+        run: cargo clippy --release --locked -- -D warnings
+
+  build:
+    name: Hub release build
+    # Match the Ubuntu version used by the conformance runners.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with: {workspaces: hub}
+      - name: Build release binary
         working-directory: hub
         run: cargo build --release --locked
-      - name: conformance suite
+      - uses: actions/upload-artifact@v4
+        with:
+          name: factory-hub-binary
+          path: hub/target/release/factory-hub
+          if-no-files-found: error
+          overwrite: true
+
+  test:
+    name: Hub conformance tests
+    needs: build
+    runs-on: ${{ github.event.repository.private && vars.CI_RUNNER == 'homelab' && 'homelab-small' || 'ubuntu-24.04' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: factory-hub-binary
+          path: hub/target/release
+      - run: chmod +x hub/target/release/factory-hub
+      - name: Run conformance suite
         run: HUB_CMD=hub/target/release/factory-hub python3 -m unittest hub/test_server.py -v
 
   image:
-    needs: test
+    needs: [lint, test]
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-buildx-action@v3

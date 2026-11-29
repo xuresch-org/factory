@@ -2,6 +2,7 @@
 # Tests for the factory's scripts: factory/bin/job, route and gate.
 #
 # Usage: factory/tests/run.sh [test-name...]      (no names: run all)
+#        factory/tests/run.sh --shard INDEX TOTAL (one-based index)
 #
 # Each test gets a throwaway git repo with this factory copied in, a local
 # tracker (.scratch/ tickets), a trivial checks.sh and a fake Orca CLI that
@@ -5382,9 +5383,29 @@ PY
 
 # ---- runner ----------------------------------------------------------------
 
-all_tests=$(declare -F | awk '{print $3}' | grep '^t_')
 selected=("$@")
-[[ ${#selected[@]} -eq 0 ]] && read -ra selected <<< "$(echo $all_tests)"
+shard_index=1
+shard_total=1
+if [[ ${1:-} == --shard ]]; then
+  if [[ $# != 3 || ! $2 =~ ^[1-9][0-9]{0,3}$ || ! $3 =~ ^[1-9][0-9]{0,3}$ ]] || (( $2 > $3 )); then
+    echo "Usage: $0 --shard INDEX TOTAL (1 <= INDEX <= TOTAL <= 9999)" >&2
+    exit 2
+  fi
+  selected=()
+  shard_index=$2
+  shard_total=$3
+fi
+if (( ${#selected[@]} == 0 )); then
+  while IFS= read -r test_name; do
+    selected+=("$test_name")
+  done < <(declare -F | awk -v index_num="$shard_index" -v total="$shard_total" '
+    $3 ~ /^t_/ && (count++ % total) + 1 == index_num { print $3 }
+  ')
+  if (( ${#selected[@]} == 0 )); then
+    echo "No factory shell tests selected." >&2
+    exit 2
+  fi
+fi
 for t in "${selected[@]}"; do
   [[ "$t" == t_* ]] || t="t_$t"
   # A test fails when it returns non-zero or when any check in it printed FAIL.
