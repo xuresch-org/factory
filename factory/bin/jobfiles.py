@@ -59,6 +59,17 @@ def load_job(jobs, job_id):
     return read_job(job_path(jobs, job_id))
 
 
+def builder_check_context(job, *, role=None, cwd=None, branch=None):
+    """Return the worktree and comparison base for a job builder or a slice."""
+    for slice_job in job.get("slices") or ():
+        n = slice_job["n"]
+        worktree = f"{job['worktree']}-s{n}"
+        if (role == f"builder-s{n}" or branch == f"{job['branch']}-s{n}"
+                or (cwd is not None and cwd.is_relative_to(Path(worktree).resolve()))):
+            return worktree, slice_job.get("fork") or job.get("base_ref")
+    return job["worktree"], job.get("base_ref")
+
+
 def job_snapshot(path):
     """(document, sha1 of its raw bytes), or (None, None) when job.json is missing,
     unreadable, half-written or not an object: a reporter keeps what it had."""

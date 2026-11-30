@@ -4456,6 +4456,33 @@ EOF
   check "a script that tells round from merge" "$out" "reads FACTORY_GATE False"
 }
 
+t_builder_checks_use_job_base() {
+  new_gh_repo builder-base; gh_issue 1 One
+  local id wt base fork
+  printf '\nprintf "%%s:%%s\\n" "$PWD" "${FACTORY_BASE_REF-unset}" >> "$BASE_LOG"\n' >> factory/checks.sh
+  export BASE_LOG="$PWD/../base.log"
+  unset FACTORY_BASE_REF FACTORY_JOB FACTORY_ROLE
+  id=$(J create 1) || return 1
+  intake "$id" low none
+  sed -i 's/SPLIT: no/SPLIT: yes/; s/SIZE: small/SIZE: large/' "factory/jobs/$id/intake.md"
+  factory/bin/route "$id" >/dev/null && J advance "$id" spec >/dev/null || return 1
+  printf '# One\n\n## Slices\n### Slice 1: A\n**Owns:** a/\n**Needs:** none\n\n### Slice 2: B\n**Owns:** b/\n**Needs:** 1\n' > "factory/jobs/$id/spec.md"
+  J advance "$id" build >/dev/null && J slice-start "$id" 1 >/dev/null && J start "$id" builder-s1 >/dev/null || return 1
+  wt="$PWD/.worktrees/$id"
+  base=$(field "$id" "d['base_ref']")
+  fork=$(field "$id" "d['slices'][0]['fork']")
+  [[ "$base" == origin/master && "$fork" == "$(git -C "$wt-s1" rev-parse HEAD)" ]] || return 1
+  local root=$PWD transcript="$PWD/../base-transcript.jsonl"
+  printf '{"message":{"content":"Job: %s."}}\n' "$id" > "$transcript"
+  printf '{"agent_transcript_path":"%s"}\n' "$transcript" | factory/bin/gate --hook || return 1
+  printf '{"message":{"content":"Job: %s. Branch: factory/%s-s1. Base: %s."}}\n' "$id" "$id" "$base" > "$transcript"
+  printf '{"agent_transcript_path":"%s"}\n' "$transcript" | factory/bin/gate --hook || return 1
+  (cd "$wt-s1" && FACTORY_JOB="$id" "$root/factory/bin/heavy" bash "$root/factory/checks.sh" &&
+    FACTORY_JOB="$id" FACTORY_BASE_REF=explicit FACTORY_HEAVY_SLOT=nested "$root/factory/bin/heavy" bash "$root/factory/checks.sh" &&
+    "$root/factory/bin/heavy" bash "$root/factory/checks.sh") || return 1
+  diff -u <(printf '%s\n' "$wt:$base" "$wt-s1:$fork" "$wt-s1:$fork" "$wt-s1:explicit" "$wt-s1:unset") "$BASE_LOG"
+}
+
 t_readers_share_jobfiles() {  # job, gate (and --hook), route and report read job.json through jobfiles.py
   new_repo shared; ticket 01 One; commit_all
   mv factory/bin/jobfiles.py factory/bin/_jobfiles_real.py

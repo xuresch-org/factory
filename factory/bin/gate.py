@@ -173,14 +173,14 @@ def commit_format(job, worktree, base_ref):
     return "\n".join(out)
 
 
-def run_checks(job, base_ref=None, mode="full"):
+def run_checks(job, base_ref=None, mode="full", *, worktree=None):
     """Run checks.sh in a shared slot with its round, merge or full settings."""
     env = dict(os.environ, FACTORY_GATE=mode)
     wait_fd = env.pop("FACTORY_GATE_WAIT_FD", None)
-    if base_ref:
+    if base_ref and (mode != "full" or "FACTORY_BASE_REF" not in env):
         env["FACTORY_BASE_REF"] = base_ref
     role = "builder" if mode == "full" else "gate"
-    result = heavy.run(REPO, CONFIG, ["bash", str(CHECKS)], cwd=job["worktree"],
+    result = heavy.run(REPO, CONFIG, ["bash", str(CHECKS)], cwd=worktree or job["worktree"],
                        env=env, job=job["id"], role=role, prefix="gate", capture=True)
     if mode == "merge" and wait_fd is not None:
         with os.fdopen(int(wait_fd), "w") as wait:
@@ -370,7 +370,10 @@ def hook():
     prompt = content if isinstance(content, str) else " ".join(b.get("text", "") for b in content)
     job_id = prompt.split("Job: ", 1)[1].split(".", 1)[0]
     job = jobfiles.load_job(FACTORY / "jobs", job_id)
-    result = run_checks(job)
+    branch = re.search(r"\. Branch: (\S+)\. Base: ", prompt)
+    worktree, base_ref = jobfiles.builder_check_context(
+        job, branch=branch[1] if branch else None, cwd=Path.cwd())
+    result = run_checks(job, base_ref, worktree=worktree)
     code, log = result.returncode, strip_ansi(result.stdout or "")
     if code != 0:
         tail = "\n".join(log.rstrip().splitlines()[-40:])
