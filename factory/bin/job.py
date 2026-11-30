@@ -2070,7 +2070,12 @@ def observe_transition(job, target=None, *, reading=None, review_ci=None):
         except Refused as e:
             return facts(problem=str(e))
     if stage == "build":
+        if job.get("slice_finish_pending"):
+            return facts(problem="finish the slice handoff before the gate (see `job next`)")
         path = d / "build.md"
+        leftovers = round_dir(job) / "slice-leftovers.md"
+        if leftovers.is_file() and not newer_report(path, leftovers):
+            return facts(problem="whole-job builder must write build.md for the slice leftovers")
         status = first_line(path)
         if status == "STATUS: PARTIAL":
             used = (job.get("continues") or {}).get(str(job["round"]), 0)
@@ -2744,13 +2749,35 @@ def composite_build_md(job, status, blocked=()):
     (d / "build.md").write_text("\n".join(parts) + "\n")
 
 
+def slice_leftovers(job):
+    """Whole-job work named in completed slice reports."""
+    d = job_dir(job["id"])
+    leftovers = []
+    for s in job["slices"]:
+        name = f"slice-{s['n']}.md"
+        path = d / name
+        body = section(path, "Left for the whole-job round") if path.is_file() else None
+        items = [line for line in (body or "").splitlines()
+                 if re.sub(r"^\s*(?:[-*+] |\d+[.)] )", "", line).strip().lower() not in {"", "none", "none."}]
+        if items:
+            leftovers.append(f"### Slice {s['n']} ({name})\n\n" + "\n".join(items))
+    return "\n\n".join(leftovers)
+
+
 def finish_slices(job):
     """Every slice is done or blocked and none runs: hand the job on."""
+    job.pop("slice_finish_pending", None)
     blocked = [s for s in job["slices"] if s["state"] == "blocked"]
     if blocked:
         composite_build_md(job, "BLOCKED", blocked)
         save(advance(sync(job), "needs-human"))
         print(f"{job['id']}: needs-human: slices {', '.join(str(s['n']) for s in blocked)} are blocked")
+        return
+    if leftovers := slice_leftovers(job):
+        path = round_dir(job) / "slice-leftovers.md"
+        path.write_text("# Left for the whole-job round\n\n" + leftovers + "\n")
+        save(job)
+        print(f"{job['id']}: whole-job builder needed for slice leftovers; run `factory/bin/job next {job['id']}`")
         return
     composite_build_md(job, "READY")
     if GITHUB:
@@ -2767,6 +2794,10 @@ def cmd_slice_done(job, k):
     """A slice builder reported. Merge it, send it back, or park it; then say what's next."""
     require(job["stage"] == "build" and job.get("slices"), f"{job['id']} isn't building slices")
     s = slice_of(job, k)
+    if job.get("slice_finish_pending") == s["n"]:
+        if s["state"] == "done":
+            cleanup_slice(job, k)
+        return finish_slices(job)
     require(s["state"] == "running", f"slice {k} is {s['state']}, not running")
     d = job_dir(job["id"])
     status = first_line(d / f"slice-{k}.md")
@@ -2798,18 +2829,22 @@ def cmd_slice_done(job, k):
             git(job, "merge", "--abort", check=False)
             raise Refused(f"slice {k} conflicts with {job['branch']}. In its worktree, run "
                           f"`git merge {job['branch']}`, resolve, commit, and report again.")
-        remove_worktree(where, teardown=job_dir(job["id"]) / f"worktree-teardown-s{k}.log")
-        run(["git", "branch", "-D", slice_branch(job, k)], check=False)
         s["state"] = "done"
         job.setdefault("slice_merge_order", []).append(int(k))
-    save(job)
     if any(x["state"] == "running" for x in job["slices"]) or ready_slices(job):
+        save(job)
+        if s["state"] == "done":
+            cleanup_slice(job, k)
         print(f"{job['id']}: slice {k} {s['state']}\n{slices_status(job)}")
         return
     pending = [x for x in job["slices"] if x["state"] in {"pending", "resume"}]
     if pending:  # they wait on a blocked slice
         for x in pending:
             x["state"] = "blocked"
+    job["slice_finish_pending"] = s["n"]
+    save(job)
+    if s["state"] == "done":
+        cleanup_slice(job, k)
     finish_slices(job)
 
 
@@ -3339,6 +3374,7 @@ def cmd_rewind(job, target, text):
     absorb_comments(job)
     if target in {"intake", "spec"}:
         job["slices"] = None
+        job.pop("slice_finish_pending", None)
         for role in ("intake", "spec"):
             (job.get("dispatch") or {}).pop(role, None)
     apply_effects(job, decision)
@@ -5305,6 +5341,8 @@ def cmd_start(job, role, extra):
 
 
 def start_worker(job, role, extra):
+    if role == "builder" and job.get("slice_finish_pending"):
+        die(f"{job['id']}: finish the slice handoff first (see `job next`)")
     if role == "builder" and unfinished_slices(job):
         i = job["id"]
         die(f"{i} has unfinished slices. See `job slices {i}` and use `job slice-start {i} <k>` "
@@ -5367,6 +5405,10 @@ def start_worker(job, role, extra):
     brief = job_brief(job, role)
     spec = (" ".join(lines) + f"\n\nYour brief is {brief}. Read it in full and follow it exactly. "
             "When you're done, report with worker_done; its summary is the one line your brief names.")
+    leftovers = round_dir(job) / "slice-leftovers.md"
+    if role == "builder" and leftovers.is_file():
+        spec += "\n\nFinish the work below before writing build.md. Use the slice reports for acceptance evidence.\n\n"
+        spec += leftovers.read_text()
     cmd = [orca_cli(), "orchestration", "worker-start", "--agent", entry["agent"]]
     if entry.get("model"):
         cmd += ["--model", entry["model"]]
@@ -5435,6 +5477,8 @@ def follow_up_of(receipt, dispatch):
 
 
 def cmd_send(job, role, text):
+    if role == "builder" and job.get("slice_finish_pending"):
+        die(f"{job['id']}: finish the slice handoff first (see `job next`)")
     dispatch = (job.get("dispatch") or {}).get(role)
     if dispatch:
         dispatch = live_dispatch(job, dispatch)
@@ -5442,6 +5486,8 @@ def cmd_send(job, role, text):
         die(f"{job['id']} has no {role} worker recorded (a new session, or the builder was switched); "
             f"start one with `job start {job['id']} {role} ...`")
     text += builder_ci_context(job, role)
+    if role == "builder" and (leftovers := round_dir(job) / "slice-leftovers.md").is_file():
+        text += f" Finish the work listed by source slice in {leftovers} and use the slice reports for acceptance evidence."
     # The worker may have been closed and reopened as a fresh agent: point it at its brief.
     brief = job_brief(job, role, reuse=True)
     body = (f"{job_header(job, role)} {text.strip()}\n\nYour brief is {brief}. "
@@ -5574,7 +5620,9 @@ def build_message(job):
     hist = job.get("history") or []
     before = hist[-2] if len(hist) > 1 else {}
     feedback = sorted(d.glob("feedback-*.md"), key=lambda p: p.stat().st_mtime)
-    if (rd / "merge-back.md").exists():
+    if (rd / "slice-leftovers.md").exists():
+        msg = f"Finish the slice leftovers in round-{n}/slice-leftovers.md and record slice evidence in build.md."
+    elif (rd / "merge-back.md").exists():
         msg = f"Read round-{n}/merge-back.md and base-sync.md, fix it, and update build.md."
     elif feedback and before and feedback[-1].stat().st_mtime >= entry_time(before):
         msg = f"The user gave feedback: read {feedback[-1].name} and address it, push, and update build.md for round {n}."
@@ -5657,8 +5705,13 @@ def next_slices(job, since):
 
 def next_build(job, since):
     d = job_dir(job["id"])
+    if k := job.get("slice_finish_pending"):
+        return [("run", f"{JOB} slice-done {job['id']} {k}")]
     if unfinished_slices(job):
         return next_slices(job, since)
+    leftovers = round_dir(job) / "slice-leftovers.md"
+    if leftovers.is_file():
+        since = max(since, leftovers.stat().st_mtime)
     c = job.get("continued") or {}
     w = (job.get("workers") or {}).get("builder") or {}
     if (c.get("round") == job["round"] and c["at"] >= since and w.get("at", 0) < c["at"]

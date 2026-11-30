@@ -708,7 +708,7 @@ t_slices() {
   check "slice 2 waits" "$(J slice-start "$id" 2 2>&1)" "waits for slices [1]"
   J slice-start "$id" 1 >/dev/null
   (cd ".worktrees/$id-s1" && echo 'def test_alpha(): pass' > a/test_alpha.py && echo z > x.txt && git add -A && git commit -qm "feat: s1")
-  printf 'STATUS: READY\n\n## Acceptance criteria\n1. [x] Alpha. Test: `a/test_alpha.py::test_alpha`\n\n## Self-review\nok\n' > "factory/jobs/$id/slice-1.md"
+  printf 'STATUS: READY\n\n## Acceptance criteria\n1. [x] Alpha. Test: `a/test_alpha.py::test_alpha`\n\n## Left for the whole-job round\n\n## Self-review\nok\n' > "factory/jobs/$id/slice-1.md"
   check "outside owns refused" "$(J slice-done "$id" 1 2>&1)" "changed files it doesn't own"
   (cd ".worktrees/$id-s1" && git checkout -q HEAD~1 -- x.txt && git commit -qam "fix: s1 owns only a/")
   mkdir -p "target/factory-jobs/$id-s1" "target/factory-jobs/$id"
@@ -718,7 +718,7 @@ t_slices() {
   J slice-start "$id" 2 >/dev/null || return 1
   check "slice 2 is forked after refreshing the base" "$(cat ".worktrees/$id-s2/b/from-base.txt")" "base-after-slice-1" || return 1
   (cd ".worktrees/$id-s2" && test -f a/test_alpha.py && echo 'def test_beta(): pass' > b/test_beta.py && git add -A && git commit -qm "feat: s2")
-  printf 'STATUS: READY\n\n## Acceptance criteria\n2. [x] Beta. Test: `b/test_beta.py::test_beta`\n\n## Self-review\nok\n' > "factory/jobs/$id/slice-2.md"
+  printf 'STATUS: READY\n\n## Acceptance criteria\n2. [x] Beta. Test: `b/test_beta.py::test_beta`\n\n## Left for the whole-job round\n\nNone.\n\n## Self-review\nok\n' > "factory/jobs/$id/slice-2.md"
   check "all merged" "$(J slice-done "$id" 2)" "all 2 slices merged" &&
   check "gate passes" "$(J advance "$id" gate && factory/bin/gate "$id")" "GATE: PASS" || return 1
   local report; report=$(cat "factory/jobs/$id/round-1/report.md") || return 1
@@ -730,6 +730,42 @@ t_slices() {
   check "rewind opens round 2" "$(field "$id" "d['round']")" "2" &&
   check "completed split cannot be unsplit" "$(J unsplit "$id" 2>&1)" "has no unfinished slices" &&
   check "whole builder starts in round 2" "$(J start "$id" builder)" "started builder on"
+}
+
+t_slice_leftovers_run_before_gate() {
+  new_repo slice-leftovers; ticket 01 Big; mkdir a b; touch a/.keep b/.keep; commit_all
+  local id jd rd k owned
+  id=$(J create f/01) || return 1
+  jd="factory/jobs/$id"; rd="$jd/round-1"
+  intake "$id" low none
+  sed -i 's/SPLIT: no/SPLIT: yes/; s/SIZE: small/SIZE: large/' "$jd/intake.md"
+  factory/bin/route "$id" >/dev/null && J advance "$id" spec >/dev/null || return 1
+  printf '# Big\n\n## Slices\n### Slice 1: A\n**Owns:** a/\n**Needs:** none\n\n### Slice 2: B\n**Owns:** b/\n**Needs:** 1\n' > "$jd/spec.md"
+  J advance "$id" build >/dev/null || return 1
+  for k in 1 2; do
+    if [[ $k == 1 ]]; then owned=a; else owned=b; fi
+    J slice-start "$id" "$k" >/dev/null && build_commit "$id-s$k" "$owned/change" "$k" || return 1
+    printf 'STATUS: READY\n\n## Left for the whole-job round\n- Integrate component %s in x.txt.\n' "$k" > "$jd/slice-$k.md"
+    J slice-done "$id" "$k" >/dev/null || return 1
+  done
+  [[ ! -e "$jd/build.md" && ! -e "$rd/checks.md" ]] || return 1
+  check "the gate waits for a whole-job report" "$(J advance "$id" gate 2>&1)" "build.md" || return 1
+
+  # Recreate the saved state immediately before the final handoff.
+  rm "$rd/slice-leftovers.md"
+  python3 -c 'import json,sys; p=sys.argv[1]; d=json.load(open(p)); d["slice_finish_pending"]=2; json.dump(d,open(p,"w"))' "$jd/job.json"
+  check "next resumes an interrupted handoff" "$(J next "$id")" "run: factory/bin/job slice-done $id 2" &&
+  J slice-done "$id" 2 >/dev/null &&
+  check "next queues the whole-job builder" "$(J next "$id")" "start: factory/bin/job start $id builder" &&
+  J start "$id" builder >/dev/null &&
+  check "prompt names the first source" "$(cat "$SPECS")" 'Slice 1 (slice-1.md)' &&
+  check "prompt includes the first item" "$(cat "$SPECS")" 'Integrate component 1 in x.txt.' &&
+  check "prompt names the second source" "$(cat "$SPECS")" 'Slice 2 (slice-2.md)' &&
+  check "prompt includes the second item" "$(cat "$SPECS")" 'Integrate component 2 in x.txt.' &&
+  build_commit "$id" x.txt 'components 1 and 2' && ready "$id" &&
+  check "a single whole-job build reaches the round-one gate" "$(J next "$id")" "advance: factory/bin/job advance $id gate" &&
+  J advance "$id" gate >/dev/null && factory/bin/gate "$id" >/dev/null &&
+  [[ $(head -1 "$rd/checks.md") == 'GATE: PASS' ]]
 }
 
 t_blocked_slice_resumes_after_feedback() {
