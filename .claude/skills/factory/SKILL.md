@@ -31,6 +31,7 @@ worktree               → factory/<job-id> from origin/<base>
 spec-writer (claude)   → spec.md
 builder (codex)        → Conventional Commits; on GitHub the first push opens a draft PR titled with the spec's first line, "Closes #<n>"
 gate (script)          → checks.sh, commit subjects and PR title; FAIL → builder gets the log, no reviewers start
+                         CONFLICT: the branch conflicts with the base → builder merges it, no checks run
 reviewers (routed)     → parallel, WAIT FOR ALL; CHANGES → builder → gate → reviewers
                          code and security never run on the builder's agent
                          CHANGES from ux or ui → the next round's builder is claude
@@ -95,6 +96,8 @@ through the scripts. `factory/jobs/` is gitignored runtime state.
 <repo>/factory/jobs/<job-id>/round-<N>/checks.md        the gate's verdict for round N
 <repo>/factory/jobs/<job-id>/round-<N>/review-<r>.md    one per routed reviewer
 <repo>/factory/jobs/<job-id>/round-<N>/base-sync.md     the base merged in before round N's build
+<repo>/factory/jobs/<job-id>/round-<N>/merge-back.md    why the base merge failed; the builder fixes it in round N
+<repo>/factory/jobs/<job-id>/round-<N>/ci.md            the PR's CI on round N's head; `CI: CONFLICT`: the PR conflicts with its base, not a repo without CI
 <repo>/factory/jobs/<job-id>/round-<N>/merge-ci.md      the PR's CI on the head `job merge` merged
 <repo>/factory/jobs/<job-id>/round-<N>/main-ci.md       the base branch's CI on the merge commit (`job main-ci`)
 <repo>/factory/jobs/<job-id>/decision.md                APPROVE or ESCALATE
@@ -355,7 +358,8 @@ prints whether to advance a READY build to the gate or start a whole-job builder
 Later rounds, after the gate or reviews, use one builder for the whole job:
 start a new `builder` worker told it takes over from the slice builders.
 
-**gate.** Run `factory/bin/gate <id>`. It prints `GATE: PASS` or `GATE: FAIL`.
+**gate.** Run `factory/bin/gate <id>`. It prints `GATE: PASS`, `GATE: FAIL` or
+`GATE: CONFLICT`.
 The gate shares the repo's `heavy_parallel` command slots with builders and
 reviewers. If it prints `gate: waiting for …`, let it wait. `job next` reports
 slots held past `heavy_max_minutes`. A failing checks.md lists the failure
@@ -366,6 +370,10 @@ lines under `## Failures`.
   last round, `factory/bin/job advance <id> needs-human` instead. Otherwise
   `factory/bin/job send <id> builder "The gate failed: read round-<N-1>/checks.md and checks.log, fix it, push, and update build.md."`
   No reviewer runs on a failing build.
+- CONFLICT (exit 3): the branch conflicts with the base, so no checks or
+  reviews ran. The gate has already sent the job back to **build**, or to
+  `needs-human` when no round is left: run `factory/bin/job next <id>` and do
+  what it prints.
 
 **review.** `factory/bin/job start <id> reviewer-<r>` for every lens that
 `job advance <id> review` lists under `start reviewers:`, **in one message**,

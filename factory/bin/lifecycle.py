@@ -160,17 +160,19 @@ def _review(job, facts):
 def _merge_failure(job, facts):
     reason = facts.merge_reason
     conflict = facts.merge_outcome == "conflict"
-    reviewed = Effect("remember_reviewed")
+    at_gate = job["stage"] == "gate"
+    reviewed = () if at_gate else (Effect("remember_reviewed"),)
+    head = facts.head if at_gate else job.get("review_head")
+    ci = (Effect("record_round_ci", (head,)),) if head else ()
     if conflict or facts.merge_outcome == "recoverable":
         extra = conflict and job.get("merge_conflict_rounds", 0) < EXTRA_CONFLICT_ROUNDS
         if extra or rounds_left(job):
             allowance = (Effect("grant_conflict_round"),) if extra else ()
-            ci = (Effect("record_round_ci", (job["review_head"],)),) if job.get("review_head") else ()
-            return _transition("build", reason, reviewed, *ci, *allowance, Effect("next_round"),
+            return _transition("build", reason, *reviewed, *ci, *allowance, Effect("next_round"),
                                Effect("record_merge_failure", (reason,)), legacy_target="needs-human" if conflict else None)
-    keep = (reviewed,) if conflict else ()
+    keep = reviewed if conflict else ()
     escalation = Effect("escalate", (reason, True)) if conflict else Effect("escalate", (reason,))
-    return _transition("needs-human", reason, *keep, escalation)
+    return _transition("needs-human", reason, *keep, *(ci if at_gate else ()), escalation)
 
 
 def _progression(job, facts, target, max_rounds):
@@ -232,7 +234,7 @@ def _progression(job, facts, target, max_rounds):
             return _transition("needs-human", why, Effect("escalate_build", (report,)))
         return Decision("send", f"build.md starts with {report}; its first line must be STATUS: READY, PARTIAL or BLOCKED.")
     if stage == "gate":
-        return _gate(job, facts)
+        return _merge_failure(job, facts) if facts.merge_outcome == "conflict" else _gate(job, facts)
     if stage == "review":
         return _review(job, facts)
     if stage == "approve":
@@ -287,7 +289,7 @@ def decide(job, facts=None, *, target=None, intent="advance", max_rounds=0):
         return Decision("refuse", f'{job["id"]}: {old} → {target} is not a legal transition')
     facts = facts or Facts()
     if facts.merge_outcome is not None and not (
-        old == "merging" or (old == "approve" and facts.merge_outcome == "conflict")
+        old == "merging" or (old in {"gate", "approve"} and facts.merge_outcome == "conflict")
     ):
         return Decision("refuse", f'{job["id"]} is in {old}, not merging')
     decision = _progression(job, facts, target, max_rounds)

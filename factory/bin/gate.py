@@ -3,6 +3,7 @@
 
 Usage:
   gate <job-id>            write round-N/checks.md; exit 0 on PASS, 1 on FAIL (job in stage gate)
+                           exit 3 when a base conflict skips the checks
   gate <job-id> --merge    same, as round-N/merge-checks.md (job merge runs it)
   gate --hook              builder SubagentStop hook: run the checks once, exit 2 on failure
 
@@ -279,6 +280,12 @@ def gate(job_id, merge):
     if not merge and job["stage"] != "gate":
         die(f"{job_id} is in {job['stage']}, not gate: the round gate runs after "
             f"`factory/bin/job advance {job_id} gate`; `job next {job_id}` says what to do now")
+    if not merge:
+        # The job command holds the state lock only during preflight. Checks
+        # can wait for a heavy slot or record their wait without that lock.
+        preflight = subprocess.run([str(FACTORY / "bin" / "job"), "_gate-preflight", job_id, str(job["round"])])
+        if preflight.returncode:
+            sys.exit(3 if preflight.returncode == 3 else 2)
     round_dir = FACTORY / "jobs" / job_id / f"round-{job['round']}"
     # Local trackers have no remote: the job records which base ref it forked from.
     base_ref = job.get("base_ref", f"origin/{CONFIG['base_branch']}")
