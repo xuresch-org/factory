@@ -49,10 +49,16 @@ checkout belongs to the user and to other jobs: never edit it.
    do the rest of the round. `SYNC: MERGED` means new work landed on the base;
    make sure your change still fits it (when it says the factory regenerated
    a lockfile, that is done). `round-<N>/merge-back.md` means the base merge
-   failed, before approval or after it; fix what it says. When the only fix is
-   merging the base, or a `feedback-*.md` starts with `# Merge-only feedback`,
-   resolve the base merge and change nothing else: a round whose change stays
+   failed: at the gate (no checks or reviews ran), before approval or after
+   it. When the job comes back to build with one, read it and
+   `round-<N>/base-sync.md` before anything else, and fix what they say.
+   When the only fix is merging the base, or a `feedback-*.md` starts with
+   `# Merge-only feedback`, resolve the base merge and change nothing else: a round whose change stays
    the same keeps its reviews and approval.
+   **A test from the base keeps its preconditions.** When a test that came
+   from the base conflicts with your change, resolve it so the base's setup
+   and assertions stay as the base has them, and add a second case for your
+   job's new path next to it.
    **Lockfiles are never hand-merged.** When a lockfile conflicts
    (`pnpm-lock.yaml`, `package-lock.json`, `yarn.lock`, `bun.lock`,
    `Cargo.lock`, `uv.lock`), take the base's version
