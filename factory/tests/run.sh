@@ -248,6 +248,10 @@ elif cmd == ["issue", "list"]:  # open issues with every --label given (AND), fr
     found = [load(f.name) for f in sorted(d.glob("issue-*.json"))]
     print(json.dumps([{"number": i["number"], "title": i["title"]} for i in found
                       if i["state"] == "OPEN" and all(w in [l["name"] for l in i["labels"]] for w in want)]))
+elif cmd == ["api", "--paginate"] and args[2].startswith("repos/{owner}/{repo}/issues?state=open"):
+    found = [load(f.name) for f in sorted(d.glob("issue-*.json"))]
+    open_issues = [i for i in found if i["state"] == "OPEN"]
+    print("".join(json.dumps(open_issues[i:i + 2]) for i in range(0, len(open_issues), 2)) or "[]")
 elif cmd == ["issue", "create"]:  # a new issue-<n>.json with every --label given
     n = max([int(f.stem.split("-")[1]) for f in d.glob("issue-*.json")], default=0) + 1
     save(f"issue-{n}.json", {"number": n, "title": opt("--title"), "body": opt("--body"), "author": {"login": "op"},
@@ -861,6 +865,48 @@ EOF
   check "capitalised" "$(cat .scratch/f/issues/02-*.md)" "It was too big" &&
   check "recorded" "$(field "$id" "d['follow_ups'][0]['issue']")" "f/02" &&
   check "only once" "$(ls .scratch/f/issues/ | grep -c '^0[2-9]-')" "1"
+}
+
+t_review_and_approval_follow_ups_use_existing_parent_issues() {
+  new_gh_repo followups-from-reviews
+  gh_issue 1 Parent
+  gh_issue 2 Unrelated
+  gh_issue 3 'fix(web): use the shared password input in the reset-password form' \
+    'Follow-up from #1. Use the existing component in `apps/web/src/components/reset-password-form.tsx`.'
+  gh_issue 4 "Add a reset audit entry" "Follow-up of #2."
+  local id jd
+  id=$(gh_to_merging 1) || return 1
+  jd="factory/jobs/$id"
+  cat >> "$jd/round-1/review-code.md" <<'MD'
+
+## Follow-ups
+- Use the shared password input on the reset-password form: Update `reset-password-form.tsx`.
+- Add a reset audit entry: Record password reset completion in `audit.ts`.
+- [nit] A small rename.
+
+## Notes
+- A nit about spacing.
+MD
+  cat >> "$jd/decision.md" <<'MD'
+
+## Follow-ups
+- Add reset audit entry: Same request from review in `audit.ts`.
+- Add accessibility docs: Explain how to exercise the screen.
+
+## Notes for later
+- Another advisory note.
+MD
+  J merge "$id" >/dev/null &&
+  check "records the open issue already filed for the parent" \
+    "$(field "$id" "d['follow_ups'][0]['issue']")" '3' &&
+  check "only the two new follow-ups were created" "$(grep -c '^issue create' "$GH_LOG")" '2' &&
+  check "the review source is recorded" "$(cat "$GH/issue-5.json")" 'round-1/review-code.md' &&
+  check "an approver follow-up was filed" "$(cat "$GH/issue-6.json")" 'Add accessibility docs' || return 1
+  job_set "$id" "d.pop('follow_ups')" &&
+  gh_issue_set 5 'i["title"] = "Retitled audit issue"' &&
+  jobpy "j.create_follow_ups(j.load('$id'), include_reviews=True)" &&
+  check "lookup prevents new issues even after losing local state" "$(grep -c '^issue create' "$GH_LOG")" '2' &&
+  check "the marker found the retitled issue" "$(field "$id" "[f['issue'] for f in d['follow_ups']]")" "['3', '5', '6']"
 }
 
 t_hold_resume_rewind_route() {

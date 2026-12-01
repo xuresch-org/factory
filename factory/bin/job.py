@@ -105,6 +105,7 @@ runs while its issue is `ready-for-agent`, waits as `needs-info` or
 import contextlib
 import fcntl
 import fnmatch
+import hashlib
 import json
 import os
 import re
@@ -2173,11 +2174,10 @@ def transition_decision(job, target=None, *, review_ci=None):
 def close_merged(job):
     archive_decision(job)
     rough = problems(job)
-    if (job_dir(job["id"]) / "intake.md").exists():
-        try:  # the scope held to the end: what intake left out becomes tickets now
-            create_follow_ups(job)
-        except Exception as e:
-            print(f"{job['id']}: couldn't file the follow-ups: {str(e).strip()[:200]}", file=sys.stderr)
+    try:
+        create_follow_ups(job, include_reviews=True)
+    except Exception as e:
+        print(f"{job['id']}: couldn't file the follow-ups: {str(e).strip()[:200]}", file=sys.stderr)
     waited = {"needs-human": "human", "paused": "human", "needs-info": "info"}.get(job["stage"])
     TICKETS.done(job["issue"], merge_summary(job, rough), waited=waited,
                  why=f"{job['title']} (factory job {job['id']})")
@@ -2880,51 +2880,130 @@ def cmd_slice_done(job, k):
     finish_slices(job)
 
 
-# ---- Follow-ups: what intake left out becomes a ticket ----------------------
+# ---- Follow-ups: explicitly deferred work becomes a ticket ------------------
 
 
-def follow_ups(intake):
-    """`- <title>: <why>` bullets under intake.md's `## Follow-ups`."""
-    body = section(intake, "Follow-ups") or ""
+def follow_ups(path):
+    """Explicit `- <title>: <why>` bullets under `## Follow-ups`."""
+    body = section(path, "Follow-ups") if path.is_file() else ""
     out = []
-    for line in body.splitlines():
+    for line in (body or "").splitlines():
         m = re.match(r"^\s*[-*]\s+(.+?)(?::\s+(.+))?$", line)
-        if m and m.group(1).strip().lower() not in {"none", "none."}:
-            out.append((m.group(1).strip().rstrip("."), (m.group(2) or "").strip()))
+        if not m:
+            continue
+        title = m[1].strip().rstrip(".")
+        if not title or title.casefold() == "none" or re.match(r"(?:F\d+\s+)?\[(?:nit|advisory)\]", title, re.I):
+            continue
+        out.append((title, (m[2] or "").strip()))
     return out
 
 
-def create_follow_ups(job):
-    """File each follow-up once, as needs-triage: a human triages it like any
-    ticket. An accepted job files them when it merges, not at intake: until
-    then they stand in the intake comment, and a human who wants one in this
-    ticket says so before it becomes an issue. With labels.factory set it carries that label too, so it comes
-    back to the factory once triage makes it ready-for-agent."""
-    d = job_dir(job["id"])
-    done = {f["title"] for f in job.get("follow_ups") or []}
-    created = []
-    for title, why in follow_ups(d / "intake.md"):
-        if title in done:
+def follow_up_title(title):
+    title = re.sub(r"^[\w-]+(?:\([^)]+\))?!?:\s+", "", title.casefold())
+    return " ".join(re.sub(r"[^\w]+", " ", title).split())
+
+
+def follow_up_key(parent, title):
+    return hashlib.sha256(f"{parent}\0{follow_up_title(title)}".encode()).hexdigest()
+
+
+def follow_up_context(title, body):
+    """A title with minor wording differences needs a shared file to match."""
+    words = tuple(word for word in follow_up_title(title).split() if word not in {"a", "an", "the", "in", "on"})
+    files = re.findall(r"`([\w./-]+\.[\w]+)(?::\d+)?`", body)
+    return {(words, Path(file).name) for file in files}
+
+
+def open_parent_follow_ups(job):
+    """Find open tracker issues that reference the parent, including existing manual tickets."""
+    parent = str(job["issue"])
+    if GITHUB:
+        issues = gh_api_list("repos/{owner}/{repo}/issues?state=open&per_page=100")
+        reference = rf"(?<![\w/&#])#{re.escape(parent)}\b|/issues/{re.escape(parent)}\b"
+    else:
+        folder = ticket_path(parent).parent
+        issues = (local_issue(issue_key(str(path))) for path in folder.glob("[0-9]*.md"))
+        reference = rf"(?<![\w/]){re.escape(parent)}\b"
+    existing, by_context = {}, {}
+    for issue in issues:
+        if ("pull_request" in issue or str(issue["number"]) == parent
+                or issue.get("state", "").upper() != "OPEN"):
             continue
-        origin = f"Follow-up from {job['issue']} (factory job {job['id']}): intake left this out of that job."
-        why = why[:1].upper() + why[1:]
-        body = f"{origin}\n\n{why}".strip()
-        if GITHUB:
-            url = gh("issue", "create", "--label", LABELS["returned"],
-                     *(["--label", FACTORY_LABEL] if FACTORY_LABEL else []), "--title", title,
-                     "--body", f"{body}\n\nFollow-up of #{job['issue']}.").strip()
-            ref = url.rsplit("/", 1)[-1]
-        else:
-            folder = ticket_path(job["issue"]).parent
-            numbers = [int(p.name.split("-")[0]) for p in folder.glob("*.md") if p.name[:2].isdigit()]
-            nn = f"{max(numbers, default=0) + 1:02d}"
-            path = folder / f"{nn}-{slugify(title)}.md"
-            path.write_text(f"# {nn}: {title}\n\n{body}\n\n**Blocked by:** None\n\n"
-                            + (f"**Labels:** {FACTORY_LABEL}\n\n" if FACTORY_LABEL else "")
-                            + f"**Status:** {LABELS['returned']}\n")
-            ref = f"{folder.parent.name}/{nn}"
-        job.setdefault("follow_ups", []).append({"title": title, "issue": ref})
-        created.append(f"{ref}: {title}")
+        body = issue.get("body") or ""
+        key = re.search(r"<!-- factory:follow-up ([0-9a-f]{64}) -->", body)
+        if key:
+            existing[key[1]] = str(issue["number"])
+        if re.search(reference, body):
+            title = issue["title"] if GITHUB else re.sub(r"^\d+:\s*", "", issue["title"])
+            existing[follow_up_key(parent, title)] = str(issue["number"])
+            for context in follow_up_context(title, body):
+                by_context.setdefault(context, set()).add(str(issue["number"]))
+    return existing, by_context
+
+
+def follow_up_sources(job, include_reviews):
+    folder = job_dir(job["id"])
+    yield folder / "intake.md"
+    if include_reviews:
+        for n in range(1, job["round"] + 1):
+            rd = round_dir(job, n)
+            yield from sorted(rd.glob("review-*.md"))
+            yield from sorted(rd.glob("decision*.md"))
+        yield folder / "decision.md"
+
+
+def file_follow_up(job, title, body):
+    if GITHUB:
+        url = gh("issue", "create", "--label", LABELS["returned"],
+                 *(["--label", FACTORY_LABEL] if FACTORY_LABEL else []), "--title", title,
+                 "--body", f"{body}\n\nFollow-up of #{job['issue']}.").strip()
+        return url.rsplit("/", 1)[-1]
+    folder = ticket_path(job["issue"]).parent
+    numbers = [int(p.name.split("-")[0]) for p in folder.glob("*.md") if p.name[:2].isdigit()]
+    nn = f"{max(numbers, default=0) + 1:02d}"
+    path = folder / f"{nn}-{slugify(title)}.md"
+    path.write_text(f"# {nn}: {title}\n\n{body}\n\n**Blocked by:** None\n\n"
+                    + (f"**Labels:** {FACTORY_LABEL}\n\n" if FACTORY_LABEL else "")
+                    + f"**Status:** {LABELS['returned']}\n")
+    return f"{folder.parent.name}/{nn}"
+
+
+def create_follow_ups(job, include_reviews=False):
+    """Find or file each explicit follow-up. Accepted jobs file them at merge."""
+    d = job_dir(job["id"])
+    parent = str(job["issue"])
+    recorded = job.get("follow_ups") or []
+    done = {f.get("source_key") or follow_up_key(parent, f["title"]) for f in recorded}
+    refs = {f["issue"] for f in recorded if f.get("issue")}
+    pending = {}
+    for source in follow_up_sources(job, include_reviews):
+        for title, why in follow_ups(source):
+            key = follow_up_key(parent, title)
+            if key not in done:
+                pending.setdefault(key, (title, why, source.relative_to(d)))
+    if not pending:
+        return []
+    existing, by_context = open_parent_follow_ups(job)
+    created = []
+    for key, (title, why, source) in pending.items():
+        contexts = follow_up_context(title, why)
+        ref = existing.get(key)
+        if not ref:
+            matches = {found for context in contexts for found in by_context.get(context, ())}
+            if len(matches) == 1:
+                ref = matches.pop()
+        if not ref:
+            origin = f"Follow-up from {parent} (factory job {job['id']}, {source})."
+            why = why[:1].upper() + why[1:]
+            body = f"<!-- factory:follow-up {key} -->\n\n{origin}\n\n{why}".rstrip()
+            ref = file_follow_up(job, title, body)
+            created.append(f"{ref}: {title}")
+        for context in contexts:
+            by_context.setdefault(context, set()).add(ref)
+        if ref not in refs:
+            job.setdefault("follow_ups", []).append({"title": title, "issue": ref, "source_key": key})
+            save(job)
+            refs.add(ref)
     if created:
         TICKETS.comment(job["issue"], "### Factory: follow-ups filed\n\n"
                 + "\n".join(f"- {c}" for c in created)
