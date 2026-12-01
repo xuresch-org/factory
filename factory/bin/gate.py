@@ -41,7 +41,6 @@ import fnmatch
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 import time
@@ -315,8 +314,8 @@ def run_gate(job, merge):
     job_id, worktree = job["id"], job["worktree"]
     round_dir = FACTORY / "jobs" / job_id / f"round-{job['round']}"
     if not merge:
-        # The job command holds the state lock only during preflight. Checks
-        # can wait for a heavy slot or record their wait without that lock.
+        # Snapshot build.md during the locked preflight so the checks can run
+        # without the job lock even if a rewind later opens another round.
         preflight = subprocess.run([str(FACTORY / "bin" / "job"), "_gate-preflight", job_id, str(job["round"])])
         if preflight.returncode:
             sys.exit(3 if preflight.returncode == 3 else 2)
@@ -352,9 +351,6 @@ def run_gate(job, merge):
     name = "merge-checks" if merge else "checks"
     (round_dir / f"{name}.log").write_text(log)
     if not merge:
-        build = round_dir.parent / "build.md"
-        if build.is_file():
-            shutil.copyfile(build, round_dir / build.name)
         try:
             report_job.write(worktree, base_ref, round_dir, verdict, lcov_before, lcov_after)
         except Exception as error:  # a report never changes the gate's verdict

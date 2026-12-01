@@ -487,6 +487,39 @@ t_gate_keeps_each_round_build() {
   check "the first copy survives the next build" "$(cat "$d/round-1/build.md")" 'Round one build.'
 }
 
+t_archives_builds_when_rounds_end_without_gate() {
+  new_repo round-build-no-gate; ticket 01 One; commit_all
+  local id d
+  id=$(to_build 01 low none) || return 1
+  d="factory/jobs/$id"
+  printf 'STATUS: BLOCKED\n\n## Blocked\nWhich format?\n' > "$d/build.md"
+  J advance "$id" needs-human >/dev/null &&
+  cmp "$d/build.md" "$d/round-1/build.md" &&
+  [[ ! -e "$d/round-1/checks.md" ]] || return 1
+
+  # A job can already be waiting for feedback when the archive behavior is installed.
+  rm "$d/round-1/build.md" &&
+  printf 'Use JSON.\n' | J feedback "$id" >/dev/null &&
+  cmp "$d/build.md" "$d/round-1/build.md" || return 1
+  printf 'STATUS: PARTIAL\n\n## Remaining\nUpdate the reader.\n' > "$d/build.md"
+  printf 'Revise the spec.\n' | J rewind "$id" spec >/dev/null &&
+  cmp "$d/build.md" "$d/round-2/build.md" &&
+  check "the first archive survives another round" "$(cat "$d/round-1/build.md")" 'Which format?' || return 1
+
+  printf '# Revised spec\n' > "$d/spec.md"
+  J advance "$id" build >/dev/null &&
+  printf 'Change course before the builder reports.\n' | J rewind "$id" build >/dev/null &&
+  [[ ! -e "$d/round-3/build.md" ]] &&
+  cmp "$d/build.md" "$d/round-2/build.md" || return 1
+
+  printf 'STATUS: PARTIAL\n\n## Remaining\nWrite the compatibility notes.\n' > "$d/build.md"
+  printf 'Revise the implementation.\n' | J rewind "$id" build >/dev/null &&
+  cmp "$d/build.md" "$d/round-4/build.md" || return 1
+  printf 'STATUS: PARTIAL\n\n## Remaining\nRun the test matrix.\n' > "$d/build.md"
+  printf 'The work is no longer needed.\n' | J reject "$id" >/dev/null &&
+  cmp "$d/build.md" "$d/round-5/build.md"
+}
+
 t_archives_decisions_and_counts_build_rounds() {
   new_repo decision-history; ticket 01 One '**Factory:** hold after spec'; commit_all
   local id jd n

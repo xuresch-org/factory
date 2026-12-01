@@ -1119,6 +1119,23 @@ def require(cond, msg):
         raise Refused(msg)
 
 
+def archive_build(job, *, refresh=False):
+    """Keep the live report for the builder and snapshot it for this round."""
+    rd = round_dir(job)
+    target = rd / "build.md"
+    if target.exists() and not refresh:
+        return
+    started = next((entry_time(h) for h in job.get("history", ())
+                    if h["round"] == job["round"] and h["stage"] == "build"), None)
+    path = rd.parent / target.name
+    # A new round can end before a builder replaces the live report.
+    if started is None or not path.is_file() or path.stat().st_mtime < started:
+        return
+    tmp = target.with_suffix(".tmp")
+    shutil.copyfile(path, tmp)
+    tmp.replace(target)
+
+
 def archive_decision(job):
     """Keep the live decision available and preserve each version before replacement."""
     path = job_dir(job["id"]) / "decision.md"
@@ -2018,6 +2035,7 @@ def grant_conflict_round(job):
 
 
 def next_round(job):
+    archive_build(job)
     archive_decision(job)
     if GITHUB and job.get("pr") and job["round"] and not (round_dir(job) / "ci.md").exists():
         head = job.get("review_head") if job["stage"] in {"review", "approve", "merging"} else None
@@ -2610,6 +2628,8 @@ def cleanup_transition(job):
 
 def finish_transition(job, stage, reason):
     old = job["stage"]
+    if stage == "needs-human" or stage in TERMINAL:
+        archive_build(job)
     after = hold_point(job, old, stage)
     if after:
         pause(job, after, stage)
@@ -3693,6 +3713,7 @@ def cmd_rewind(job, target, text):
         write_issue_md(job)
     absorb_comments(job)
     if target in {"intake", "spec"}:
+        archive_build(job)
         archive_decision(job)
         job["slices"] = None
         job.pop("slice_finish_pending", None)
@@ -4796,10 +4817,8 @@ def finish_merge_failure(job, facts):
 def cmd_gate_preflight(job, round_number):
     require(job["stage"] == "gate" and str(job["round"]) == round_number,
             f"{job['id']} moved on from gate round {round_number}; see `job next {job['id']}`")
+    archive_build(job, refresh=True)
     if conflict := base_preflight(job):
-        build = job_dir(job["id"]) / "build.md"
-        if build.is_file():
-            shutil.copyfile(build, round_dir(job) / build.name)
         print(f"GATE: CONFLICT ({job['id']} round {job['round']})")
         finish_merge_failure(job, conflict)
         sys.exit(3)
