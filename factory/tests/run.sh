@@ -506,6 +506,8 @@ t_archives_decisions_and_counts_build_rounds() {
   J merge "$id" >/dev/null &&
   cmp "$jd/decision.md" "$jd/round-4/decision.md" &&
   check "the archived escalation survives the next approval" "$(cat "$jd/round-3/decision.md")" 'The operator should choose.' &&
+  check "each transition records a reason" "$(field "$id" "all(h.get('reason') for h in d['history'])")" "True" &&
+  check "a human resume is identifiable" "$(field "$id" "[h['reason'] for h in d['history']]")" 'human resume after spec' &&
   check "the issue records two builds and two spec rewinds" "$(cat .scratch/f/issues/01-t.md)" 'after 2 build rounds and 2 spec rewinds'
 }
 
@@ -2254,9 +2256,14 @@ t_gh_approved_merge_closes_issue() {
   new_gh_repo ghopen; gh_issue 1 One
   local id; id=$(gh_to_approve 1) || return 1
   J advance "$id" approve >/dev/null
-  printf 'ESCALATE\n\n## Summary\n- needs a look\n\n## Why\nx\n' > "factory/jobs/$id/decision.md"
+  printf 'ESCALATE\n\n## Summary\n- needs a look\n\n## Why\nx\n\n## For the human\nCan we roll this out now?\n- Approve the changed default.\n' > "factory/jobs/$id/decision.md"
   J advance "$id" needs-human >/dev/null; echo "ok, merge it" | J approve "$id" >/dev/null 2>&1
   check "merged" "$(field "$id" "d['stage']")" "merged" &&
+  check "approval records the human's questions" "$(cat "factory/jobs/$id/approval.md")" \
+    $'## Decision answered\nCan we roll this out now?\n- Approve the changed default.' &&
+  check "merge and its gate exited successfully" \
+    "$(field "$id" "[(r['command'], r['exit_code'], r['ended'] >= r['started']) for h in d['history'] for r in h.get('runs', []) if r['command'] in ('merge', 'merge gate')]")" \
+    "[('merge', 0, True), ('merge gate', 0, True)]" &&
   check "issue closed" "$(python3 -c "import json; print(json.load(open('$GH/issue-1.json'))['state'])")" "CLOSED" &&
   check "says why" "$(cat "$GH_LOG")" "it needed a human decision"
 }
@@ -3070,6 +3077,9 @@ SH
   factory/bin/job merge "$id" > "$TMP_ROOT/sync-busy-merge/merge.log" 2>&1 & pid=$!
   trap "touch \"\$MERGE_RELEASE\"; wait $pid" EXIT
   await_event "$MERGE_ENTERED" 'merge checks started' || return 1
+  check "the merge and its gate recorded a start before checks finished" \
+    "$(field "$id" "[(r['command'], 'ended' in r) for h in d['history'] for r in h.get('runs', []) if r['command'] in ('merge', 'merge gate')]")" \
+    "[('merge', False), ('merge gate', False)]" || return 1
   out=$(timeout 4 factory/bin/job sync "$id" 2>&1); rc=$?
   check "sync by job ID returns while the merge is alive" "[$rc] $out" '[0]' &&
   check "sync reports the busy job" "$out" 'Sync skipped.' &&
@@ -3096,6 +3106,9 @@ SH
   out=$(timeout 3 factory/bin/gate "$id" --background) &&
   check "launch returns a status path" "$out" "Result: $rd/gate-run.json" &&
   await_event "$BG_GATE_ENTERED" 'round checks started' &&
+  check "live gate has a start without an exit" \
+    "$(field "$id" "[(r['command'], bool(r['started']), 'exit_code' in r) for r in d['history'][-1]['runs']]")" \
+    "[('gate', True, False)]" &&
   check "next shows the gate in progress" "$(J next "$id")" 'wait: round gate is running' &&
   check "a duplicate launch is refused" "$(factory/bin/gate "$id" --background 2>&1)" 'gate is already running' &&
   check "review waits for the result" "$(J advance "$id" review 2>&1)" 'round gate is still running' &&
@@ -3108,7 +3121,11 @@ SH
   build_commit "$id" FAIL x && factory/bin/gate "$id" --background >/dev/null &&
   await_event "$rd/gate-run.json" '"exit_code": 1' &&
   [[ $(head -1 "$rd/checks.md") == 'GATE: FAIL' ]] &&
-  check "a failed detached gate points back to the builder" "$(J next "$id")" "advance: factory/bin/job advance $id build"
+  check "a failed detached gate points back to the builder" "$(J next "$id")" "advance: factory/bin/job advance $id build" &&
+  check "both gates keep their timestamps and exits" \
+    "$(field "$id" "[(r['exit_code'], r['ended'] >= r['started']) for r in d['history'][-1]['runs']]")" "[(0, True), (1, True)]" &&
+  J advance "$id" build >/dev/null &&
+  check "build transition names the failed gate" "$(field "$id" "d['history'][-1]['reason']")" 'gate FAIL'
 }
 
 lockfile_repo() {  # lockfile_repo <name> <regenerate command> [gh]: deps/*.txt and a deps.lock generated from them
@@ -3473,7 +3490,7 @@ t_gh_ci_fix_carries_unchanged_reviews() {
 }
 
 t_gh_ci_recovers_before_builder_dispatch() {
-  local case id out previous current calls
+  local case id out previous current calls original
   for case in approve merge failed moved; do
     new_gh_repo "ghci-recovered-$case"; gh_issue 1 One
     touch "$CALLS"
@@ -3491,6 +3508,7 @@ t_gh_ci_recovers_before_builder_dispatch() {
     previous="factory/jobs/$id/round-1"
     current="factory/jobs/$id/round-2"
     [[ $(field "$id" "d['stage'], d['round']") == "('build', 2)" ]] || return 1
+    original=$(cat "$previous/ci.md")
     if [[ $case != failed ]]; then
       gh_pr_set "pr['statusCheckRollup'] = [{'name': 'test', 'status': 'COMPLETED', 'conclusion': 'SUCCESS'}]"
     fi
@@ -3512,7 +3530,11 @@ t_gh_ci_recovers_before_builder_dispatch() {
         cmp "$previous/review-code.md" "$current/review-code.md" &&
         check "reports why no builder ran" "$out" 'skipped the builder' || return 1
         if [[ $case == approve ]]; then
-          [[ $(field "$id" "d['stage']") == approve ]] || return 1
+          [[ $(field "$id" "d['stage']") == approve &&
+             $(cat "$previous/ci.prev.md") == "$original" && $original == 'CI: FAIL'* ]] || return 1
+          check "history says why the build opened and why it was skipped" \
+            "$(field "$id" "d['history'][-2]['reason'], d['history'][-1]['reason']")" \
+            "CI: FAIL after rerun on PR #7. See round-1/ci.md.', 'CI: PASS before builder dispatch" || return 1
           check "can start the approver" "$(J next "$id")" "start $id approver" || return 1
         else
           [[ $(field "$id" "d['stage'], d['approved']['round']") == "('merging', 2)" &&
@@ -5295,6 +5317,8 @@ t_lifecycle_merge_gate_failure_does_not_get_extra_round() {
   printf 'APPROVE\n\n## Why\nok\n' > "factory/jobs/$id/decision.md"
   echo fail > FAIL && git add FAIL && git commit -qm "master breaks gate" || return 1
   check "failing merge gate escalates" "$(J merge "$id")" "needs-human: The gate failed" &&
+  check "the failed merge gate exit is still recorded" \
+    "$(field "$id" "[r['exit_code'] for h in d['history'] for r in h.get('runs', []) if r['command'] == 'merge gate']")" "[1]" &&
   check "no extra round" "$(field "$id" "d['stage'], d['round'], d['round_limit']")" "('needs-human', 1, 1)"
 }
 

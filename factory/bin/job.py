@@ -760,6 +760,49 @@ def add_heavy_wait(job, role, seconds, blocker=None, pool="heavy"):
         save(job)
 
 
+def record_transition(job, reason, **details):
+    job.setdefault("history", []).append({"stage": job["stage"], "round": job["round"],
+                                          "at": now(), "t": time.time(),
+                                          "reason": reason.partition("\n")[0], **details})
+
+
+def record_run(job, command, run_id, exit_code=None):
+    """Keep process timings on the stage where they began, even if it moved on."""
+    history = job["history"]
+    if exit_code is None:
+        history[-1].setdefault("runs", []).append({"command": command, "id": run_id, "started": now()})
+    else:
+        run_info = next((item for entry in reversed(history) for item in entry.get("runs", ())
+                         if item["id"] == run_id and item["command"] == command), None)
+        if run_info is None:
+            return
+        run_info.update(ended=now(), exit_code=exit_code)
+    save(job)
+
+
+@contextlib.contextmanager
+def history_run(job, command):
+    run_id = f"{os.getpid()}-{time.time_ns()}"
+    record_run(job, command, run_id)
+    result = {"exit_code": 0}
+    try:
+        yield result
+    except SystemExit as error:
+        result["exit_code"] = error.code if isinstance(error.code, int) else int(error.code is not None)
+        raise
+    except KeyboardInterrupt:
+        result["exit_code"] = 130
+        raise
+    except Exception:
+        result["exit_code"] = 1
+        raise
+    finally:
+        # Merge can save a freshly loaded job when it starts a retro worker.
+        latest = jobfiles.load_job(JOBS, job["id"])
+        record_run(latest, command, run_id, result["exit_code"])
+        job["history"] = latest["history"]
+
+
 def all_jobs():
     if not JOBS.exists():
         return []
@@ -2426,8 +2469,24 @@ def publish_round_report(job):
 def record_round_ci(job, head, ci=None, *, n=None):
     ci = ci or ci_status(job, head)
     path = round_dir(job, n) / "ci.md"
-    if ci and (not ci.startswith("CI: UNKNOWN\n") or not path.exists()):
-        path.write_text(ci)
+    if not ci:
+        return
+    old = path.read_text() if path.exists() else None
+    if ci == old or (old is not None and ci.startswith("CI: UNKNOWN\n")):
+        return
+    if old and old.startswith("CI: FAIL\n"):
+        previous = path.with_name("ci.prev.md")
+        version = 1
+        while previous.exists() and previous.read_text() != old:
+            version += 1
+            previous = path.with_name(f"ci.prev-{version}.md")
+        if not previous.exists():
+            tmp = previous.with_suffix(".tmp")
+            tmp.write_text(old)
+            tmp.replace(previous)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(ci)
+    tmp.replace(path)
 
 
 def open_approval(job):
@@ -2500,7 +2559,7 @@ def apply_effects(job, decision):
     }
     for effect in decision.effects:
         if effect.name == "finish":
-            return finish_transition(job, decision.stage)
+            return finish_transition(job, decision.stage, decision.reason)
         effects[effect.name](job, *effect.args)
 
 
@@ -2539,12 +2598,13 @@ def cleanup_transition(job):
         cleanup_slice(job, s["n"], check=False)
 
 
-def finish_transition(job, stage):
+def finish_transition(job, stage, reason):
     old = job["stage"]
     after = hold_point(job, old, stage)
     if after:
         pause(job, after, stage)
         stage = "paused"
+        reason = f"paused after {after}: {reason}"
     elif stage == "build" and old in {"spec", "gate", "review", "approve", "needs-human", "merging"}:
         sync_with_base(job)  # a paused job syncs when it resumes
     if stage == "build" and old in {"spec", "paused"}:
@@ -2567,7 +2627,7 @@ def finish_transition(job, stage):
     except Refused:
         pass  # neither does a comment check
     close_overlap_waits(job)
-    job.setdefault("history", []).append({"stage": stage, "round": job["round"], "at": now(), "t": time.time()})
+    record_transition(job, reason)
     return job
 
 
@@ -3491,7 +3551,7 @@ def cmd_resume(job, note=""):
     job.pop("paused")
     if job["stage"] == "build":  # it may have waited for hours: build on the current base
         sync_with_base(job)
-    job.setdefault("history", []).append({"stage": job["stage"], "round": job["round"], "at": now(), "t": time.time()})
+    record_transition(job, f"human resume after {p['after']}")
     save(job)
     resumed = f"{job['id']}: resumed at {job['stage']}" + (f" with your edited {f.name}" if edited else "")
     if job["stage"] == "build" and unfinished_slices(job):
@@ -3541,8 +3601,7 @@ def cmd_rewind(job, target, text):
     TICKETS.resume(job["issue"])
     job["stage"], job["ended"] = target, None
     close_overlap_waits(job)
-    job.setdefault("history", []).append({"stage": target, "round": job["round"],
-                                          "rewind": True, "at": now(), "t": time.time()})
+    record_transition(job, decision.reason, rewind=True)
     save(job)
     role = {"intake": "intake", "spec": "spec", "build": "builder"}[target]
     how = (f"`job send {job['id']} builder` or `job start` it" if role == "builder" else f"`job start {job['id']} {role}`")
@@ -4073,12 +4132,12 @@ def cmd_create(number):
         "stage": "intake", "round": 0, "round_limit": CONFIG["max_rounds"],
         "intake": None, "agents": None, "gate": None, "reviews": {},
         "dispatch": {}, "cost_usd": 0.0, "heavy_wait_s": {}, "started": now(), "ended": None,
-        "history": [{"stage": "intake", "round": 0, "at": now(), "t": time.time()}],
         "holds": holds,
         "commit_format": "conventional",  # the gate checks commit subjects and the PR title
     }
     if isinstance(version := CONFIG.get("template_version"), dict):
         job["template_version"] = version
+    record_transition(job, "created from the issue")
     write_issue_md(job)
     save(job)
     print(job_id)
@@ -4448,7 +4507,7 @@ def cmd_queue(args=()):
 def build_history_counts(job):
     """Rounds that reached build, and returns to spec after the initial intake."""
     history = job.get("history") or []
-    builds = {h["round"] for h in history if h["stage"] == "build"}
+    builds = {h["round"] for h in history if h["stage"] == "build" and not h.get("builder_skipped")}
     rewinds = sum(h["stage"] == "spec" and (h.get("rewind") or prev["stage"] != "intake")
                   for prev, h in zip(history, history[1:]))
     return len(builds), rewinds
@@ -4641,6 +4700,11 @@ def cmd_gate_preflight(job, round_number):
 
 
 def cmd_merge(job):
+    with history_run(job, "merge"):
+        return merge_job(job)
+
+
+def merge_job(job):
     warn_dirty_protected_paths(jbase(job))
     sync(job)
     if job["stage"] == "approve":
@@ -4681,10 +4745,11 @@ def cmd_merge(job):
                                   merge_conflict_reason(job, out, note) if conflict
                                   else f"Couldn't merge {jbase(job)} into the branch:\n\n```\n{out}\n```")
         # This process owns the job lock. Record the child's wait here.
-        with tempfile.TemporaryFile(mode="w+t") as wait:
+        with history_run(job, "merge gate") as gate_run, tempfile.TemporaryFile(mode="w+t") as wait:
             fd = wait.fileno()
             gate = subprocess.run([str(BIN / "gate"), job["id"], "--merge"], stdout=subprocess.PIPE,
                                   text=True, env=dict(os.environ, FACTORY_GATE_WAIT_FD=str(fd)), pass_fds=(fd,))
+            gate_run["exit_code"] = gate.returncode
             wait.seek(0)
             if recorded := wait.read():
                 add_heavy_wait(job, "gate", *json.loads(recorded))
@@ -5088,8 +5153,12 @@ def cmd_approve(job):
         if base_preflight(job):
             die("the base still conflicts with the branch; use `job feedback --merge-only` to send it back")
         job.pop("merge_conflict_blocked")
-    (job_dir(job["id"]) / "approval.md").write_text(
-        f"APPROVED\n\nBy @{operator()} after the job escalated.\n")
+    d = job_dir(job["id"])
+    decision = d / "decision.md"
+    question = (section(decision, "For the human") or section(decision, "Why")
+                or decision.read_text().partition("\n")[2].strip())
+    (d / "approval.md").write_text(f"APPROVED\n\nBy @{operator()} after the job escalated.\n\n"
+                                    f"## Decision answered\n{question}\n")
     save(advance(sync(job), "merging"))
     cmd_merge(job)
 
@@ -5541,7 +5610,8 @@ def resume_after_ci(job, previous, head, from_merge):
                     merge_only["head"] = old_head
         open_approval(job)
     stage = "merging" if from_merge else "approve"
-    finish_transition(job, stage)
+    job["history"][-1]["builder_skipped"] = True
+    finish_transition(job, stage, "CI: PASS before builder dispatch")
     save(sync(job))
     print(f"{job['id']}: CI passed on {head[:7]}; skipped the builder and moved to {job['stage']} "
           f"with the previous reviews"
@@ -6184,7 +6254,12 @@ def main(argv):
             return
         if cmd != "claim":
             refresh_claim()
-        if cmd == "_gate-preflight" and len(args) == 2:
+        if cmd == "_gate-run-history" and len(args) in {3, 4}:
+            job_id, command, run_id, *exit_code = args
+            require(Path(job_id).name == job_id and job_id not in {"", ".", ".."}, "invalid job ID")
+            require(command in {"gate", "merge gate"}, "invalid gate command")
+            record_run(load(job_id), command, run_id, int(exit_code[0]) if exit_code else None)
+        elif cmd == "_gate-preflight" and len(args) == 2:
             job_id, round_number = args
             require(Path(job_id).name == job_id and job_id not in {"", ".", ".."}, "invalid job ID")
             cmd_gate_preflight(load(job_id), round_number)

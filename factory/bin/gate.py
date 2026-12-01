@@ -44,6 +44,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -289,9 +290,29 @@ def validate_round(job, merge):
 def gate(job_id, merge, *, expected_round=None):
     job = jobfiles.load_job(FACTORY / "jobs", job_id)
     validate_round(job, merge)
-    worktree = job["worktree"]
     if expected_round is not None and job["round"] != expected_round:
         die(f"{job_id} moved on from gate round {expected_round}")
+    if merge and "FACTORY_GATE_WAIT_FD" in os.environ:
+        return run_gate(job, merge)  # job merge holds the job lock and records this child
+    command = [str(FACTORY / "bin" / "job"), "_gate-run-history", job_id,
+               "merge gate" if merge else "gate", f"{os.getpid()}-{time.time_ns()}"]
+    subprocess.run(command, cwd=REPO, check=True)
+    exit_code = 1
+    try:
+        run_gate(job, merge)
+        exit_code = 0
+    except SystemExit as result:
+        exit_code = result.code
+        raise
+    except KeyboardInterrupt:
+        exit_code = 130
+        raise
+    finally:
+        subprocess.run([*command, str(exit_code)], cwd=REPO, check=True)
+
+
+def run_gate(job, merge):
+    job_id, worktree = job["id"], job["worktree"]
     round_dir = FACTORY / "jobs" / job_id / f"round-{job['round']}"
     if not merge:
         # The job command holds the state lock only during preflight. Checks
