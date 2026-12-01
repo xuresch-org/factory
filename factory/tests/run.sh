@@ -319,6 +319,13 @@ elif cmd == ["issue", "edit"]:  # --add-label / --remove-label (comma-separated)
 elif cmd in (["issue", "comment"], ["pr", "comment"], ["pr", "close"]):
     if cmd == ["issue", "comment"] and (d / f"comment-fail-{args[2]}").exists():
         sys.exit("HTTP 403: Resource not accessible by integration")
+    if cmd == ["issue", "comment"] and "### Factory: spec deviations in " in (opt("--body") or ""):
+        from datetime import datetime, timezone
+        issue_file = f"issue-{args[2]}.json"
+        issue = load(issue_file)
+        issue["comments"].append({"author": {"login": "op"}, "body": opt("--body"),
+                                  "createdAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")})
+        save(issue_file, issue)
 elif cmd == ["issue", "close"]:  # close-fail: GitHub refuses
     if (d / "close-fail").exists():
         sys.exit("HTTP 403: Resource not accessible by integration")
@@ -4261,6 +4268,66 @@ t_gh_needs_a_human_asked_early() {
   printf 'STATUS: BLOCKED\n\n## Summary\n- x\n' > "factory/jobs/$id/build.md"
   echo 'other' | J rewind "$id" build >/dev/null 2>&1
   check "not posted twice" "$(grep -c '^issue comment 1' "$GH_LOG")" "$n"
+}
+
+t_gh_spec_deviations_are_asked_early() {
+  new_gh_repo gh-deviations; gh_issue 1 One
+  local id jd first already agreed
+  id=$(J create 1) || return 1
+  jd="factory/jobs/$id"
+  intake "$id" low none
+  factory/bin/route "$id" >/dev/null && J advance "$id" spec >/dev/null || return 1
+  echo '# Spec' > "$jd/spec.md"
+  J advance "$id" build >/dev/null && build_commit "$id" y.txt change || return 1
+  (cd ".worktrees/$id" && git push -qu origin "factory/$id" &&
+   gh pr create --draft --base master --head "factory/$id" --title "feat: t" --body b >/dev/null) || return 1
+  first='R1: The flag defaults to off.'
+  already='R2: The option was removed.'
+  agreed='R3: The report appears below the list.'
+  printf '# Accepted by a human\n\n- Operator approved %s\n' "$already" > "$jd/accepted.md"
+  gh_comment 1 op OWNER 2026-01-01T00:00:02Z "Yes: $agreed"
+  ready "$id"
+  printf '\n## Deviations from spec\n- %s\n- %s\n- %s\n' "$first" "$already" "$agreed" >> "$jd/build.md"
+  J advance "$id" gate >/dev/null &&
+  check "the deviation is asked during the gate handoff" "$(cat "$GH_LOG")" "1. Accept this deviation? $first" &&
+  [[ $(grep -c -F 'Accept this deviation?' "$GH_LOG") == 1 && $(field "$id" "d['stage']") == gate ]] &&
+  check "the prior issue answer was copied" "$(cat "$jd/accepted.md")" "$agreed" &&
+  factory/bin/gate "$id" >/dev/null && J advance "$id" review >/dev/null || return 1
+  review "$id" 1 code CHANGES
+  J advance "$id" build >/dev/null && ready "$id" || return 1
+  printf '\n## Deviations from spec\n- %s\n' "$first" >> "$jd/build.md"
+  job_set "$id" "d.pop('deviation_questions')"
+  J advance "$id" gate >/dev/null &&
+  [[ $(grep -c -F '### Factory: spec deviations' "$GH_LOG") == 1 ]] &&
+  factory/bin/gate "$id" >/dev/null && J advance "$id" review >/dev/null || return 1
+  review "$id" 2 code PASS
+  gh_comment 1 op OWNER 2099-01-01T00:00:00Z $'```\nD1: yes\n```'
+  gh_comment 1 mallory NONE 2099-01-01T00:00:01Z 'D1: yes'
+  J advance "$id" approve >/dev/null &&
+  [[ $(grep -c -F 'answered D1:' "$jd/accepted.md") == 0 ]] || return 1
+  gh_comment 1 op OWNER 2099-01-01T00:00:02Z 'D1: yes'
+  J start "$id" approver >/dev/null &&
+  check "an answer before the approver starts covers the exact deviation" "$(cat "$jd/accepted.md")" \
+    "@op answered D1: yes for $first" &&
+  J send "$id" approver 'Continue approval.' >/dev/null &&
+  [[ $(grep -c -F 'answered D1:' "$jd/accepted.md") == 1 ]]
+}
+
+t_local_spec_deviations_are_asked_early() {
+  new_repo local-deviations; ticket 01 One; commit_all
+  local id jd
+  id=$(to_build 01 low none) && build_commit "$id" y.txt change || return 1
+  jd="factory/jobs/$id"
+  ready "$id"
+  printf '\n## Deviations from spec\n- R1: The flag defaults to off.\n' >> "$jd/build.md"
+  J advance "$id" gate >/dev/null &&
+  check "local ticket gets the early question" "$(cat .scratch/f/issues/01-t.md)" '1. Accept this deviation?' &&
+  [[ $(status_of 01) == ready-for-agent ]] &&
+  factory/bin/gate "$id" >/dev/null && J advance "$id" review >/dev/null || return 1
+  printf '\nD1: no\n' >> .scratch/f/issues/01-t.md
+  review "$id" 1 code PASS
+  J advance "$id" approve >/dev/null &&
+  check "an explicit no stays a no in accepted.md" "$(cat "$jd/accepted.md")" 'answered D1: no for R1: The flag defaults to off.'
 }
 
 t_gh_no_pr_ci_skips_grace() {

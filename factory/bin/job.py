@@ -925,6 +925,8 @@ def write_issue_md(job, issue=None):
         job["issue_seen"] = max([c["createdAt"] for c in issue["comments"]], default=job.get("started") or "")
         job["issue_checked_at"] = time.time()
         job.pop("new_comments", None)
+    if job.get("deviation_questions"):
+        record_deviation_answers(job, issue)
     return issue
 
 
@@ -963,6 +965,8 @@ def check_comments(job, within=COMMENT_CHECK_SECONDS):
     if time.time() - job.get("issue_checked_at", 0) < within:
         return False
     issue = fetch_issue(job["issue"])
+    if job.get("deviation_questions"):
+        record_deviation_answers(job, issue)
     job["issue_checked_at"] = time.time()
     new = [{"id": c.get("id"), "author": c["author"]["login"], "createdAt": c["createdAt"],
             "line": first_text_line(c["body"])} for c in unseen_comments(job, issue)]
@@ -2406,6 +2410,10 @@ def record_build_gate(job, answers, pr):
         job["pr"], job["pr_url"] = pr["number"], pr["url"]
     if answers:
         job.setdefault("answers", {})[str(job["round"])] = answers
+    try:
+        ask_deviations_early(job)
+    except (Refused, OSError, ValueError) as error:
+        print(f"{job['id']}: couldn't post the spec deviations: {str(error).strip()[:200]}", file=sys.stderr)
 
 
 def escalate_build(job, status):
@@ -2493,6 +2501,8 @@ def open_approval(job):
     note_pr_ci(job, first_line(round_dir(job) / "ci.md"))
     if GITHUB and job.get("human_asked"):
         write_issue_md(job)
+    else:
+        refresh_deviation_answers(job, snapshot=True)
     job.pop("approve_carried", None)
     carry_approval(job)
 
@@ -3423,6 +3433,102 @@ def ask_human_early(job):
     notify(f"Factory: {job['id']} (#{job['issue']}) has {len(items)} question(s) for you",
            f"{items[0]}" + (f" (+{len(items) - 1} more)" if len(items) > 1 else "")
            + "\nAnswer on the issue; the build goes on meanwhile.", "default", link_of(job), ["question"])
+
+
+DEVIATION_QUESTION = re.compile(r"^(\d+)\. Accept this deviation\? (.+)$", re.M)
+DEVIATION_REPLY = re.compile(r"^D([1-9]\d*)\s*:\s*(yes|no)[.!]?$", re.I)
+DEVIATION_TEXT_REPLY = re.compile(r"^(yes|no|approved|rejected)\s*:\s*(.+)$", re.I)
+
+
+def deviation_key(text):
+    return " ".join(text.split())
+
+
+def record_deviation_answers(job, issue, items=()):
+    questions = job.get("deviation_questions") or {}
+    texts = {deviation_key(item): item for item in items}
+    texts.update((deviation_key(q["text"]), q["text"]) for q in questions.values())
+    answers = {}
+    for comment in issue["comments"]:
+        if comment["body"].startswith(MARKER) or not trusted(issue, comment):
+            continue
+        at, author = comment["createdAt"], comment["author"]["login"]
+        fence = ""
+        for line in comment["body"].splitlines():
+            marker = line.lstrip()[:3]
+            if marker in {"```", "~~~"} and (not fence or marker == fence):
+                fence = "" if fence else marker
+                continue
+            if fence:
+                continue
+            line = re.sub(r"^\s*[-*+]\s+", "", line.strip())
+            if match := DEVIATION_REPLY.match(line):
+                number, answer = match.groups()
+                if (q := questions.get(number)) and (not GITHUB or at >= q["at"]):
+                    answers[deviation_key(q["text"])] = (at, author, f"D{number}", answer.lower())
+            elif match := DEVIATION_TEXT_REPLY.fullmatch(line):
+                answer, text = match.groups()
+                if (key := deviation_key(text)) in texts:
+                    answers[key] = (at, author, "on the issue", "yes" if answer.lower() in {"yes", "approved"} else "no")
+    path = job_dir(job["id"]) / "accepted.md"
+    previous = path.read_text().splitlines() if path.exists() else ()
+    lines = []
+    for key, (at, author, source, answer) in answers.items():
+        suffix = f" for {texts[key]}"
+        line = f"- {at + ' ' if at else ''}@{author} answered {source}: {answer}{suffix}"
+        latest = next((entry for entry in reversed(previous) if " answered " in entry and entry.endswith(suffix)), None)
+        if line != latest:
+            lines.append(line)
+    if lines:
+        append_acceptance(job, "\n".join(lines) + "\n")
+
+
+def ask_deviations_early(job):
+    body = section(job_dir(job["id"]) / "build.md", "Deviations from spec") or ""
+    items = [re.sub(r"^(?:[-*+]|\d+[.)])\s+", "", line.strip()) for line in body.splitlines() if line.strip()]
+    items = [item for item in items if item.rstrip(".").casefold() != "none"]
+    if not items:
+        return
+    issue = fetch_issue(job["issue"])
+    questions = job.setdefault("deviation_questions", {})
+    heading = f"### Factory: spec deviations in {job['id']}"
+    for comment in issue["comments"]:
+        text = comment["body"]
+        if (text.startswith(MARKER) and text.removeprefix(MARKER).lstrip().startswith(heading + "\n")
+                and trusted(issue, comment)):
+            for number, item in DEVIATION_QUESTION.findall(text):
+                questions.setdefault(number, {"text": item, "at": comment["createdAt"]})
+    record_deviation_answers(job, issue, items)
+    path = job_dir(job["id"]) / "accepted.md"
+    accepted = path.read_text().splitlines() if path.exists() else ()
+    covered = {deviation_key(q["text"]) for q in questions.values()}
+    next_number = max(map(int, questions), default=0) + 1
+    new = {}
+    for item in items:
+        key = deviation_key(item)
+        if key in covered or any(key in deviation_key(line) for line in accepted):
+            continue
+        covered.add(key)
+        new[str(next_number + len(new))] = {"text": item, "at": now()}
+    if new:
+        first = next(iter(new))
+        TICKETS.comment(job["issue"], heading + "\n\n"
+                        + "\n".join(f"{n}. Accept this deviation? {q['text']}" for n, q in new.items())
+                        + f"\n\nReply with `D{first}: yes` or `D{first}: no` for question {first}. "
+                          "Use the number beside each item. Gate, review and CI continue meanwhile.")
+        questions.update(new)
+
+
+def refresh_deviation_answers(job, *, snapshot=False):
+    if job.get("deviation_questions"):
+        try:
+            if snapshot:
+                write_issue_md(job)
+            else:
+                record_deviation_answers(job, fetch_issue(job["issue"]))
+        except (Refused, OSError, ValueError) as error:
+            print(f"{job['id']}: couldn't read replies about spec deviations: {str(error).strip()[:200]}",
+                  file=sys.stderr)
 
 
 def hold_point(job, old, stage):
@@ -5725,6 +5831,7 @@ def start_worker(job, role, extra):
                 "the branch changed after review")
         if conflict := base_preflight(job):
             return finish_merge_failure(job, conflict)
+        refresh_deviation_answers(job)
         archive_decision(job)
         lines.append(f"PR: {'#' + str(job['pr']) if job['pr'] else 'none'}. Final round: {job['round']}.")
     if role in {"intake", "spec"} and CONFIG.get("protected_paths"):
@@ -5815,6 +5922,7 @@ def cmd_send(job, role, text):
         die(f"{job['id']} has no {role} worker recorded (a new session, or the builder was switched); "
             f"start one with `job start {job['id']} {role} ...`")
     if role == "approver":
+        refresh_deviation_answers(job)
         archive_decision(job)
     context = builder_ci_context(job, role)
     if context is None:
