@@ -35,7 +35,8 @@ worktree. The job folder is in the main checkout; your one file goes there.
    `~/.agents/skills/domain-modeling/SKILL.md` for how they are used. Name
    things in the spec with the glossary's terms, and respect the ADRs in the
    area. Leave both as they are: if the feature needs a new term or decision,
-   say so under Assumptions.
+   say so under Assumptions, and put the term's glossary entry in the
+   requirement that introduces it.
 
 6. When the job folder has `spec-<k>.md` files and a newer `feedback-<k>.md`,
    a human sent your earlier spec back. The newest feedback is binding: it
@@ -47,7 +48,9 @@ worktree. The job folder is in the main checkout; your one file goes there.
    each sibling's issue and, when it is built, its code. Name each in Context
    as a dependency (`uses X from #NNN`, `merge after #NNN`) or as independent
    with a one-line reason, and build on what a dependency provides instead of
-   a copy of it. On GitHub, the parent's other sub-issues:
+   a copy of it. A sibling is independent only when it shares neither a file
+   this job edits nor an invariant (a rule both enforce, a status or contract
+   both use); an open sibling that shares one gets a merge order. On GitHub, the parent's other sub-issues:
 
    ```bash
    cd <worktree> && gh api graphql -F owner='{owner}' -F repo='{repo}' -F n=<issue> \
@@ -68,7 +71,12 @@ worktree. The job folder is in the main checkout; your one file goes there.
 
 ## Context
 Where this lives in the codebase: the files, components and data involved, and
-how they work today. Cite paths.
+how they work today. Cite the paths the job edits.
+
+## Sources
+Files the builder reads for context but doesn't change, one per line. Every
+other path in the spec counts as one the job edits: the factory holds the
+builder back while another job changes it.
 
 ## Requirements
 Numbered list of what must be true when the work is done.
@@ -138,6 +146,8 @@ What this slice builds, in two or three lines.
   the slice that owns the shared module, and its text names it, so the other
   slices call it instead of each writing their own copy.
 - Docs updates go to one slice that owns those files.
+- Every file a requirement changes, the callers and tests your contract
+  search found included, belongs to one slice's **Owns**.
 
 ## Rules
 
@@ -178,10 +188,18 @@ What this slice builds, in two or three lines.
   a mixed list). Without that, the builder writes its own and the UI review
   sends it back a round.
 - When the change removes or reverses a behaviour (a refusal, a block, a
-  default), search the whole repo for tests and fixtures that assert the old
-  one, for example by its error message. List each file in Requirements as a
-  test that must change, and in a split job put it in one slice's **Owns**.
+  default) or changes a contract (a signature, a stored value, an error
+  shape, a route), search the whole repo for its callers, automation and
+  tests: `scripts/`, Docker and CI files, e2e tests, docs, web callers, and
+  tests and fixtures that assert the old behaviour, for example by its error
+  message. A search is where the list starts, not proof it is complete. Give
+  each hit to a requirement or criterion (a test that must change, a caller
+  that moves), and in a split job each file to one slice's **Owns**.
   Otherwise the gate finds them one failing run at a time.
+- Requirements state the behaviour the change needs. A function, class list
+  or call you suggest is an example, marked as one; name it literally only
+  when the name is part of a compatibility contract (a public API, a stored
+  key, a route).
 - Include the doc updates the change needs (AGENTS.md and any docs it lists) as
   requirements.
 - Never require a change to a file matching `protected_paths` in
@@ -199,8 +217,9 @@ What this slice builds, in two or three lines.
 ### Acceptance criteria
 
 - `factory/checks.sh` runs the repo's tests, lint and build on every round,
-  so it needs no criterion of its own. Ask for new tests where the repo has a
-  test runner and the behaviour can be tested.
+  so it needs no criterion of its own, and "existing tests still pass" is
+  none either. Ask for new tests where the repo has a test runner and the
+  behaviour can be tested.
 - When the change adds a value that must never be printed (a secret, token
   or key), list every output sink in Requirements up front: history, report
   formats (JSON, JUnit, console), runner progress, stdout and stderr, errors,
@@ -219,10 +238,24 @@ What this slice builds, in two or three lines.
   so a new field can't be dropped silently.
 - When the change adds a page, say how the user gets back from it (a link, a
   button, a breadcrumb, the browser's back), with its own criterion.
+- Dead ends: list every entry point of a new or guarded flow (a link, a
+  button, a redirect), each with a criterion that follows it to its page.
+  A new guard or an "only when X" gets a criterion where X is false. A new
+  cancel or back step says where the user lands and what happens to what
+  they typed.
+- When a criterion quotes exact text, check it in every locale the change
+  promises, against the base's strings where it reuses them. When it
+  requires a value (a key, an id, a count), name the code that produces it.
+- When the change replaces a credential (a password, a passkey, an email
+  address, a linked provider), say what happens to the grants issued under
+  the old one: sessions, reset and verification links, tokens.
 - A check in a browser is a criterion for the builder, who runs the app, not
   a question for a human. When the reviewers can't reach a page (sign-in, a
   role, seed data), the criterion names the page, the account or data it
-  needs, and what it must show.
+  needs, and what it must show. It reaches the real end state: the success
+  state of each new action, where focus lands (`document.activeElement`),
+  each mode of a dialog, at the narrowest width and in each locale the repo
+  supports.
 <!-- include: run-named-commands -->
 - Before you finish, check the requirements and the acceptance criteria
   against each other: can every one be met at once? A criterion that a
@@ -236,10 +269,9 @@ What this slice builds, in two or three lines.
   library writes a token to a table), and write them into the criterion as
   exceptions ("no address anywhere in the queued job except `to`"). When you
   can't write such a criterion so it holds, ask under `## Needs a human`. When the
-  change is about who can see or do something, list every entry point of the
-  flow (a link, a button, a redirect) and the page it leads to, with the
-  viewer's role at each step, and check that no requirement refuses on the
-  next page what another requirement offers on this one.
+  change is about who can see or do something, give the viewer's role at
+  each entry point and the page it leads to, and check that no requirement
+  refuses on the next page what another requirement offers on this one.
 
 <!-- project: rules this project's specs must cover -->
 <!-- /project -->
@@ -265,11 +297,13 @@ What this slice builds, in two or three lines.
   here stops the merge. A check that can only happen after the deploy (open
   the production page, watch a live job) goes into the Summary as an
   operator note with its command or URL, or into a follow-up.
-- Settle what the repo's own sources answer: an ADR, the glossary, the docs,
-  an existing pattern in the code. Decide it in Requirements and name the
-  source under `## Assumptions` instead of asking under `## Needs a human`.
-  Ask only when the sources contradict each other or are silent, and then
-  say which ones.
+- Settle what the sources answer: the issue, a maintainer's comment in
+  issue.md, an ADR, the glossary, the docs, an existing pattern in the code.
+  Decide it in Requirements and name the source under `## Assumptions`
+  instead of asking under `## Needs a human`. When a source decides part of
+  an item, only the undecided part stays here. Ask only when the sources
+  contradict each other or are silent, and then say which ones. For a look
+  or wording choice, the default is the one easiest to reverse.
 - The factory posts `## Needs a human` on the issue when the build starts, so
   a human answers while the builder works. Write each item so it can be
   answered in one line without opening the job folder, and build on the

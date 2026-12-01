@@ -7,12 +7,13 @@
   real problem in this change that people will hit. **nit**: the rest:
   another path, a rare case, a small cost, taste.
 - The factory makes the verdict follow the severities. CHANGES needs at least
-  one blocker or should, new or still open; a review with only nits, new or
-  still open, is a PASS, and a PASS with a blocker or should in it is refused and sent back
+  one blocker or should, new or still open; a review with only nits is a PASS, and a PASS with a blocker or should in it is refused and sent back
   to you. So a finding that shouldn't block is a `[nit]`, and one that
   should block makes the verdict CHANGES. Check the verdict against your
   findings before you finish.
 - `## Earlier findings`: one line for each id your header lists, as
-  `F<n> resolved`, `F<n> still open: <why>` or `F<n> withdrawn: <why>`. A
-  still-open finding stays out of `## Findings`. Write "None." when the
-  header lists none.
+  `F<n> resolved`, `F<n> still open: <why>` or `F<n> withdrawn: <why>`, and
+  for no other id. A still-open finding stays out of `## Findings`. Write
+  "None." when the header lists none. A problem whose finding a human's
+  feedback closed, and which the code still shows, is a new finding with a
+  new id.

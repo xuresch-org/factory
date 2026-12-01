@@ -8,4 +8,5 @@ them, and cite a file by name in a finding about what it shows. For a page
 you couldn't look at yourself, review its screenshots and write
 `Seen only in the builder's screenshots: <page>` under `## Notes`. A changed
 page with neither your look nor a screenshot keeps its `Not seen in a
-browser` line.
+browser` line. Ask for a new set only when the page renders differently from
+the shots.

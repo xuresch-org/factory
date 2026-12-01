@@ -9,7 +9,10 @@ Drive the page with the `agent-browser` CLI (run `agent-browser skills get
 core` first). Pass `--session <job-id>-<lens>` (`ui` or `ux`) on every
 `agent-browser` call, so other jobs' reviewers never drive your browser.
 Sign in or submit forms only when the project block below allows it, with the
-account and server it names: the dev server may talk to real services.
+account and server it names: the dev server may talk to real services. Before
+you submit or start a sign-in, check that the page is on that local origin,
+and click a control by its exact accessible role and name ("Weiter" also
+matches "Weiter mit Google" unless the match is exact).
 
 <!-- project: how reviewers may sign in and submit forms against a local server, if at all -->
 <!-- /project -->

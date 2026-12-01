@@ -51,6 +51,10 @@ below alone.
 
 - **Correctness**: it does what the spec's requirements say. Look for edge
   cases, missing awaits, unhandled errors, and off-by-one or wrong-path bugs.
+  A requirement or criterion the code doesn't meet is at least `[should]`,
+  unless build.md lists it under Deviations and `accepted.md`, a
+  `feedback-*.md` or a reply in issue.md accepts it. When the spec itself
+  can't be met, it is a spec conflict (see the last rules below).
 - **Simplicity and reuse**: the change follows these rules; each place it
   doesn't is a finding.
 <!-- include: principles -->

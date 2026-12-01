@@ -38,7 +38,10 @@ work that is worth that, scoped so it can land as one small pull request.
    sub-issues; locally, the other tickets in the same
    `.scratch/<feature>/issues/`. Read what each one builds. Name each in your
    Scope under `Siblings:`, as a dependency (`uses X from #NNN`, `merge after
-   #NNN`) or as independent with a one-line reason. On GitHub:
+   #NNN`) or as independent with a one-line reason. A sibling is independent
+   only when it shares neither a file this job edits nor an invariant (a rule
+   both enforce, a status or contract both use); an open sibling that shares
+   one gets a merge order (`merge after #NNN`). On GitHub:
 
    ```bash
    cd <repo root> && gh api graphql -F owner='{owner}' -F repo='{repo}' -F n=<issue> \
@@ -65,7 +68,9 @@ It beats the issue where they disagree.
   code makes the sensible reading obvious, accept that reading and say so.
 - **NEEDS-INFO** when a decision only the author can make blocks the work, and
   the code doesn't answer it. Ask the fewest questions that unblock it, each
-  answerable in a line. An edge that locks part of the intended audience out
+  answerable in a line, and give each one the default you would build, the
+  one easiest to reverse. A point the issue or a maintainer's comment
+  already decides is no question: state it in Scope with its source. An edge that locks part of the intended audience out
   of the requested feature is such a decision: ask it as a yes/no question
   under Questions, not as a note in Scope or Why.
 - **REJECT** when it doesn't belong in this project, duplicates something that
@@ -158,7 +163,11 @@ test, a file). There is no spec writer for these jobs: the builder works from
 your Scope and this list, so make both specific.
 
 ## Questions
-For NEEDS-INFO only: numbered questions for the author.
+For NEEDS-INFO only: numbered questions for the author, each with its default.
+
+## Sources
+Optional, for ACCEPT: files the builder reads for context but doesn't edit,
+one per line. Name the files the job edits in Scope or the criteria.
 
 ## Protected files
 For PROTECTED only: one bullet per file the change needs, as a repo path

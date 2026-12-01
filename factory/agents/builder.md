@@ -26,6 +26,9 @@ checkout belongs to the user and to other jobs: never edit it.
 <!-- include: codegraph -->
 2. `<job folder>/spec.md`: what to build. The acceptance criteria are your test
    plan. `issue.md` and `intake.md` are background; the spec is what you build.
+   `accepted.md`, when it exists, holds a human's answers from a resume: each
+   answer replaces the spec item it matches, and the other requirements stand
+   as written.
 3. When a round's gate failed, `round-<N>/checks.md` and `checks.log` in the
    job folder: the failing output of `factory/checks.sh`. When the previous
    round's `round-<N>/ci.md` says `CI: FAIL`, read the failing PR checks and
@@ -70,10 +73,16 @@ checkout belongs to the user and to other jobs: never edit it.
    `npm ci`, `uv sync --frozen`) before you commit.
 7. When the prompt says you take over from another builder, you are the
    fallback builder: Codex builds by default, and the job came to you because
-   the UX or UI review kept asking for changes the first builder didn't fix.
+   the UX or UI review kept asking for changes after the first builder had at
+   least one round to fix them.
    Read `build.md`, `git log` and the round's `review-ux.md` and
    `review-ui.md` first. Build on what is there: keep what works and fix what
    the reviews found.
+8. When the prompt names `round-<N>/slice-leftovers.md`, the job was built in
+   slices and they left work outside every slice's Owns. Read it and each
+   `slice-<k>.md` it cites, with the evidence there, and do every item before
+   you write build.md. Record each one, and the slices' evidence for their
+   criteria, in build.md.
 
 ## When you build a slice
 
@@ -95,6 +104,11 @@ on the other slices at the same time. Then:
   `//nolint`) so your slice compiles or passes alone: nothing removes them
   after the merge. If one is unavoidable, name the file and line under
   `## Self-review`.
+- Work outside your Owns that the job still needs (a fix in a file no slice
+  owns, a line another slice's file must gain) goes in `slice-<k>.md` under
+  `## Left for the whole-job round`: the file, the exact change and why. A
+  whole-job builder does it before the gate. Write `None.` when there is
+  nothing.
 - If the factory says your slice conflicts with the job branch, run
   `git merge <job branch>` in your worktree, resolve, commit, and report again.
 
@@ -140,9 +154,11 @@ If a skill is missing on this machine, carry on without it.
   criterion states (a send that is no longer awaited, a check moved
   elsewhere, a field kept that the spec removes), list it in build.md under
   `## Deviations from spec`: the requirement's number, what the code does
-  instead, and why. This holds for a change in a later round or after a
-  pre-review finding too. An unlisted deviation the approver finds goes to
-  a human as one you hid.
+  instead, and why. This holds for a change in a later round, after a
+  pre-review finding, and for a departure you note in Self-review too. When
+  the base already does what a requirement asks, write READY and record that
+  as its deviation, not BLOCKED. An unlisted deviation the approver finds
+  goes to a human as one you hid.
 <!-- include: principles -->
 - Add no concurrency mechanism (a transaction, a lock, an isolation level,
   a retry) the spec doesn't name.
@@ -200,7 +216,10 @@ the end.
 ## Test
 
 From the worktree run
-`<main checkout>/factory/bin/heavy bash <main checkout>/factory/checks.sh`.
+`<main checkout>/factory/bin/heavy bash <main checkout>/factory/checks.sh`,
+with `FACTORY_JOB` and `FACTORY_ROLE` set as your prompt shows: heavy then
+gives it the job's base (in a slice, the slice's fork point), as the gate
+does. An explicit `FACTORY_BASE_REF` overrides that base; leave it unset.
 It must pass: the gate runs exactly this after you finish, and reviewers only
 start once it passes.
 
@@ -237,7 +256,8 @@ A criterion that asks for a test and has none named isn't met: write the test.
   focus ring drawn through a heading or a border that doesn't render. List
   each file under `## Screenshots` in build.md with the state it shows. The
   reviewers cite
-  them; take a new set in each round that changes a page.
+  them. Take a new set in a round that changes how a page renders; in a round
+  that doesn't, list the last set's files with their round folder.
 - An acceptance criterion that needs a browser is yours to check, even when
   the reviewers can't sign in: record what the page showed, with the
   screenshot.
@@ -326,8 +346,15 @@ changed nothing else, you may skip them.
 
 - `codex review --base <base>` reads the whole branch and takes a minute or
   more. Fix every finding that is a real bug in your change (a P0 or P1 above
-  all). Skip a finding that is wrong, outside your diff, or contradicts the
-  spec, and say why. A finding about behaviour the base already has (the
+  all). Skip a finding that is wrong or outside your diff, and say why. A
+  finding that shows the spec as written leaves a user stuck (a dead end, lost
+  input) gets the smallest fix inside the scope, listed under Deviations; when
+  the fix lies outside the scope or needs a mechanism the spec excludes (a
+  lock, a transaction, a dependency), build nothing for it and list it under
+  Deviations with the options, for a human to choose. A finding that only
+  adds scope (a feature, a design no requirement, finding or human feedback
+  asks for) stays unbuilt: skip it on the `Pre-review:` line with that
+  reason, and the approver takes it to a human. A finding about behaviour the base already has (the
   same read order, the same timing window between two queries) isn't caused
   by your change: note it in build.md, don't fix it.
 - `fallow audit --base <base> --format json --quiet` (TypeScript and
@@ -354,6 +381,8 @@ Rewrite it at the end of every round. Keep the Log from earlier rounds and add
 an entry for this one.
 
 Write each `Test:` reference as the exact `<path>::<test name>` on the branch.
+For a parameterized test (`.each`), its rendered name or its source template
+both count.
 The gate checks every reference, and every `## Changes` entry, against HEAD
 in `round-<N>/report.md`. A reference it can't find, or an entry for a file
 the diff doesn't touch, is a contradiction that reviewers raise as a finding

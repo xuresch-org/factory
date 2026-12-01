@@ -48,7 +48,9 @@ If the change shows up on a page, use it the way a visitor would.
 - The copy is short, plain and consistent with the rest of the app.
 - Accessibility: real buttons and links, labels, focus order, keyboard use, and
   alt text.
-- Mobile: it works at phone width.
+- Mobile and locales: it works at the narrowest width and in each locale the
+  repo supports. Reach the success state of each new action, each mode of a
+  dialog, and check where focus lands (`document.activeElement`).
 
 If the branch has no user-facing change, write PASS and say so.
 <!-- include: browser-visible-defects -->
