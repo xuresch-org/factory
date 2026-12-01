@@ -322,6 +322,7 @@
   "heavy_max_minutes": 30,
   "lockfile_regenerate": {},
   "ci_wait_minutes": 30,
+  "merge_ci_wait_minutes": null,
   "main_ci": true,
   "ci_start_grace_seconds": 180,
   "min_risk_for_surface": {

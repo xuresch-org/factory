@@ -339,6 +339,13 @@ elif cmd == ["pr", "view"]:
         save("pr-check-polls.json", polls)
     print(json.dumps({"headRefOid": head(), **pr}))
 elif cmd == ["run", "rerun"]:  # the rerun's results replace the PR's checks (and a commit's)
+    if (d / "rerun-refused").exists():
+        sys.exit("HTTP 403: rerun refused")
+    if (d / "rerun-requires-completed").exists():
+        url = f"/actions/runs/{args[2]}/"
+        if any(c.get("status") != "COMPLETED" and url in (c.get("detailsUrl") or "")
+               for c in pr["statusCheckRollup"]):
+            sys.exit("HTTP 409: run is still in progress")
     if load("rerun.json") is not None:
         pr["statusCheckRollup"] = load("rerun.json"); save("pr.json", pr)
     if load("commit-rerun.json") is not None:
@@ -3334,6 +3341,53 @@ run rerun 102 --failed" &&
   out=$(J merge "$id" 2>&1)
   check "once per commit: no second rerun" "[$(grep -c '^run rerun' "$GH_LOG")]" "[2]" &&
   check "once per commit: back to build" "$out" "back to the builder for round 2: CI failed on PR #7"
+}
+
+t_gh_ci_rerun_waits_for_the_failed_actions_run() {
+  local phase id out
+  for phase in approve merge; do
+    new_gh_repo "ghrerun-active-$phase"; gh_issue 1 One
+    if [[ $phase == merge ]]; then
+      id=$(gh_to_merging 1) || return 1
+      set_config ci_wait_minutes 0.001 merge_ci_wait_minutes 0.05
+    else
+      id=$(gh_to_approve 1) || return 1
+      set_config ci_wait_minutes 0.05
+    fi
+    touch "$GH/rerun-requires-completed"
+    python3 - "$GH" "$CI_RED" <<'PY'
+import ast, json, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+checks = ast.literal_eval(sys.argv[2])[:2]
+pending = [checks[0], dict(checks[1], status="IN_PROGRESS", conclusion=None)]
+(root / "pr-check-polls.json").write_text(json.dumps([pending] * 5 + [checks]))
+(root / "rerun.json").write_text(json.dumps([dict(c, conclusion="SUCCESS", completedAt="t2") for c in checks]))
+PY
+    if [[ $phase == merge ]]; then
+      out=$(J merge "$id" 2>&1) &&
+      check "merge uses its own CI limit" "$out" "up to 0.05 min" &&
+      check "merge succeeded after the rerun" "$out" 'merged PR #7' || return 1
+    else
+      out=$(J advance "$id" approve 2>&1) &&
+      check "approval waits for the Actions run" "$out" "to finish before rerunning" &&
+      check "approval advances after the rerun" "$(field "$id" "d['stage']")" 'approve' || return 1
+    fi
+    [[ $(grep -c '^run rerun' "$GH_LOG") == 1 && $out != *'HTTP 409'* ]] &&
+    check "records only the completed run" "$(field "$id" "[r['runs'] for r in d['ci_reruns'].values()]")" "[['101']]" || return 1
+  done
+}
+
+t_gh_ci_refused_rerun_is_not_recorded() {
+  new_gh_repo ghrerun-refused; gh_issue 1 One
+  local id out
+  id=$(gh_to_approve 1) || return 1
+  gh_pr_set "pr['statusCheckRollup'] = ($CI_RED)[:1]"
+  touch "$GH/rerun-refused"
+  out=$(J advance "$id" approve 2>&1) &&
+  check "the operator sees GitHub's error" "$out" 'HTTP 403: rerun refused' &&
+  check "there is no rerun record for the commit" "$(field "$id" "d.get('ci_reruns', {})")" '{}' &&
+  [[ $(grep -c '^run rerun' "$GH_LOG") == 1 ]]
 }
 
 t_gh_ci_reaches_the_next_builder() {

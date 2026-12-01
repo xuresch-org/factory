@@ -1181,22 +1181,26 @@ def classify_checks(checks, head):
     pending, passed, skipped, head, runs, ended}, verdict PASS | FAIL | PENDING |
     NONE; runs maps a failing check to its GitHub Actions run id (from
     detailsUrl; an external status has none), ended each check to its
-    completedAt. A skipped check is no failure: it is listed, not counted."""
+    completedAt, and pending_runs holds the Actions runs with pending checks.
+    A skipped check is no failure: it is listed, not counted."""
     rows, failing, pending, passed, skipped, runs, ended = [], [], [], [], [], {}, {}
+    pending_runs = set()
     for c in checks:
         name = c.get("name") or c.get("context") or "?"
         state = (c.get("conclusion") or c.get("state") or c.get("status") or "").upper()
         if c.get("status") and c["status"].upper() != "COMPLETED":
             state = "PENDING"
         url = ""
+        actions_run = re.search(r"/actions/runs/(\d+)", c.get("detailsUrl") or "")
         if state in FAILED_STATES:
             failing.append(name)
             url = c.get("detailsUrl") or c.get("targetUrl") or ""
-            m = re.search(r"/actions/runs/(\d+)", c.get("detailsUrl") or "")
-            if m:
-                runs[name] = m.group(1)
+            if actions_run:
+                runs[name] = actions_run[1]
         elif state in PENDING_STATES:
             pending.append(name)
+            if actions_run:
+                pending_runs.add(actions_run[1])
         elif state == "SKIPPED":
             skipped.append(name)
         else:
@@ -1205,7 +1209,7 @@ def classify_checks(checks, head):
         rows.append(f"- {name}: {state.lower() or 'pending'}" + (f" ({url})" if url else ""))
     verdict = "FAIL" if failing else "PENDING" if pending else "PASS" if rows else "NONE"
     return {"verdict": verdict, "rows": rows, "failing": failing, "pending": pending, "passed": passed,
-            "skipped": skipped, "head": head, "runs": runs, "ended": ended}
+            "skipped": skipped, "head": head, "runs": runs, "ended": ended, "pending_runs": pending_runs}
 
 
 def ci_checks(job, timeout=None):
@@ -1255,8 +1259,13 @@ def ci_poll_seconds():
     return float(os.environ.get("FACTORY_CI_POLL_SECONDS") or CONFIG.get("ci_poll_seconds", 20))
 
 
-def wait_for_ci(job, head, rerun=None, checks=None, grace=None, max_wait=None):
-    """Poll the PR's checks for the pushed `head` until none is pending. Returns
+def failed_actions_runs(ci):
+    return set(ci["runs"].values())
+
+
+def wait_for_ci(job, head, rerun=None, checks=None, grace=None, max_wait=None, *,
+                wait_minutes=None, wait_for_failed_runs=False):
+    """Poll the PR's checks for the pushed `head` until they settle. Returns
     {verdict, rows, failing, pending, passed, waited}: verdict PASS, FAIL, NONE (no
     check showed up within `ci_start_grace_seconds`: a repo without CI) or TIMEOUT
     (still pending after `ci_wait_minutes`). Results for another head count as
@@ -1264,10 +1273,12 @@ def wait_for_ci(job, head, rerun=None, checks=None, grace=None, max_wait=None):
     record), a missing rerun check stays pending until the wait limit. An old
     failure is given up to the grace period to restart. `checks` (default: the
     PR's, ci_checks) is what is asked each time; `grace` overrides ci_start_grace_seconds.
-    `max_wait` caps the poll window for the builder handoff."""
+    `wait_minutes` overrides ci_wait_minutes, and `max_wait` caps the poll window
+    for the builder handoff. A caller about to rerun an Actions run can wait for
+    its pending jobs before handling FAIL."""
     rerun_failures = rerun["failed"] if rerun else {}
     grace = float(CONFIG.get("ci_start_grace_seconds", 180) if grace is None else grace)
-    limit = float(CONFIG.get("ci_wait_minutes", 30)) * 60
+    limit = float(CONFIG.get("ci_wait_minutes", 30) if wait_minutes is None else wait_minutes) * 60
     if max_wait is not None:
         limit = min(limit, max_wait)
     start = time.monotonic()
@@ -1286,7 +1297,8 @@ def wait_for_ci(job, head, rerun=None, checks=None, grace=None, max_wait=None):
             ci["pending"].extend(missing)
             ci["rows"].extend(f"- {n}: pending" for n in missing)
         old = any(rerun_failures.get(n) and ci["ended"][n] == rerun_failures[n] for n in ci["failing"])
-        if ci["verdict"] in {"PASS", "FAIL"} and not (old and waited < min(grace, limit)):
+        run_pending = wait_for_failed_runs and bool(ci["pending_runs"] & failed_actions_runs(ci))
+        if ci["verdict"] in {"PASS", "FAIL"} and not run_pending and not (old and waited < min(grace, limit)):
             return dict(ci, waited=waited)
         if ci["verdict"] == "NONE" and waited >= grace:
             return dict(ci, waited=waited)
@@ -1302,15 +1314,24 @@ def rerun_failed(job, ci):
     {check: completedAt}}) for wait_for_ci, or None when nothing was rerun: the
     commit had its rerun, or no failing check has an Actions run (an external
     status), or every rerun call failed."""
-    reruns = job.setdefault("ci_reruns", {})
-    runs = sorted({ci["runs"][n] for n in ci["failing"] if n in ci["runs"]})
-    if ci["head"] in reruns or not runs:
+    reruns = job.get("ci_reruns") or {}
+    if (reruns.get(ci["head"]) or {}).get("runs"):
         return None
-    done = [r for r in runs if run(["gh", "run", "rerun", r, "--failed"], check=False).returncode == 0]
-    reruns[ci["head"]] = {"at": now(), "runs": done,
-                          "failed": {n: ci["ended"].get(n, "") for n in ci["failing"] if ci["runs"].get(n) in done}}
+    done = []
+    for run_id in sorted(failed_actions_runs(ci)):
+        result = run(["gh", "run", "rerun", run_id, "--failed"], check=False)
+        if result.returncode == 0:
+            done.append(run_id)
+        else:
+            print(f"{job['id']}: couldn't rerun Actions run {run_id}: {(result.stderr or result.stdout).strip()}",
+                  file=sys.stderr)
+    if not done:
+        return None
+    record = {"at": now(), "runs": done,
+              "failed": {n: ci["ended"].get(n, "") for n in ci["failing"] if ci["runs"].get(n) in done}}
+    job.setdefault("ci_reruns", {})[ci["head"]] = record
     save(job)
-    return reruns[ci["head"]] if done else None
+    return record
 
 
 def passed_on_rerun(job, ci):
@@ -1323,18 +1344,26 @@ def approve_ci_rerun(job):
     """Read the checks at approval, giving a failing Actions run one retry.
     Like merge_ci, release the job's lock while waiting for the rerun."""
     ci = ci_checks(job)
-    if ci["verdict"] != "FAIL" or ci["head"] != job.get("review_head"):
+    head = ci["head"]
+    runs = failed_actions_runs(ci)
+    previous = (job.get("ci_reruns") or {}).get(head) or {}
+    if ci["verdict"] != "FAIL" or head != job.get("review_head") or not runs or previous.get("runs"):
         return ci
-    rerun = rerun_failed(job, ci)
-    if not rerun:
-        return ci
-    print(f"{job['id']}: CI failed on PR #{job['pr']} ({', '.join(ci['failing'])}); rerunning once and "
-          f"waiting, up to {CONFIG.get('ci_wait_minutes', 30)} min", flush=True)
     job["ci_wait"] = {"pid": os.getpid(), "start": proc_start(os.getpid()), "since": now(),
-                      "head": ci["head"], "command": "advance"}
+                      "head": head, "command": "advance"}
     save(job)
-    with unlocked(job):  # `job queue`, `job next` and the other jobs go on meanwhile
-        ci = wait_for_ci(job, ci["head"], rerun)
+    if ci["pending_runs"] & runs:
+        print(f"{job['id']}: waiting for the failed Actions run on PR #{job['pr']} to finish before rerunning",
+              flush=True)
+        with unlocked(job):
+            ci = wait_for_ci(job, head, wait_for_failed_runs=True)
+    if ci["verdict"] == "FAIL" and job["stage"] == "review" and ci["head"] == job.get("review_head") == head:
+        rerun = rerun_failed(job, ci)
+        if rerun:
+            print(f"{job['id']}: CI failed on PR #{job['pr']} ({', '.join(ci['failing'])}); rerunning once and "
+                  f"waiting, up to {CONFIG.get('ci_wait_minutes', 30)} min", flush=True)
+            with unlocked(job):
+                ci = wait_for_ci(job, head, rerun)
     job.pop("ci_wait", None)
     save(job)
     return ci
@@ -1369,7 +1398,7 @@ def record_ci(job, head, ci):
                      "changes no workflow; the factory didn't wait ci_start_grace_seconds."
                      if ci.get("no_ci") else
                      "No check reported within ci_start_grace_seconds: the repo has no CI for this PR."),
-            "TIMEOUT": f"Checks still pending after ci_wait_minutes: {', '.join(ci['pending'])}.",
+            "TIMEOUT": f"Checks still pending after merge_ci_wait_minutes: {', '.join(ci['pending'])}.",
             "FAIL": f"Failing: {', '.join(ci['failing'])}.", "PASS": "Every check passed."}[ci["verdict"]]
     flaky = passed_on_rerun(job, dict(ci, head=head))
     note += f"\n- Passed on rerun: {', '.join(flaky)}." if flaky else ""
@@ -4738,23 +4767,26 @@ def merge_ci(job):
     """Wait for the PR's CI on the head `job merge` just pushed, and write
     round-<N>/merge-ci.md. None when the merge may go on (PASS, or NONE: no
     check within the grace period); ("recoverable", why) when a check failed;
-    ("escalate", why) when checks were still pending after ci_wait_minutes;
+    ("escalate", why) when checks were still pending after merge_ci_wait_minutes;
     ("gone", why) when another command moved the job on during the wait."""
     head = git(job, "rev-parse", "HEAD").stdout.strip()
+    minutes = CONFIG.get("merge_ci_wait_minutes")
+    if minutes is None:
+        minutes = CONFIG.get("ci_wait_minutes", 30)
     print(f"{job['id']}: waiting for CI on PR #{job['pr']} ({head[:7]}), up to "
-          f"{CONFIG.get('ci_wait_minutes', 30)} min", flush=True)
+          f"{minutes} min", flush=True)
     job["ci_wait"] = {"pid": os.getpid(), "start": proc_start(os.getpid()), "since": now(), "head": head}
     save(job)
     grace = ci_grace(job)
     with unlocked(job):  # `job queue`, `job next` and the other jobs go on meanwhile
-        ci = wait_for_ci(job, head, grace=grace)
+        ci = wait_for_ci(job, head, grace=grace, wait_minutes=minutes, wait_for_failed_runs=True)
     if grace is not None and ci["verdict"] == "NONE":
         ci["no_ci"] = True
     rerun = rerun_failed(job, ci) if ci["verdict"] == "FAIL" and job["stage"] == "merging" else None
     if rerun:  # a flaky check shouldn't cost a builder round: FAIL only when it fails twice
         print(f"{job['id']}: CI failed ({', '.join(ci['failing'])}); rerunning once and waiting", flush=True)
         with unlocked(job):
-            ci = wait_for_ci(job, head, rerun)
+            ci = wait_for_ci(job, head, rerun, wait_minutes=minutes)
     job.pop("ci_wait", None)
     if job["stage"] != "merging":  # moved on while we waited: a human merged the PR, say
         save(job)
@@ -4765,8 +4797,8 @@ def merge_ci(job):
         return ("recoverable", f"CI failed on PR #{job['pr']} after syncing with {jbase(job)}: "
                          f"{', '.join(ci['failing'])}. See {where} and the PR's checks.")
     if ci["verdict"] == "TIMEOUT":
-        return ("escalate", f"CI on PR #{job['pr']} was still running after {CONFIG.get('ci_wait_minutes', 30)} "
-                               f"min (ci_wait_minutes): pending {', '.join(ci['pending']) or 'no result yet'}. "
+        return ("escalate", f"CI on PR #{job['pr']} was still running after {minutes} "
+                               f"min (merge_ci_wait_minutes): pending {', '.join(ci['pending']) or 'no result yet'}. "
                                f"Nothing was merged. When CI passes, merge PR #{job['pr']} on GitHub (the "
                                f"factory then marks the job merged), or give feedback. See {where}.")
     return None
