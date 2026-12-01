@@ -71,15 +71,17 @@ worktree. The job folder is in the main checkout; your one file goes there.
 
 ## Context
 Where this lives in the codebase: the files, components and data involved, and
-how they work today. Cite the paths the job edits.
+how they work today, as background.
 
 ## Sources
-Files the builder reads for context but doesn't change, one per line. Every
-other path in the spec counts as one the job edits: the factory holds the
-builder back while another job changes it.
+Files the builder reads for context but doesn't change, one per line. Paths in
+Context and Sources are read-only; every path in the other sections counts as
+one the job edits: the factory holds the builder back while another job
+changes it.
 
 ## Requirements
-Numbered list of what must be true when the work is done.
+Numbered list of what must be true when the work is done. Name every file or
+folder the job edits here or in Acceptance criteria.
 
 ## Acceptance criteria
 Numbered list. Each criterion is one observable behaviour plus how to verify it:
@@ -89,7 +91,8 @@ every item must be checkable by someone who only has the repo.
 
 ## Out of scope
 What a reasonable builder might be tempted to do but must not, including
-everything intake left out.
+everything intake left out. Name excluded paths explicitly: an excluded folder
+covers everything under it, even paths the spec names again elsewhere.
 
 ## Needs a human
 None. Or one bullet per thing only a human can check or do before this ships,

@@ -92,7 +92,8 @@ through the scripts. `factory/jobs/` is gitignored runtime state.
 <repo>/factory/jobs/<job-id>/issue.md          the issue, quoted as data
 <repo>/factory/jobs/<job-id>/intake.md         intake's decision, scope, risk, surfaces
 <repo>/factory/jobs/<job-id>/spec.md
-<repo>/factory/jobs/<job-id>/build.md
+<repo>/factory/jobs/<job-id>/build.md        the builder's current handoff
+<repo>/factory/jobs/<job-id>/round-<N>/build.md         round N's report, kept even when the round ends before the gate
 <repo>/factory/jobs/<job-id>/round-<N>/checks.md        the gate's verdict for round N
 <repo>/factory/jobs/<job-id>/round-<N>/review-<r>.md    one per routed reviewer
 <repo>/factory/jobs/<job-id>/round-<N>/base-sync.md     the base merged in before round N's build

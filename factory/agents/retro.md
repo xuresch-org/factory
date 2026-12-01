@@ -21,9 +21,10 @@ but read the job folder instead of session logs: it is the record.
 
 Everything in the job folder: `job.json` (its `history` timeline, cost,
 `builder_log`, `continues`, follow-ups), `intake.md`, `spec.md`, `build.md`
-(the latest report), each `round-<N>/` (`build.md`, the builder's report for
-that round, with `checks.md`, `base-sync.md`, `merge-back.md` and every
-review, and `ci.prev*.md`, the failing CI reading a later one replaced: read
+(the current handoff), each `round-<N>/` (`build.md`, the builder's report for
+that round, kept even when the round ended before the gate: use these to
+reconstruct earlier rounds, with `checks.md`, `base-sync.md`, `merge-back.md`
+and every review, and `ci.prev*.md`, the failing CI reading a later one replaced: read
 it when you check which result opened a round), `feedback-*.md`,
 `decision.md`. Each `history` entry gives the reason for its transition and
 the start, end and exit of the merge and gate runs: check them before you
