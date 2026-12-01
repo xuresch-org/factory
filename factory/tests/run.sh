@@ -3216,6 +3216,24 @@ t_real_change_or_feedback_is_not_carried() {
   check "feedback round: every lens runs" "$out" "start reviewers: code, ux, ui"
 }
 
+t_change_id_ignores_nearby_base_edits() {
+  new_repo change-id-context; ticket 01 One
+  printf 'first\nold branch line\nseparator\nold base line\nlast\n' > x.txt
+  commit_all
+  local id before after
+  id=$(to_build 01 low none) || return 1
+  build_commit "$id" x.txt $'first\nnew branch line\nseparator\nold base line\nlast' || return 1
+  before=$(jobpy "print(j.change_id(j.load('$id'), 'HEAD'))") || return 1
+  [[ -n $before && $before != None ]] || return 1
+  sed -i 's/old base line/new base line/' x.txt && commit_all &&
+  git -C ".worktrees/$id" merge -q --no-edit master || return 1
+  after=$(jobpy "print(j.change_id(j.load('$id'), 'HEAD'))") || return 1
+  check "the nearby base edit leaves the change ID intact" "[$after]" "[$before]" || return 1
+  build_commit "$id" x.txt $'first\nupdated branch line\nseparator\nnew base line\nlast' || return 1
+  after=$(jobpy "print(j.change_id(j.load('$id'), 'HEAD'))") || return 1
+  [[ -n $after && $after != None && $before != "$after" ]]
+}
+
 t_feedback_carries_only_passes_on_untouched_paths() {
   new_repo feedback-carry; ticket 01 One
   set_config review_skip '{"ui":{"paths":["app/*"],"except":["app/*.test.ts"]},"ux":{"paths":["app/*.test.ts"]},"code":{"paths":["server/*"]}}' \

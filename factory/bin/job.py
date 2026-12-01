@@ -2006,9 +2006,10 @@ def remember_reviewed(job, ci_fix=False):
 
 def change_id(job, head):
     """What `head` changes compared to the base: the patch-id of
-    `git diff <base>...<head>` without the lockfile_regenerate paths, or None."""
+    `git diff -U0 <base>...<head>` without the lockfile_regenerate paths, or None."""
     exclude = [f":(exclude){p}" for p in (CONFIG.get("lockfile_regenerate") or {})]
-    diff = git(job, "diff", "--no-color", "--no-ext-diff", f"{jref(job)}...{head}", "--", ".", *exclude, check=False)
+    diff = git(job, "diff", "--no-color", "--no-ext-diff", "--unified=0",
+               f"{jref(job)}...{head}", "--", ".", *exclude, check=False)
     if diff.returncode != 0 or not diff.stdout.strip():
         return None
     res = subprocess.run(["git", "patch-id", "--stable"], cwd=job["worktree"], input=diff.stdout,
