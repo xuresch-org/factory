@@ -584,6 +584,20 @@ t_ui_changes_switch_builder() {
   done
 }
 
+t_gate_failure_leaves_the_builder_one_ui_fix_round() {
+  new_repo uigate; ticket 01 One; commit_all; builder_cfg ui_fixes_before_fallback 2
+  distinct_fallback low || return 1
+  local id initial
+  initial=$(config_value "builder('low')") && id=$(to_build 01 low ui) || return 1
+  build_commit "$id" FAIL x && ready "$id" && J advance "$id" gate >/dev/null || return 1
+  factory/bin/gate "$id" >/dev/null
+  [[ $? == 1 ]] && J advance "$id" build >/dev/null || return 1
+  (cd ".worktrees/$id" && git rm -q FAIL && git commit -qm unfail) || return 1
+  ui_round "$id" 2 >/dev/null &&
+  check "the first UX verdict keeps the builder in round 3 of 3" \
+    "$(field "$id" "d['round'], d['round_limit'], d['agents']['builder'] == $initial")" "(3, 3, True)"
+}
+
 t_base_sync_conflict() {
   new_repo basesync; ticket 01 One; commit_all
   local id; id=$(to_build 01 low none); build_commit "$id" x.txt job; to_review "$id"
