@@ -283,6 +283,11 @@ What this slice builds, in two or three lines.
   dashboard, an operator step from intake's `Operator prerequisites`, a
   product decision you can't make. What tests or reviewers can verify stays
   out.
+- Repeated CI runs (a flaky job passing several times) are an acceptance
+  criterion, not an item here. Say who runs them: the builder, or the code
+  reviewer alongside the review. The check reruns only the jobs it is about,
+  with `gh run rerun --job <job-id>`. A rerun raises the attempt number, so
+  the criterion counts the passing reruns and never requires attempt 1.
 - It also names everything the change does that the approver always
   escalates (the ESCALATE list in `factory/agents/approver.md`: permissions
   or access rules, auth, sending email, a schema migration, deploy or CI

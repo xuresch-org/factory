@@ -23,7 +23,11 @@ Everything in the job folder: `job.json` (its `history` timeline, cost,
 `builder_log`, `continues`, follow-ups), `intake.md`, `spec.md`, `build.md`
 (the latest report), each `round-<N>/` (`build.md`, the builder's report for
 that round, with `checks.md`, `base-sync.md`, `merge-back.md` and every
-review), `feedback-*.md`, `decision.md`. Earlier
+review, and `ci.prev*.md`, the failing CI reading a later one replaced: read
+it when you check which result opened a round), `feedback-*.md`,
+`decision.md`. Each `history` entry gives the reason for its transition and
+the start, end and exit of the merge and gate runs: check them before you
+say why a stage took long. Earlier
 `retro.md` files of other jobs (`<jobs folder>/*/retro.md`) tell you what was
 already suggested; say when something comes up again.
 

@@ -98,9 +98,11 @@ through the scripts. `factory/jobs/` is gitignored runtime state.
 <repo>/factory/jobs/<job-id>/round-<N>/base-sync.md     the base merged in before round N's build
 <repo>/factory/jobs/<job-id>/round-<N>/merge-back.md    why the base merge failed; the builder fixes it in round N
 <repo>/factory/jobs/<job-id>/round-<N>/ci.md            the PR's CI on round N's head; `CI: CONFLICT`: the PR conflicts with its base, not a repo without CI
+<repo>/factory/jobs/<job-id>/round-<N>/ci.prev.md       a failing CI reading a later one replaced (`ci.prev-2.md` and on for more)
 <repo>/factory/jobs/<job-id>/round-<N>/merge-ci.md      the PR's CI on the head `job merge` merged
 <repo>/factory/jobs/<job-id>/round-<N>/main-ci.md       the base branch's CI on the merge commit (`job main-ci`)
 <repo>/factory/jobs/<job-id>/decision.md                APPROVE or ESCALATE
+<repo>/factory/jobs/<job-id>/approval.md                `job approve`: who approved, quoting the question in `decision.md` they answered
 <repo>/factory/jobs/<job-id>/feedback-<k>.md            the user's feedback on an escalated job
 <repo>/factory/jobs/_features/<branch>-review.md        the feature review (`job finish`)
 <repo>/factory/jobs/_features/<branch>-pr-comments.md   the open PR's comments (`job finish --pr`, re-run)
@@ -317,6 +319,11 @@ a new one. When it returns, read `build.md`'s first line:
 - `STATUS: READY`: `factory/bin/job advance <id> gate`, then go to **gate**. If
   `advance` refuses (nothing pushed, no PR, a dirty tree), resume the builder
   once with the refusal. If it refuses again, stop this job and tell the user.
+  `advance` posts each `## Deviations from spec` item no answer covers on the
+  issue or local ticket as a numbered yes/no question. Gate, review and CI go
+  on while the replies are pending; the factory copies a reply such as
+  `D1: yes` into `accepted.md` before the approver starts. A reply that only
+  answers a deviation question goes to `accepted.md`, not to `job feedback`.
 - `STATUS: PARTIAL`: the builder stopped with work left. Run
   `factory/bin/job continue <id>` and do exactly what it prints: usually
   `job send` the builder its continue message; after
@@ -427,7 +434,10 @@ When every reviewer has finished:
   says `wait` meanwhile. A rerun GitHub accepted spends the commit's one
   rerun. A check that fails again sends the job to **build** (or
   `needs-human` at the round limit): follow the stage `advance` prints, and
-  `job send` the builder what `job next <id>` prints.
+  `job send` the builder what `job next <id>` prints. `job start` and `job send`
+  check CI again before they reach a CI-fix builder: when they print `CI passed
+  on <sha>; skipped the builder`, run `factory/bin/job next <id>` and follow
+  the approval or merge step it prints.
 - any CHANGES: `factory/bin/job advance <id> build` (or `needs-human` when it
   refuses because this was the last round, or because a finding `stayed
   disputed`: the builder answered it `disagree` and the reviewer kept it
@@ -467,7 +477,9 @@ When the approver returns, read `decision.md`'s first line:
     or a check that fails again after the sync is the builder's to fix: it
     sends the job back to **build** for another round and says so; `job send`
     the builder `Read round-<N>/merge-back.md and base-sync.md, fix it, and
-    update build.md.` Only with no round left does it go to `needs-human`,
+    update build.md.` When it prints `CI passed on <sha>; skipped the builder`
+    instead, run `factory/bin/job next <id>` and merge as it says. Only with
+    no round left does it go to `needs-human`,
     and CI still pending after `merge_ci_wait_minutes` goes there too.
   - No check within `ci_start_grace_seconds` means the repo has no CI: it
     merges, with `CI: NONE` in `merge-ci.md` (when there was no check at
@@ -679,8 +691,10 @@ new feature, ask.
   `job finish <branch> --pr`.
 - **Approving a `needs-human` job** ("merge 002", "approve it", "passt so"):
   `factory/bin/job approve <id>`. It merges the way an APPROVE does, with the
-  sync and the merge gate; a conflict goes back to the builder. It refuses when
-  the last round has no passing gate and reviews (a BLOCKED build, say); then
+  sync and the merge gate; a conflict goes back to the builder. It writes
+  `approval.md`, quoting the question from `decision.md` it answers. It
+  refuses when the last round has no passing gate and reviews (a BLOCKED
+  build, say); then
   ask for feedback instead. Never merge by hand.
 - **Feedback on a `needs-human` job**: pass their words verbatim on stdin:
 

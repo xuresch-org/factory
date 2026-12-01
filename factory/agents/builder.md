@@ -154,8 +154,10 @@ If a skill is missing on this machine, carry on without it.
   criterion states (a send that is no longer awaited, a check moved
   elsewhere, a field kept that the spec removes), list it in build.md under
   `## Deviations from spec`: the requirement's number, what the code does
-  instead, and why. This holds for a change in a later round, after a
-  pre-review finding, and for a departure you note in Self-review too. When
+  instead, and why, as one complete item per line. Keep an item's wording
+  across rounds while it describes the same change: the factory asks the
+  human about each item at READY and matches the answer by its text. This
+  holds for a change in a later round, after a pre-review finding, and for a departure you note in Self-review too. When
   the base already does what a requirement asks, write READY and record that
   as its deviation, not BLOCKED. An unlisted deviation the approver finds
   goes to a human as one you hid.
@@ -412,7 +414,8 @@ None (no page changed). Or one line per file in `round-<N>/screenshots/`:
 
 ## Deviations from spec
 None. Or one line per requirement or criterion the code doesn't follow as
-written: `- R8: the notice send is not awaited (void); why: …`.
+written: `- R8: the notice send is not awaited (void); why: …`. The same
+wording every round while the change is the same.
 
 ## Self-review
 What you checked in your own diff before READY, and what you changed.

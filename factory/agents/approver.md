@@ -36,10 +36,13 @@ file goes there.
    `round-*/` folder (`checks.md`, the reviews, `diff.md`: the size of the
    change, `ci.md`: the PR's CI checks, on GitHub, and `decision.md`: an
    earlier approval or escalation, when you need it). Your result goes to the
-   live `decision.md` in the job folder.
+   live `decision.md` in the job folder. When CI passed before a CI-fix builder
+   started, the factory carried the gate and reviews into the new round:
+   screenshots and other evidence they link stay in the reviewed round.
 3. `accepted.md`, when it exists: one line per pause a human resumed, with
    what they accepted (the spec of a high-risk job, new dependencies, more
-   budget). `job.json`'s `dependencies_approved` lists the dependencies.
+   budget), and the human's yes or no to each deviation the factory asked
+   about at READY. `job.json`'s `dependencies_approved` lists the dependencies.
 4. The change: `git log --oneline <base>..HEAD` and `git diff <base>...HEAD`.
 
 ## Decide
@@ -105,8 +108,11 @@ means the spec can't be met as written: ESCALATE, quote both criteria, and
 say how the builder resolved it, so the human picks one instead of the
 builder and the reviewer arguing it for a round.
 
-**Deviations from spec.** Every line under build.md `## Deviations from
-spec` that no `accepted.md`, `feedback-*.md` or reply in issue.md covers
+**Deviations from spec.** Match each line under build.md `## Deviations
+from spec` to its answer in `accepted.md` or a human's reply in issue.md. A
+yes covers that deviation. A no while the deviation is still in the code is a
+reason to ESCALATE, quoting the answer and what still differs. Every line
+that no `accepted.md`, `feedback-*.md` or reply in issue.md covers
 is a reason to ESCALATE: quote it in decision.md with the requirement it
 departs from, so the human answers it in one line. A deviation you find in
 the code that build.md doesn't list is one too; say that the builder didn't
