@@ -27,6 +27,7 @@ WEB_TEST_RESULT = re.compile(
     rf"^\s*(?:\d+\s+)?(✓|✔|ok|PASS|✗|✘|×|FAIL)\s+(?:(?:\[[^\n]+?\]\s+›|\|[^\n]+?\|)\s+)?"
     rf"(.+?{WEB_TEST_FILE})(?=[:\s]|$)")
 CHANGE_ENTRY = re.compile(r"^\s*(?:[-*+]\s+|\d+[.)]\s+)?(?:\*\*)?([^\s:*]+)")
+CHANGE_NON_PATH = re.compile(r"\$?[A-Z][A-Z0-9_]+|[0-9]+(?:\.[0-9]+)+")
 SYMBOL = re.compile(r"^- `([^`]+)` \([^\n]+?\).* — :(\d+)[ \t]*$", re.M)
 CALLER_LIMIT = 5
 AFFECTED_TEST_LIMIT = 10
@@ -200,21 +201,20 @@ def claims(worktree, build, log, paths, inputs):
         for path in paths:
             by_basename.setdefault(Path(path).name, []).append(path)
         for line in "\n".join(changes).splitlines():
-            if "`" in line:
-                for entry in re.findall(r"`([^`]+)`", line):
-                    entry = entry.rstrip(",")
-                    if re.fullmatch(r"[0-9]+(?:\.[0-9]+)+", entry):
-                        continue
-                    matches = by_basename.get(entry, [])
-                    if len(matches) > 1:
-                        candidates = ", ".join(f"`{path}`" for path in sorted(matches))
-                        note = f"build.md: `## Changes` name `{entry}` is ambiguous. Matches {candidates}."
-                        if note not in inputs:
-                            inputs.append(note)
-                    else:
-                        named.add(matches[0] if matches else repository_path(entry))
-            else:
-                named.update(repository_path(entry).rstrip(",") for entry in CHANGE_ENTRY.findall(line))
+            quoted = "`" in line
+            entries = re.findall(r"`([^`]+)`", line) if quoted else CHANGE_ENTRY.findall(line)
+            for entry in entries:
+                entry = entry.rstrip(",")
+                if CHANGE_NON_PATH.fullmatch(entry):
+                    continue
+                matches = by_basename.get(entry, []) if quoted else []
+                if len(matches) > 1:
+                    candidates = ", ".join(f"`{path}`" for path in sorted(matches))
+                    note = f"build.md: `## Changes` name `{entry}` is ambiguous. Matches {candidates}."
+                    if note not in inputs:
+                        inputs.append(note)
+                else:
+                    named.add(matches[0] if matches else repository_path(entry))
         covered = set()
         rename_sources = {original for status, original in paths.values() if status.startswith("R")}
         for file in sorted(named):

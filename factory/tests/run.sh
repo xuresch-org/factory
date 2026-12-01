@@ -5559,7 +5559,9 @@ t_report_claims_and_missing_inputs() {
   cat >> "factory/jobs/$id/build.md" <<'MD'
 
 ## Changes
-- `alpha.py`: Add alpha.
+- `alpha.py`: Set `DATABASE_URL` and inspect `$DATABASE_URL`.
+- DATABASE_URL: Set the database URL.
+- $DATABASE_URL: Read the database URL.
 - `tests/test_alpha.py`: Test alpha.
 - `ghost.py`: Claimed change.
 
@@ -5585,6 +5587,7 @@ MD
   check "missing name is a contradiction even when file logged" "$first" 'test_alpha.py::test_typo`. **Contradiction.** file exists on branch, name missing from file, file changed, seen in the gate log' &&
   check "criterion without a reference" "$first" 'Criterion 5 has no `Test:` reference' &&
   check "claimed but unchanged" "$first" 'names `ghost.py`, which the diff does not touch' &&
+  [[ "$first" != *DATABASE_URL* ]] &&
   check "unnamed changed file" "$first" 'changes `beta.py` without an entry' &&
   check "changed test linked to matching source" "$first" '`alpha.py`: changed tests with a matching filename stem: `tests/test_alpha.py`' &&
   check "unlinked source" "$first" '`beta.py`: no test link found' &&
