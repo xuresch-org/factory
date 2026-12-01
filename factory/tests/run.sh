@@ -4153,7 +4153,7 @@ t_findings_verdict_fits_severity() {
   check "nits pass" "$(J advance "$id" approve 2>&1)" "$id: approve"
 }
 
-t_earlier_nit_can_stay_open() {
+t_earlier_nit_is_not_owed() {
   new_repo earlier-nit; ticket 01 One; commit_all
   local id; id=$(to_build 01 medium ui) || return 1
   build_commit "$id" y.txt y && to_review "$id" || return 1
@@ -4162,6 +4162,8 @@ t_earlier_nit_can_stay_open() {
   J advance "$id" build >/dev/null && build_commit "$id" y.txt y2 && to_review "$id" || return 1
   rv "$id" 2 code PASS "F1 still open: current name is clear" "None."
   review "$id" 2 ux PASS; review "$id" 2 ui PASS
+  check "an unowed nit cannot stay open" "$(J advance "$id" approve 2>&1)" "marks F1 still open, but the builder did not owe" || return 1
+  rv "$id" 2 code PASS "" "None."
   J advance "$id" approve && [[ $(field "$id" "d['stage']") == approve ]]
 }
 
@@ -4222,6 +4224,8 @@ t_dispute_goes_to_a_human() {
   check "after the human decided, nothing is owed" "$(regate "$id" && field "$id" "d['stage']")" "review" || return 1
   J start "$id" reviewer-code >/dev/null
   check "the reviewer gets no earlier findings" "[$(tail -1 "$SPECS" | grep -c 'Earlier findings to answer')]" "[0]" || return 1
+  rv "$id" 3 code CHANGES "F1 still open: the API is public" "None."
+  check "human feedback prevents reopening the finding" "$(J advance "$id" build 2>&1)" "marks F1 still open, but the builder did not owe" || return 1
   rv "$id" 3 code PASS "" "None."
   check "and the job goes on" "$(J advance "$id" approve 2>&1)" "$id: approve"
 }

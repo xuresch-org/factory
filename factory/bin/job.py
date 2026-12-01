@@ -1538,6 +1538,10 @@ def review_problem(lens, path, verdict, job=None):
         return (f"its `## Earlier findings` doesn't say what became of {', '.join(unanswered)} from "
                 f"round-{n}/review-{lens}.md: one line each, `F<n> resolved`, `F<n> still open: <why>` "
                 f"or `F<n> withdrawn: <why>`")
+    stale = [i for i, (status, _) in earlier.items() if status == "still open" and i not in owed]
+    if stale:
+        return (f"it marks {', '.join(stale)} still open, but the builder did not owe those findings "
+                "this round. Use a new finding ID for a current problem")
     still = open_findings(job, lens, job["round"], path)
     if verdict == "CHANGES" and not still:
         return ("it says CHANGES but no finding is a blocker or a should: write each finding as "
