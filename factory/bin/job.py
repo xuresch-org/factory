@@ -81,7 +81,7 @@ Usage:
                                  or died), that one becomes <role>'s dispatch and `job next` waits on it
   job worker <job> <role>        the agent, model and Orca worktree to start <role> with
   job dispatch <job> <role> [<id>]  record (or print) the Orca dispatch id of <role>'s worker
-  job sync <job>                 refresh reviews, gate and cost from the job's files
+  job sync <job>                 refresh reviews, gate and cost from the job's files, or skip a busy job
   job summary [<job>...]         table of jobs: issue, stage, PR, cost, time
 
 <job> is a job id (004-dark-mode) or an issue: a GitHub number (12), or a
@@ -91,7 +91,8 @@ local ticket (<feature>/<NN>, or its path .scratch/<feature>/issues/NN-slug.md).
 A command holds each job it touches until it exits; `job merge` holds its job for
 the whole merge gate. `job next`, `queue`, `summary`, `worker` and `tracker`
 don't wait for that: after 2 s they show the job as "merge in progress since
-HH:MM (pid N)" and go on. Any other command on that job says so, then waits.
+HH:MM (pid N)" and go on. Sync skips the write after the same wait. Any other
+command on that job says so, then waits.
 
 While another live Claude Code session holds the claim, this session is a
 stand-in: `job create` and a new `job queue` selection refuse; everything that
@@ -669,12 +670,13 @@ def job_dir(job_id):
 # read-only commands (next, queue, summary, worker, tracker, dispatch without an
 # id) don't wait for it: after LOCK_WAIT_SECONDS they read the job without the
 # lock, report "merge in progress since HH:MM (pid N)", and never save it. The
-# other commands say whom they wait for, then wait.
+# `sync` also stops waiting at the deadline and skips its write. Other
+# commands say whom they wait for, then wait.
 
 _locks = {}
 _busy = {}  # job id -> the lock holder, for jobs this process read without the lock
 COMMAND = "job"  # this process's command, for the lock file (main sets it)
-NO_WAIT = False  # main sets it for read-only commands
+NO_WAIT = False  # main sets it for read-only commands and sync
 LOCK_WAIT_SECONDS = 2
 
 
@@ -701,8 +703,8 @@ def busy(job):
 
 def take_lock(job_id):
     """Hold <job>'s lock until this process exits. Tries for LOCK_WAIT_SECONDS;
-    then a read-only command gives up (False), any other says whom it waits for
-    and waits."""
+    then a nonblocking command gives up (False). Other commands name the
+    lock holder and wait."""
     f = open(job_dir(job_id) / ".lock", "a+")
     deadline = time.monotonic() + LOCK_WAIT_SECONDS
     while True:
@@ -781,10 +783,16 @@ def require_slot(job_id):
     require(problem is None, problem)
 
 
-def resolve(arg):
+def resolve(arg, *, lock_others=True):
     if (job_dir(arg) / "job.json").exists():
         return load(arg)
     key = issue_key(arg)
+    if not lock_others:
+        for path in sorted(JOBS.glob("*/job.json")):
+            snapshot, _ = jobfiles.job_snapshot(path)
+            if snapshot and snapshot.get("issue") == key:
+                return load(path.parent.name)
+        die(f"no job for issue {key}")
     matches = [j for j in all_jobs() if j["issue"] == key]
     if not matches:
         die(f"no job for issue {key}")
@@ -2128,6 +2136,8 @@ def observe_transition(job, target=None, *, reading=None, review_ci=None):
             return facts(report=status, builder_answers=answers, pull_request=pr)
         return facts(report=status)
     if stage == "gate":
+        require(not jobfiles.round_gate_running(round_dir(job)),
+                f"{job['id']}: round gate is still running. See `job next {job['id']}`.")
         gate = jobfiles.checks(round_dir(job) / "checks.md")
         head = git(job, "rev-parse", "HEAD").stdout.strip() if gate["verdict"] in {"PASS", "FAIL"} else None
         return facts(gate=gate, head=head)
@@ -5836,7 +5846,7 @@ def decision_step(job, decision, role=None):
     if decision.action == "run-merge":
         return ("run", f"{JOB} merge {i}")
     if decision.action == "rerun-gate":
-        return ("run", f"factory/bin/gate {i}")
+        return ("run", f"factory/bin/gate {i} --background")
     if decision.action == "continue":
         return ("run", f"{JOB} continue {i}")
     if decision.action == "send":
@@ -5900,6 +5910,9 @@ def next_build(job, since):
 
 
 def next_gate(job, since):
+    rd = round_dir(job)
+    if jobfiles.round_gate_running(rd):
+        return [("wait", "round gate is running")]
     return [decision_step(job, transition_decision(job))]
 
 
@@ -6079,7 +6092,7 @@ def main(argv):
     cmd, args = argv[0], argv[1:]
     global COMMAND, NO_WAIT
     COMMAND = cmd
-    NO_WAIT = cmd in READ_ONLY or (cmd == "dispatch" and len(args) == 2)
+    NO_WAIT = cmd in READ_ONLY or cmd == "sync" or (cmd == "dispatch" and len(args) == 2)
     try:
         if cmd == "_heavy-wait" and len(args) in (3, 4, 5):
             job_id, role, seconds, *details = args
@@ -6195,7 +6208,11 @@ def main(argv):
         elif cmd == "dispatch" and len(args) in (2, 3):
             cmd_dispatch(resolve(args[0]), args[1], args[2] if len(args) == 3 else None)
         elif cmd == "sync" and len(args) == 1:
-            job = sync(resolve(args[0]))
+            job = resolve(args[0], lock_others=False)
+            if note := busy(job):
+                print(f"{job['id']}: {note}. Sync skipped.")
+                return
+            sync(job)
             save(job)
             skipped = job.get("skipped_reviews") or {}
             reviews = " ".join(f"{k}:{v}" + (" (skipped)" if k in skipped else "") for k, v in job["reviews"].items())

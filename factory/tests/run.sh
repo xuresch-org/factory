@@ -3044,6 +3044,66 @@ EOF
   check "once free, next works again" "$(J next "$id")" "$id: start: factory/bin/job start $id builder"
 }
 
+t_sync_skips_a_real_merge_lock() {
+  new_repo sync-busy-merge; ticket 01 One; ticket 02 Two
+  export MERGE_ENTERED="$TMP_ROOT/sync-busy-merge/merge-entered" MERGE_RELEASE="$TMP_ROOT/sync-busy-merge/release"
+  cat >> factory/checks.sh <<'SH'
+if [[ $FACTORY_GATE == merge ]]; then
+  echo "merge checks started" > "$MERGE_ENTERED"
+  while [[ ! -e $MERGE_RELEASE ]]; do sleep .05; done
+fi
+SH
+  commit_all
+  local id other pid out rc
+  id=$(to_build 01 low none) && other=$(to_build 02 low none) || return 1
+  build_commit "$id" y.txt one && to_review "$id" || return 1
+  review "$id" 1 code PASS
+  J advance "$id" approve >/dev/null || return 1
+  printf 'APPROVE\n\n## Why\nok\n' > "factory/jobs/$id/decision.md"
+  factory/bin/job merge "$id" > "$TMP_ROOT/sync-busy-merge/merge.log" 2>&1 & pid=$!
+  trap "touch \"\$MERGE_RELEASE\"; wait $pid" EXIT
+  await_event "$MERGE_ENTERED" 'merge checks started' || return 1
+  out=$(timeout 4 factory/bin/job sync "$id" 2>&1); rc=$?
+  check "sync by job ID returns while the merge is alive" "[$rc] $out" '[0]' &&
+  check "sync reports the busy job" "$out" 'Sync skipped.' &&
+  check "sync by issue ID skips the same job lock" "$(timeout 4 factory/bin/job sync f/01)" 'Sync skipped.' &&
+  check "sync by another issue ID does not wait for the merge lock" \
+    "$(timeout 1.5 factory/bin/job sync f/02)" "$other: build round 1" &&
+  kill -0 "$pid"
+}
+
+t_background_round_gate_reports_completion() {
+  new_repo bg-round-gate; ticket 01 One
+  export BG_GATE_ENTERED="$TMP_ROOT/bg-round-gate/entered" BG_GATE_RELEASE="$TMP_ROOT/bg-round-gate/release"
+  cat >> factory/checks.sh <<'SH'
+echo "round checks started" > "$BG_GATE_ENTERED"
+while [[ ! -e $BG_GATE_RELEASE ]]; do sleep .05; done
+SH
+  commit_all
+  local id rd out
+  id=$(to_build 01 low none) && build_commit "$id" y.txt y && ready "$id" &&
+  J advance "$id" gate >/dev/null || return 1
+  rd="factory/jobs/$id/round-1"
+  check "next queues the detached gate" "$(J next "$id")" "run: factory/bin/gate $id --background" || return 1
+  trap 'touch "$BG_GATE_RELEASE"' EXIT
+  out=$(timeout 3 factory/bin/gate "$id" --background) &&
+  check "launch returns a status path" "$out" "Result: $rd/gate-run.json" &&
+  await_event "$BG_GATE_ENTERED" 'round checks started' &&
+  check "next shows the gate in progress" "$(J next "$id")" 'wait: round gate is running' &&
+  check "a duplicate launch is refused" "$(factory/bin/gate "$id" --background 2>&1)" 'gate is already running' &&
+  check "review waits for the result" "$(J advance "$id" review 2>&1)" 'round gate is still running' &&
+  [[ ! -e "$rd/gate-run.json" ]] || return 1
+  touch "$BG_GATE_RELEASE"
+  await_event "$rd/gate-run.json" '"exit_code": 0' &&
+  check "the runner logs PASS" "$(cat "$rd/gate-run.log")" 'GATE: PASS' &&
+  [[ $(head -1 "$rd/checks.md") == 'GATE: PASS' ]] &&
+  check "next points to review after completion" "$(J next "$id")" "advance: factory/bin/job advance $id review" || return 1
+  build_commit "$id" FAIL x && factory/bin/gate "$id" --background >/dev/null &&
+  await_event "$rd/gate-run.json" '"exit_code": 1' &&
+  [[ $(head -1 "$rd/checks.md") == 'GATE: FAIL' ]] &&
+  check "a failed detached gate points back to the builder" "$(J next "$id")" "advance: factory/bin/job advance $id build"
+}
+
 lockfile_repo() {  # lockfile_repo <name> <regenerate command> [gh]: deps/*.txt and a deps.lock generated from them
   if [[ "${3:-}" == gh ]]; then new_gh_repo "$1"; else new_repo "$1"; ticket 01 One; fi
   mkdir -p deps && echo a > deps/a.txt && echo a > deps.lock
