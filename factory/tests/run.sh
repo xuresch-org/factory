@@ -3472,6 +3472,85 @@ t_gh_ci_fix_carries_unchanged_reviews() {
   J advance "$id" approve >/dev/null && [[ $(head -1 "factory/jobs/$id/round-2/ci.md") == 'CI: PASS' ]]
 }
 
+t_gh_ci_recovers_before_builder_dispatch() {
+  local case id out previous current calls
+  for case in approve merge failed moved; do
+    new_gh_repo "ghci-recovered-$case"; gh_issue 1 One
+    touch "$CALLS"
+    if [[ $case == merge ]]; then
+      id=$(gh_to_merging 1) || return 1
+    else
+      id=$(gh_to_approve 1) || return 1
+    fi
+    gh_pr_set "pr['statusCheckRollup'] = $CI_RED"; gh_rerun_set real
+    if [[ $case == merge ]]; then
+      J merge "$id" >/dev/null || return 1
+    else
+      J advance "$id" approve >/dev/null || return 1
+    fi
+    previous="factory/jobs/$id/round-1"
+    current="factory/jobs/$id/round-2"
+    [[ $(field "$id" "d['stage'], d['round']") == "('build', 2)" ]] || return 1
+    if [[ $case != failed ]]; then
+      gh_pr_set "pr['statusCheckRollup'] = [{'name': 'test', 'status': 'COMPLETED', 'conclusion': 'SUCCESS'}]"
+    fi
+    [[ $case != moved ]] || build_commit "$id" moved.txt moved || return 1
+    if [[ $case == merge ]]; then
+      J dispatch "$id" builder ctx_existing >/dev/null || return 1
+      calls=$(cat "$CALLS")
+      out=$(J send "$id" builder "Fix CI." 2>&1) || return 1
+    else
+      calls=$(cat "$CALLS")
+      out=$(J start "$id" builder 2>&1) || return 1
+    fi
+    case $case in
+      approve|merge)
+        [[ $(cat "$CALLS") == "$calls" &&
+           $(head -1 "$previous/ci.md") == 'CI: PASS' &&
+           $(head -1 "$current/ci.md") == 'CI: PASS' &&
+           $(head -1 "$current/checks.md") == 'GATE: PASS' ]] &&
+        cmp "$previous/review-code.md" "$current/review-code.md" &&
+        check "reports why no builder ran" "$out" 'skipped the builder' || return 1
+        if [[ $case == approve ]]; then
+          [[ $(field "$id" "d['stage']") == approve ]] || return 1
+          check "can start the approver" "$(J next "$id")" "start $id approver" || return 1
+        else
+          [[ $(field "$id" "d['stage'], d['approved']['round']") == "('merging', 2)" &&
+             $(head -1 "$previous/merge-ci.md") == 'CI: FAIL' ]] &&
+          check "can resume the merge" "$(J merge "$id")" 'merged PR #7' || return 1
+        fi ;;
+      failed|moved)
+        [[ $(cat "$CALLS") != "$calls" && $(field "$id" "d['stage']") == build ]] || return 1
+        [[ $case != failed ]] || check "still failing CI reaches the builder" "$(cat "$SPECS")" 'PR checks failed' || return 1 ;;
+    esac
+  done
+}
+
+t_gh_ci_recovery_keeps_merge_only_approval() {
+  new_gh_repo ghci-recovered-approval; gh_issue 1 One
+  # A merge gate failure opens a merge-only round. CI turns green before its
+  # proposed CI fix round needs a builder.
+  printf 'test "${FACTORY_GATE:-}" != merge || test ! -f "%s"\n' "$GH/fail-merge-gate" >> factory/checks.sh
+  commit_all && git push -q origin master || return 1
+  local id out
+  id=$(gh_to_merging 1) || return 1
+  touch "$GH/fail-merge-gate"
+  # A new base forces the merge gate to run instead of reusing checks.md.
+  "$GH/land" later.txt unrelated >/dev/null &&
+  J merge "$id" >/dev/null && [[ $(field "$id" "d['stage']") == build ]] || return 1
+  rm "$GH/fail-merge-gate"
+  git -C ".worktrees/$id" push -q &&
+  to_review "$id" &&
+  [[ $(field "$id" "d['merge_only']['from']") == 1 ]] || return 1
+  gh_pr_set "pr['statusCheckRollup'] = $CI_RED"; gh_rerun_set real
+  J advance "$id" approve >/dev/null && [[ $(field "$id" "d['stage']") == build ]] || return 1
+  gh_pr_set "pr['statusCheckRollup'] = [{'name': 'test', 'status': 'COMPLETED', 'conclusion': 'SUCCESS'}]"
+  out=$(J start "$id" builder 2>&1) &&
+  check "CI recovery carried approval" "$out" 'with the previous reviews and approval' &&
+  check "no approver needed" "$(J next "$id")" "run: factory/bin/job merge $id" &&
+  [[ $(field "$id" "d['stage'], d['approve_carried']") == "('approve', 3)" ]]
+}
+
 t_gh_ci_rerun_at_merge() {
   local case
   for case in flaky real; do

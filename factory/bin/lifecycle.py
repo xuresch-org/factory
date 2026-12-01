@@ -161,10 +161,11 @@ def _merge_failure(job, facts):
     reason = facts.merge_reason
     conflict = facts.merge_outcome == "conflict"
     at_gate = job["stage"] == "gate"
-    reviewed = () if at_gate else (Effect("remember_reviewed"),)
+    ci_failed = facts.merge_outcome == "ci-fail"
+    reviewed = () if at_gate else (Effect("remember_reviewed", ("merge" if ci_failed else False,)),)
     head = facts.head if at_gate else job.get("review_head")
     ci = (Effect("record_round_ci", (head,)),) if head else ()
-    if conflict or facts.merge_outcome == "recoverable":
+    if conflict or facts.merge_outcome in {"recoverable", "ci-fail"}:
         extra = conflict and job.get("merge_conflict_rounds", 0) < EXTRA_CONFLICT_ROUNDS
         if extra or rounds_left(job):
             allowance = (Effect("grant_conflict_round"),) if extra else ()
@@ -249,7 +250,7 @@ def _progression(job, facts, target, max_rounds):
         return _transition("needs-human", "the approver escalated")
     if stage == "merging":
         reason = facts.merge_reason or "only `job merge` can apply a merge outcome"
-        if facts.merge_outcome in {"conflict", "recoverable", "escalate"}:
+        if facts.merge_outcome in {"conflict", "recoverable", "ci-fail", "escalate"}:
             return _merge_failure(job, facts)
         approved = job.get("approved") or {}
         human_approved = facts.approval and approved.get("by") == "human" and approved.get("round") == job["round"]

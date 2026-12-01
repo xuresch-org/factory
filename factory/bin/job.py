@@ -1989,7 +1989,7 @@ def remember_reviewed(job, ci_fix=False):
     job["carry"] = {"round": job["round"], "head": job["review_head"],
                     "passed": [r for r, v in job["reviews"].items() if v == "PASS"]}
     if ci_fix:
-        job["carry"]["ci_fix"] = True
+        job["carry"]["ci_fix"] = ci_fix
     seen = job.setdefault("reviewed_at", {})
     for lens in job["reviews"]:
         if lens not in (job.get("skipped_reviews") or {}):
@@ -2021,7 +2021,7 @@ def merge_only_from(job, head):
     """The reviewed round whose change `head` repeats, when every lens passed it:
     this round only merged the base. Ordinary feedback permits path-based carry only."""
     carry = job.get("carry")
-    if (job["round"] < 2 or not carry or carry.get("ci_fix") or carry.get("paths_only")
+    if (job["round"] < 2 or not carry or carry.get("ci_fix") is True or carry.get("paths_only")
             or not set(reviewers(job)) <= set(carry["passed"])):
         return None
     now_id = change_id(job, head)
@@ -2049,7 +2049,8 @@ def carry_approval(job):
     approver. Returns the round it came from, or None."""
     merge_only, approved = job.get("merge_only") or {}, job.get("approved") or {}
     k = merge_only.get("from") if merge_only.get("round") == job["round"] else None
-    if k is None or approved.get("round") != k or approved.get("head") != (job.get("carry") or {}).get("head"):
+    source_head = merge_only.get("head") or (job.get("carry") or {}).get("head")
+    if k is None or approved.get("round") != k or approved.get("head") != source_head:
         return None
     d = job_dir(job["id"])
     human = approved.get("by") == "human"
@@ -2385,7 +2386,7 @@ def open_review(job, head):
     job["reviews"] = {r: "pending" for r in reviewers(job)}
     job["review_head"] = head
     k = merge_only_from(job, head)
-    job["merge_only"] = {"round": job["round"], "from": k} if k else None
+    job["merge_only"] = {"round": job["round"], "from": k, "head": job["carry"]["head"]} if k else None
     job["skipped_reviews"] = carry_merge_only(job, k) if k else skip_unchanged_reviews(job)
     job["reviews"].update({r: "PASS" for r in job["skipped_reviews"]})
     job.setdefault("review_log", {})[str(job["round"])] = {
@@ -2422,9 +2423,9 @@ def publish_round_report(job):
         print(f"{job['id']}: couldn't publish round {job['round']} report to the PR", file=sys.stderr)
 
 
-def record_round_ci(job, head, ci=None):
+def record_round_ci(job, head, ci=None, *, n=None):
     ci = ci or ci_status(job, head)
-    path = round_dir(job) / "ci.md"
+    path = round_dir(job, n) / "ci.md"
     if ci and (not ci.startswith("CI: UNKNOWN\n") or not path.exists()):
         path.write_text(ci)
 
@@ -4795,7 +4796,7 @@ def merge_ci(job):
     record_ci(job, head, ci)
     where = f"round-{job['round']}/merge-ci.md"
     if ci["verdict"] == "FAIL":
-        return ("recoverable", f"CI failed on PR #{job['pr']} after syncing with {jbase(job)}: "
+        return ("ci-fail", f"CI failed on PR #{job['pr']} after syncing with {jbase(job)}: "
                          f"{', '.join(ci['failing'])}. See {where} and the PR's checks.")
     if ci["verdict"] == "TIMEOUT":
         return ("escalate", f"CI on PR #{job['pr']} was still running after {minutes} "
@@ -5517,25 +5518,68 @@ def overlap_wait(job, slice_=None):
     return f"overlaps {hit[0]} ({hit[1]})" if hit else None
 
 
+def resume_after_ci(job, previous, head, from_merge):
+    """Keep the round history, but reuse the evidence for the work already done."""
+    for path in previous.iterdir():
+        if path.name in {"build.md", "checks.md", "checks.log", "diff.md", "report.md"} or (
+                path.name.startswith("review-") and path.suffix == ".md"):
+            shutil.copyfile(path, round_dir(job) / path.name)
+    shutil.copyfile(previous / "ci.md", round_dir(job) / "ci.md")
+    carry = job.pop("carry")
+    if from_merge:
+        job["approved"]["round"] = job["round"]
+    else:
+        merge_only = job.get("merge_only") or {}
+        if merge_only.get("round") == carry["round"]:
+            merge_only["round"] = job["round"]
+            if not merge_only.get("head"):
+                # Older merge-only rounds kept the source head only in carry,
+                # which the later CI failure replaced.
+                approved = job.get("approved") or {}
+                old_head = approved.get("head")
+                if old_head and (patch := change_id(job, head)) and patch == change_id(job, old_head):
+                    merge_only["head"] = old_head
+        open_approval(job)
+    stage = "merging" if from_merge else "approve"
+    finish_transition(job, stage)
+    save(sync(job))
+    print(f"{job['id']}: CI passed on {head[:7]}; skipped the builder and moved to {job['stage']} "
+          f"with the previous reviews"
+          + (" and approval." if from_merge or job.get("approve_carried") == job["round"] else "."))
+
+
 def builder_ci_context(job, role):
-    """Refresh pending results once before dispatch and attach failing checks."""
+    """Refresh CI before dispatch and attach failures. None means dispatch was skipped."""
     if not (GITHUB and job.get("pr") and role == "builder" and job["stage"] == "build" and job["round"] > 1):
         return ""
     n = job["round"] - 1
-    path = round_dir(job, n) / "ci.md"
+    previous = round_dir(job, n)
+    carry = job.get("carry") or {}
+    ci_fix = carry.get("ci_fix") if carry.get("round") == n else False
+    from_merge = ci_fix == "merge"
+    path = previous / ("merge-ci.md" if from_merge else "ci.md")
     if not path.exists():
         return ""
     metadata = header(path)
     head = metadata.get("COMMIT")
-    if not head or metadata.get("CI") not in {"FAIL", "PENDING"}:
+    if not head or (metadata.get("CI") not in {"FAIL", "PENDING"} and not ci_fix):
         return ""
     ci = path.read_text()
-    if metadata["CI"] == "PENDING" or any(line.endswith(": pending") for line in ci.splitlines()):
+    if ci_fix or metadata["CI"] == "PENDING" or any(line.endswith(": pending") for line in ci.splitlines()):
         grace = float(CONFIG.get("ci_start_grace_seconds", 180))
         refreshed = ci_status(job, head, checks=lambda: wait_for_ci(job, head, max_wait=grace))
         if not refreshed.startswith(("CI: UNKNOWN\n", "CI: NONE\n")):
-            path.write_text(refreshed)
+            record_round_ci(job, head, refreshed, n=n)
             ci = refreshed
+        if (ci_fix and refreshed.startswith("CI: PASS\n")
+                and (job.get("workers") or {}).get("builder", {}).get("round") != job["round"]
+                and set(reviewers(job)) <= set(carry["passed"])
+                and (not from_merge or (job.get("approved") or {}).get("round") == n)
+                and (from_merge or head == carry.get("head"))
+                and git(job, "rev-parse", "HEAD").stdout.strip() == head
+                and not git(job, "status", "--porcelain").stdout.strip()):
+            resume_after_ci(job, previous, head, from_merge)
+            return None
     failed = "|".join(sorted(s.lower() for s in FAILED_STATES))
     rows = re.findall(rf"^- .+: (?:{failed})(?: \([^\n]+\))?$", ci, re.M)
     if not rows:
@@ -5546,9 +5590,11 @@ def builder_ci_context(job, role):
 
 def cmd_start(job, role, extra):
     if role == "builder" and job["stage"] == "build":
-        extra += builder_ci_context(job, role)
+        context = builder_ci_context(job, role)
+        if context is None:
+            return
         with overlap_start_lock():
-            return start_worker(job, role, extra)
+            return start_worker(job, role, extra + context)
     return start_worker(job, role, extra)
 
 
@@ -5700,7 +5746,10 @@ def cmd_send(job, role, text):
             f"start one with `job start {job['id']} {role} ...`")
     if role == "approver":
         archive_decision(job)
-    text += builder_ci_context(job, role)
+    context = builder_ci_context(job, role)
+    if context is None:
+        return
+    text += context
     if role == "builder" and (leftovers := round_dir(job) / "slice-leftovers.md").is_file():
         text += f" Finish the work listed by source slice in {leftovers} and use the slice reports for acceptance evidence."
     # The worker may have been closed and reopened as a fresh agent: point it at its brief.
