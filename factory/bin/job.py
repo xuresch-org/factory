@@ -4669,7 +4669,10 @@ def start_main_ci(job):
     session, so it outlives this command and the orchestrator's terminal),
     logging to factory/jobs/<job>/main-ci.log, its pid in job.json
     `main_ci_wait`. FACTORY_MAIN_CI_SYNC=1 runs it in this process (the tests)."""
-    if not (GITHUB and job.get("pr") and CONFIG.get("main_ci", True)):
+    watched = CONFIG.get("main_ci", True)
+    if not (GITHUB and job.get("pr")):
+        return
+    if watched is not True and not (isinstance(watched, list) and jbase(job) in watched):
         return
     w = main_ci_waiting(job)
     if w:

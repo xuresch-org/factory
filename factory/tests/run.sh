@@ -3420,6 +3420,29 @@ t_main_ci_off() {
   check "no main_ci" "$(field "$id" "d.get('main_ci')")" "None"
 }
 
+t_main_ci_watches_configured_bases() {
+  local base id
+  for base in master feature/example; do
+    new_gh_repo "ghmainci-config-${base##*/}"
+    gh_issue 1 One "**Branch:** $base"
+    set_config main_ci '["master"]'
+    commit_all
+    factory/bin/update "$FACTORY_SRC/.." --force >/dev/null &&
+    check "update keeps the branch list" "$(config_value "repr(c['main_ci'])")" "['master']" || return 1
+    id=$(gh_to_merging 1) || return 1
+    check "created on the named base" "$(field "$id" "d['base']")" "$base" || return 1
+    main_checks commit-checks.json success
+    J merge "$id" >/dev/null || return 1
+    check "merged into $base" "$(field "$id" "d['stage']")" "merged" || return 1
+    if [[ $base == master ]]; then
+      check "configured base was watched" "$(field "$id" "d['main_ci']['verdict']")" "PASS" || return 1
+    else
+      check "unlisted base was skipped" "$(field "$id" "d.get('main_ci')")" "None" &&
+      [[ $(grep -c 'mergeCommit\|check-runs' "$GH_LOG") == 0 ]] || return 1
+    fi
+  done
+}
+
 t_first_build_and_resume_sync_with_base() {
   new_repo firstsync; ticket 01 One; ticket 02 Risky; commit_all
   local id; id=$(J create f/01); intake "$id" medium none
