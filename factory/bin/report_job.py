@@ -17,14 +17,19 @@ TEST_PREFIX = re.compile(r"^(?:test|spec)[_.-]")
 TEST_SUFFIX = re.compile(r"(?:[_.-](?:test|spec|testcase|integration|e2e|node))+$")
 HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@", re.M)
 CRITERION = re.compile(r"^([ \t]*)(?:\d+[.)]|[-*+])\s+(?:\[[ xX]\]\s+)?(.+)$")
-TEST_REF = re.compile(r"\bTest:\s*(?:`([^`\n]+::[^`\n]+)`|([^`\n]+?::[^`\n]+)(?=$|\s+Test:))", re.M)
+TEST_REF = re.compile(r"\bTest(?::[ \t]*|[ \t]+(?=`|\S+::))")
+EACH_NAME = re.compile(r"\b(?:it|test|describe)(?:\.\w+)*\.each\s*(?:\(.*?\)|`.*?`)\s*"
+                       r"\(\s*(['\"`])([^\n]*?)\1", re.S)
+TEST_PARAMETER = re.compile(r"%[sdifjoOp#$]|\$[A-Za-z_]\w*(?:\.\w+)*|\$#")
 WEB_TEST_FILE = r"\.(?:test|spec)\.[cm]?[jt]sx?"
-PASSING_WEB_TEST = re.compile(
-    rf"^\s*(?:\d+\s+)?(?:✓|✔|ok|PASS)\s+(?:(?:\[[^\n]+?\]\s+›|\|[^\n]+?\|)\s+)?"
+WEB_TEST_PATH = re.compile(rf"(?<![\w/])([\w./-]+{WEB_TEST_FILE})(?=[:\s]|$)")
+WEB_TEST_RESULT = re.compile(
+    rf"^\s*(?:\d+\s+)?(✓|✔|ok|PASS|✗|✘|×|FAIL)\s+(?:(?:\[[^\n]+?\]\s+›|\|[^\n]+?\|)\s+)?"
     rf"(.+?{WEB_TEST_FILE})(?=[:\s]|$)")
 CHANGE_ENTRY = re.compile(r"^\s*(?:[-*+]\s+|\d+[.)]\s+)?(?:\*\*)?([^\s:*]+)")
 SYMBOL = re.compile(r"^- `([^`]+)` \([^\n]+?\).* — :(\d+)[ \t]*$", re.M)
 CALLER_LIMIT = 5
+AFFECTED_TEST_LIMIT = 10
 COMMAND_TIMEOUT = 15
 CODEGRAPH_BUDGET = 120
 INPUT_ERRORS = (OSError, ValueError, subprocess.SubprocessError)
@@ -89,17 +94,32 @@ def is_branch_directory(worktree, path):
         return False
 
 
-def gate_log_evidence(log, passed_files, file, name):
+def test_name_found(content, name):
+    if name in content:
+        return True
+    for _, template in EACH_NAME.findall(content):
+        parts = TEST_PARAMETER.split(template)
+        if len(parts) > 1 and any(parts) and re.fullmatch(".*?".join(map(re.escape, parts)), name):
+            return True
+    return False
+
+
+def gate_log_evidence(log, results, listed, file, name):
     if log is None:
         return "gate log unavailable"
-    if name in log:
-        return "seen in the gate log"
     if re.search(WEB_TEST_FILE + "$", file):
         # Reporters can print paths relative to their package or config directory.
-        if any(path == file or file.endswith("/" + path) for path in passed_files):
+        matching = {state for path, state in results if path == file or file.endswith("/" + path)}
+        if "failed" in matching:
+            return "file failed in the gate log (case result unknown)"
+        if name in log:
+            return "seen in the gate log"
+        if "passed" in matching:
             return "seen in the gate log (file passed)"
+        if any(path == file or file.endswith("/" + path) for path in listed):
+            return "file listed in the gate log (result unknown)"
         return "the gate log doesn't list test names for this file"
-    return "seen in the gate log" if file in log else "not seen in the gate log"
+    return "seen in the gate log" if name in log or file in log else "not seen in the gate log"
 
 
 def claims(worktree, build, log, paths, inputs):
@@ -122,7 +142,7 @@ def claims(worktree, build, log, paths, inputs):
         block, indent = [], None
         for line in body.splitlines():
             match = CRITERION.match(line)
-            if (match and not match[2].startswith("Test:")
+            if (match and not TEST_REF.match(match[2])
                     and (indent is None or len(match[1].expandtabs(4)) <= indent)):
                 indent = len(match[1].expandtabs(4))
                 block.append(match[2])
@@ -131,19 +151,25 @@ def claims(worktree, build, log, paths, inputs):
         criteria.extend(block)
     if not criteria:
         inputs.append("build.md: no criteria found.")
-    passed_files = {repository_path(match[1]) for line in (log or "").splitlines()
-                    if (match := PASSING_WEB_TEST.match(line))}
+    results = {(repository_path(match[2]), "failed" if match[1] in {"✗", "✘", "×", "FAIL"} else "passed")
+               for line in (log or "").splitlines() if (match := WEB_TEST_RESULT.match(line))}
+    listed = {repository_path(path) for path in WEB_TEST_PATH.findall(log or "")}
     blobs = {}
     for index, criterion in enumerate(criteria, 1):
-        refs = TEST_REF.findall(criterion)
+        refs = TEST_REF.split(criterion)[1:]
         if not refs:
             text = criterion.replace("\n", " ")
             lines.append(f"- Criterion {index} has no `Test:` reference ({text}).")
-        for quoted, plain in refs:
-            file, name = map(str.strip, (quoted or plain).split("::", 1))
+        for ref in refs:
+            ref = ref.lstrip().split("\n", 1)[0].rstrip()
+            if ref.startswith("`"):
+                ref, close, _ = ref[1:].partition("`")
+                if not close:
+                    ref = ""
+            file, _, name = map(str.strip, ref.partition("::"))
             file = repository_path(file)
             if not file or not name:
-                lines.append(f"- Criterion {index} has an incomplete `Test:` reference.")
+                inputs.append(f"build.md: criterion {index} has an unreadable `Test` reference. Use `path::name`.")
                 continue
             if file not in blobs:
                 try:
@@ -154,13 +180,14 @@ def claims(worktree, build, log, paths, inputs):
                     inputs.append(f"Git: could not read `{file}` at HEAD.")
                     continue
             content = blobs[file]
+            found = content is not None and test_name_found(content, name)
             outcomes = ["file exists on branch" if content is not None else "file missing on branch"]
             if content is not None:
-                outcomes.append("name found in file" if name in content else "name missing from file")
+                outcomes.append("name found in file" if found else "name missing from file")
             outcomes.append("file changed" if paths is not None and file in paths else
                             "file unchanged" if paths is not None else "diff unavailable")
-            outcomes.append(gate_log_evidence(log, passed_files, file, name))
-            contradicts = content is None or name not in content
+            outcomes.append(gate_log_evidence(log, results, listed, file, name))
+            contradicts = not found
             contradictions += contradicts
             label = " **Contradiction.**" if contradicts else ""
             lines.append(f"- Criterion {index}, `{file}::{name}`.{label} " + ", ".join(outcomes) + ".")
@@ -381,7 +408,10 @@ def write(worktree, base_ref, round_dir, verdict, lcov_before, lcov_after):
             sources.extend(symbols)
             links = []
             if affected:
-                links.append("CodeGraph affected tests: " + ", ".join(f"`{test}`" for test in affected))
+                listing = ", ".join(f"`{test}`" for test in affected[:AFFECTED_TEST_LIMIT])
+                if len(affected) > AFFECTED_TEST_LIMIT:
+                    listing += f", and {len(affected) - AFFECTED_TEST_LIMIT} more"
+                links.append("CodeGraph affected tests: " + listing)
             if nearby:
                 links.append("changed tests with a matching filename stem: " + ", ".join(f"`{test}`" for test in nearby))
             if not links:

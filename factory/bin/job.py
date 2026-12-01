@@ -1063,9 +1063,31 @@ def require(cond, msg):
         raise Refused(msg)
 
 
+def archive_decision(job):
+    """Keep the live decision available and preserve each version before replacement."""
+    path = job_dir(job["id"]) / "decision.md"
+    if job["round"] < 1 or not path.is_file():
+        return
+    modified = path.stat().st_mtime_ns
+    if job.get("archived_decision_mtime") == modified:
+        return
+    rd = round_dir(job)
+    target = rd / "decision.md"
+    number = 1
+    while target.exists() and target.stat().st_mtime_ns != modified:
+        number += 1
+        target = rd / f"decision-{number}.md"
+    if not target.exists():
+        tmp = target.with_suffix(".tmp")
+        shutil.copy2(path, tmp)
+        tmp.replace(target)
+    job["archived_decision_mtime"] = modified
+
+
 def escalate(job, why, conflict=False):
     """Write decision.md for an escalation the approver didn't make."""
     path = job_dir(job["id"]) / "decision.md"
+    archive_decision(job)
     if conflict:
         job["merge_conflict_blocked"] = True
         if first_line(path) == "APPROVE" and job.get("approved"):
@@ -1911,6 +1933,7 @@ def grant_conflict_round(job):
 
 
 def next_round(job):
+    archive_decision(job)
     if GITHUB and job.get("pr") and job["round"] and not (round_dir(job) / "ci.md").exists():
         head = job.get("review_head") if job["stage"] in {"review", "approve", "merging"} else None
         head = head or git(job, "rev-parse", "HEAD", check=False).stdout.strip()
@@ -2004,6 +2027,7 @@ def carry_approval(job):
         body = old.replace("## Summary\n", f"## Summary\n{note}\n", 1)
     else:
         body = f"\n## Summary\n{note}\n{old}"
+    archive_decision(job)
     (d / "decision.md").write_text(f"APPROVE\n{body}")
     job["approve_carried"] = job["round"]
     return k
@@ -2147,6 +2171,7 @@ def transition_decision(job, target=None, *, review_ci=None):
 
 
 def close_merged(job):
+    archive_decision(job)
     rough = problems(job)
     if (job_dir(job["id"]) / "intake.md").exists():
         try:  # the scope held to the end: what intake left out becomes tickets now
@@ -3382,6 +3407,7 @@ def cmd_rewind(job, target, text):
         write_issue_md(job)
     absorb_comments(job)
     if target in {"intake", "spec"}:
+        archive_decision(job)
         job["slices"] = None
         job.pop("slice_finish_pending", None)
         for role in ("intake", "spec"):
@@ -3395,7 +3421,8 @@ def cmd_rewind(job, target, text):
     TICKETS.resume(job["issue"])
     job["stage"], job["ended"] = target, None
     close_overlap_waits(job)
-    job.setdefault("history", []).append({"stage": target, "round": job["round"], "at": now(), "t": time.time()})
+    job.setdefault("history", []).append({"stage": target, "round": job["round"],
+                                          "rewind": True, "at": now(), "t": time.time()})
     save(job)
     role = {"intake": "intake", "spec": "spec", "build": "builder"}[target]
     how = (f"`job send {job['id']} builder` or `job start` it" if role == "builder" else f"`job start {job['id']} {role}`")
@@ -4298,11 +4325,27 @@ def cmd_queue(args=()):
         pass  # a notification never fails the queue
 
 
+def build_history_counts(job):
+    """Rounds that reached build, and returns to spec after the initial intake."""
+    history = job.get("history") or []
+    builds = {h["round"] for h in history if h["stage"] == "build"}
+    rewinds = sum(h["stage"] == "spec" and (h.get("rewind") or prev["stage"] != "intake")
+                  for prev, h in zip(history, history[1:]))
+    return len(builds), rewinds
+
+
+def build_rounds_text(count):
+    return f"{count} build round" + ("s" if count != 1 else "")
+
+
 def merge_summary(job, rough):
     """The issue comment after a merge: what was built, how it went, what's next."""
     d = job_dir(job["id"])
     where = f"PR #{job['pr']} is merged into {jbase(job)}" if job.get("pr") else f"{job['branch']} is merged into {jbase(job)}"
-    rounds = f"{job['round']} build round" + ("" if job["round"] == 1 else "s")
+    builds, rewinds = build_history_counts(job)
+    rounds = build_rounds_text(builds)
+    if rewinds:
+        rounds += f" and {rewinds} spec rewind" + ("s" if rewinds != 1 else "")
     lines = [f"### Factory: merged", "", f"{where} after {rounds} (${job.get('cost_usd', 0):.2f} API-equivalent)."]
     built = section(d / "build.md", "Summary") if (d / "build.md").exists() else None
     if built:
@@ -4346,8 +4389,9 @@ def friction(job):
     """What made this job harder than one clean pass, or [] for a clean job."""
     d = job_dir(job["id"])
     out = []
-    if job["round"] > 1:
-        out.append(f"{job['round']} build rounds")
+    builds, _ = build_history_counts(job)
+    if builds > 1:
+        out.append(build_rounds_text(builds))
     if any((job.get("continues") or {}).values()):
         out.append("the builder stopped early (PARTIAL)")
     if job.get("builder_log"):
@@ -5443,6 +5487,7 @@ def start_worker(job, role, extra):
                 "the branch changed after review")
         if conflict := base_preflight(job):
             return finish_merge_failure(job, conflict)
+        archive_decision(job)
         lines.append(f"PR: {'#' + str(job['pr']) if job['pr'] else 'none'}. Final round: {job['round']}.")
     if role in {"intake", "spec"} and CONFIG.get("protected_paths"):
         lines.append(protected_note())
@@ -5531,6 +5576,8 @@ def cmd_send(job, role, text):
     if not dispatch:
         die(f"{job['id']} has no {role} worker recorded (a new session, or the builder was switched); "
             f"start one with `job start {job['id']} {role} ...`")
+    if role == "approver":
+        archive_decision(job)
     text += builder_ci_context(job, role)
     if role == "builder" and (leftovers := round_dir(job) / "slice-leftovers.md").is_file():
         text += f" Finish the work listed by source slice in {leftovers} and use the slice reports for acceptance evidence."

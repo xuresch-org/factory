@@ -469,6 +469,35 @@ t_gate_keeps_each_round_build() {
   check "the first copy survives the next build" "$(cat "$d/round-1/build.md")" 'Round one build.'
 }
 
+t_archives_decisions_and_counts_build_rounds() {
+  new_repo decision-history; ticket 01 One '**Factory:** hold after spec'; commit_all
+  local id jd n
+  id=$(to_spec 01) || return 1
+  jd="factory/jobs/$id"
+  for n in 1 2; do
+    printf '# Spec %s\n' "$n" > "$jd/spec.md"
+    J advance "$id" build >/dev/null &&
+    printf 'Revise the plan.\n' | J rewind "$id" spec >/dev/null || return 1
+  done
+  printf '# Final spec\n' > "$jd/spec.md"
+  J advance "$id" build >/dev/null && J resume "$id" </dev/null >/dev/null &&
+  build_commit "$id" y.txt first && to_review "$id" || return 1
+  review "$id" 3 code PASS
+  J advance "$id" approve >/dev/null || return 1
+  printf 'ESCALATE\n\n## Why\nThe operator should choose.\n' > "$jd/decision.md"
+  J advance "$id" needs-human >/dev/null &&
+  printf 'Use the smaller option.\n' | J feedback "$id" >/dev/null &&
+  cmp "$jd/decision.md" "$jd/round-3/decision.md" &&
+  build_commit "$id" y.txt second && to_review "$id" || return 1
+  review "$id" 4 code PASS
+  J advance "$id" approve >/dev/null || return 1
+  printf 'APPROVE\n\n## Why\nThe smaller option is ready.\n' > "$jd/decision.md"
+  J merge "$id" >/dev/null &&
+  cmp "$jd/decision.md" "$jd/round-4/decision.md" &&
+  check "the archived escalation survives the next approval" "$(cat "$jd/round-3/decision.md")" 'The operator should choose.' &&
+  check "the issue records two builds and two spec rewinds" "$(cat .scratch/f/issues/01-t.md)" 'after 2 build rounds and 2 spec rewinds'
+}
+
 t_ready_needs_self_review() {
   new_repo selfreview; ticket 01 One; commit_all
   local id; id=$(to_build 01 low none); build_commit "$id" y.txt y
@@ -5274,10 +5303,50 @@ MD
   check "Playwright file pass supplies evidence" "$report" \
     '`e2e/tests/drafts.spec.ts::keeps a draft on reload`. file exists on branch, name found in file, file unchanged, seen in the gate log (file passed).' &&
   check "a bare filename does not establish a pass" "$report" \
-    "`e2e/tests/archive.spec.ts::shows archived drafts`. file exists on branch, name found in file, file unchanged, the gate log doesn't list test names for this file." &&
+    '`e2e/tests/archive.spec.ts::shows archived drafts`. file exists on branch, name found in file, file unchanged, file listed in the gate log (result unknown).' &&
   check "a logged name still supplies evidence" "$report" \
     '`e2e/tests/editor.spec.ts::shows the editor`. file exists on branch, name found in file, file unchanged, seen in the gate log.' &&
   check "a criterion alone does not link a source file" "$report" '`web/src/DraftPanel.tsx`: no test link found'
+}
+
+t_report_parameterized_failed_and_unreadable_evidence() {
+  new_repo report-test-references; ticket 01 One
+  mkdir -p web/src
+  printf "test.each(['en', 'de'])('opens in %%s', () => {})\n" > web/src/panels.test.ts
+  printf "it.each([{locale: 'de'}])('can edit in \$locale', () => {})\n" > web/src/editor.test.ts
+  printf "test('only in the source', () => {})\n" > web/src/unknown.test.ts
+  printf "test('has a failure', () => {})\n" > web/src/broken.test.ts
+  cat >> factory/checks.sh <<'SH'
+printf '%s\n' ' ✓ src/panels.test.ts (2 tests)' ' ✓ src/editor.test.ts (1 test)' \
+  ' FAIL  src/broken.test.ts > has a failure' 'Discovered src/unknown.test.ts'
+exit 1
+SH
+  commit_all
+  local id report
+  id=$(to_build 01 low none) && build_commit "$id" web/src/panels.ts 'export const panel = true' || return 1
+  ready "$id"
+  cat >> "factory/jobs/$id/build.md" <<'MD'
+
+## Changes
+- `web/src/panels.ts`
+
+## Acceptance criteria
+1. [x] Open the panel. Test `web/src/panels.test.ts::opens in en`
+   - Test web/src/editor.test.ts::can edit in de
+2. [x] Unknown evidence. Test: `web/src/unknown.test.ts::only in the source`
+3. [x] Failed file. Test: `web/src/broken.test.ts::has a failure`
+4. [x] Bad reference. Test: `unknown`
+MD
+  J advance "$id" gate >/dev/null || return 1
+  factory/bin/gate "$id" >/dev/null
+  [[ $? == 1 ]] || return 1
+  report=$(cat "factory/jobs/$id/round-1/report.md") || return 1
+  check "both rendered templates match their source and package-relative passes" "$report" 'REPORT: 0 contradictions' &&
+  check "reference without a colon" "$report" 'Criterion 1, `web/src/panels.test.ts::opens in en`. file exists on branch, name found in file, file unchanged, seen in the gate log (file passed).' &&
+  check "nested bare reference" "$report" 'Criterion 1, `web/src/editor.test.ts::can edit in de`. file exists on branch, name found in file, file unchanged, seen in the gate log (file passed).' &&
+  check "a missing result remains unknown" "$report" "file listed in the gate log (result unknown)" &&
+  check "a failed file is reported separately" "$report" 'file failed in the gate log (case result unknown)' &&
+  check "the malformed reference is a warning" "$report" 'criterion 4 has an unreadable `Test` reference'
 }
 
 t_report_directory_changes_and_grouped_criteria() {
@@ -5371,7 +5440,8 @@ import json, sys
 from pathlib import Path
 args = sys.argv[1:]
 if args == ["affected", "--json", "--", "alpha.py"]:
-    print(json.dumps({"changedFiles": ["alpha.py"], "affectedTests": ["tests/integration.py"],
+    print(json.dumps({"changedFiles": ["alpha.py"],
+                      "affectedTests": ["tests/integration.py"] + [f"tests/test_{i:02}.py" for i in range(12)],
                       "totalDependentsTraversed": 1}))
 elif args == ["affected", "--json", "--", "beta.py"]:
     print("broken JSON")
@@ -5403,6 +5473,8 @@ PY
   check "changed symbol and caller" "$got" '`alpha` at line 4. Callers: `caller_00 (entry.py:1)`' &&
   check "caller cap" "$got" '`caller_04 (entry.py:5)`, and 18 more' &&
   check "affected test" "$got" '`alpha.py`: CodeGraph affected tests: `tests/integration.py`' &&
+  check "affected tests are capped" "$got" '`tests/test_08.py`, and 3 more' &&
+  [[ "$got" != *'tests/test_09.py'* ]] &&
   check "CodeGraph failures do not fail gate" "$got" 'CodeGraph: affected tests unavailable for `beta.py`.' &&
   check "second CodeGraph failure recorded" "$got" 'CodeGraph: symbol map unavailable for `beta.py`.' &&
   check "coverage only counts changed lines" "$got" '`alpha.py`: 1/4 changed lines covered (25.0%). Changed lines without a recorded hit: 6-7, 9.' &&
