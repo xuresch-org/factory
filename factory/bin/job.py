@@ -2495,6 +2495,7 @@ def finish_transition(job, stage):
         check_comments(job, within=10)  # not again when this command just read the issue
     except Refused:
         pass  # neither does a comment check
+    close_overlap_waits(job)
     job.setdefault("history", []).append({"stage": stage, "round": job["round"], "at": now(), "t": time.time()})
     return job
 
@@ -2681,6 +2682,7 @@ def cmd_unsplit(job):
     set_slices(job, None)
     job.pop("slice_merge_order", None)
     append_acceptance(job, entry)
+    close_overlap_waits(job)
     save(job)
     step = f"advance {i} gate" if first_line(job_dir(i) / "build.md") == "STATUS: READY" else f"start {i} builder"
     print(f"{i}: split removed. Run `job {step}`")
@@ -3159,12 +3161,14 @@ def render_inline_spec(job, path, h):
     if not criteria or not scope:
         return None
     title = h.get("TITLE") or job["title"]
+    sources = section(path, "Sources")
     return (
         f"# {title}\n\n> Issue {job['issue']}: {job['title']}\n\n"
         f"> Small, low-risk job: written from intake.md, no spec writer.\n\n"
         f"## Summary\n- Built from intake's scope and acceptance criteria.\n\n"
         f"## Requirements\n{scope}\n\n## Acceptance criteria\n{criteria}\n\n"
-        f"## Out of scope\nAnything not in the requirements above.\n")
+        + (f"## Sources\n{sources}\n\n" if sources is not None else "")
+        + "## Out of scope\nAnything not in the requirements above.\n")
 
 
 def spec_title(job):
@@ -3385,6 +3389,7 @@ def cmd_rewind(job, target, text):
     job.pop("protected_only", None)
     TICKETS.resume(job["issue"])
     job["stage"], job["ended"] = target, None
+    close_overlap_waits(job)
     job.setdefault("history", []).append({"stage": target, "round": job["round"], "at": now(), "t": time.time()})
     save(job)
     role = {"intake": "intake", "spec": "spec", "build": "builder"}[target]
@@ -5198,8 +5203,7 @@ def repo_path(token, path_kind):
 
 def spec_paths(job):
     """The repo paths this job's spec.md names: backticked tokens and bare words
-    that read as paths (see repo_path). What `## Out of scope` names is left
-    out: the builder must not touch it."""
+    that read as paths (see repo_path), excluding sources and out-of-scope paths."""
     f = job_dir(job["id"]) / "spec.md"
     if not f.exists():
         return []
@@ -5226,13 +5230,21 @@ def tree_path_kind(commit):
 
 
 def paths_in_spec(text, path_kind):
-    text = re.sub(r"^## Out of scope[ \t]*\n.*?(?=^## |\Z)", "", text, flags=re.M | re.S)
+    text = re.sub(r"^## (?:Out of scope|Sources)[ \t]*\n.*?(?=^## |\Z)", "", text, flags=re.M | re.S)
     found = []
-    for ticked, bare in re.findall(r"`([^`\n]+)`|(\S+)", text):
-        for token in ticked.split() if ticked else [bare]:
-            p = repo_path(token, path_kind)
-            if p and p not in found:
-                found.append(p)
+    for line in text.splitlines():
+        skip_argument = False
+        for ticked, bare in re.findall(r"`([^`]+)`|([^\s`]+)", line):
+            for token in ticked.split() if ticked else [bare]:
+                if skip_argument:
+                    skip_argument = False
+                    continue
+                if token in {"-C", "cd"}:
+                    skip_argument = True
+                    continue
+                p = repo_path(token, path_kind)
+                if p and p not in found:
+                    found.append(p)
     return found
 
 
@@ -5299,9 +5311,35 @@ def overlap(job, slice_=None):
     return None
 
 
+def overlap_waits(job):
+    history = job.get("history") or []
+    return history[-1].get("overlap_waits", []) if history else []
+
+
+def close_overlap_waits(job):
+    for wait in overlap_waits(job):
+        if "ended" not in wait:
+            wait["ended"] = time.time()
+
+
+def record_overlap_wait(job, role, hit):
+    active = next((wait for wait in overlap_waits(job) if wait["role"] == role and "ended" not in wait), None)
+    if active and hit == (active["blocker"], active["path"]):
+        return
+    if active:
+        active["ended"] = time.time()
+    if hit:
+        job["history"][-1].setdefault("overlap_waits", []).append(
+            {"role": role, "started": time.time(), "blocker": hit[0], "path": hit[1]})
+    if active or hit:
+        save(job)
+
+
 def overlap_wait(job, slice_=None):
     """`overlaps <job> (<file>)`, the reason this job's builder waits, or None."""
     hit = overlap(job, slice_)
+    role = f"builder-s{slice_['n']}" if slice_ else "builder"
+    record_overlap_wait(job, role, hit)
     return f"overlaps {hit[0]} ({hit[1]})" if hit else None
 
 

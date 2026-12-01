@@ -3510,11 +3510,49 @@ t_overlap_clears_when_merged() {
   check "waits while A builds" "$(J next "$B")" "wait: overlaps $A" || return 1
   to_review "$A"; review "$A" 1 code PASS
   check "still waits in review" "$(J next "$B")" "wait: overlaps $A" || return 1
+  check "repeated observations keep a single open wait" \
+    "$(field "$B" "[(w['blocker'], w['path'], 'ended' in w) for w in d['history'][-1]['overlap_waits']]")" \
+    "[('$A', 'src/a.ts', False)]" || return 1
   J advance "$A" approve >/dev/null; printf 'APPROVE\n\n## Why\nok\n' > "factory/jobs/$A/decision.md"
   check "A merges" "$(J merge "$A")" "merged factory/$A" &&
   check "B starts after A merged" "$(J next "$B")" "$B: start: factory/bin/job start $B builder" &&
   check "start works" "$(J start "$B" builder)" "started builder" &&
+  check "start keeps the closed wait with its timestamps" \
+    "$(field "$B" "[(w['blocker'], w['path'], w['ended'] >= w['started']) for w in d['history'][-1]['overlap_waits']]")" \
+    "[('$A', 'src/a.ts', True)]" &&
   check "B starts with the file A merged" "$(cat ".worktrees/$B/src/a.ts")" "a2"
+}
+
+t_overlap_ignores_command_directories_and_sources() {
+  new_repo overlap-sources; ticket 01 One; ticket 02 Two
+  mkdir -p apps/web packages/api docs
+  touch apps/web/peer.ts packages/api/peer.ts docs/source.md sample.ts
+  commit_all
+  local A B
+  A=$(to_build 01 low none) && B=$(J create f/02) || return 1
+  build_commit "$A" apps/web/peer.ts changed &&
+  build_commit "$A" packages/api/peer.ts changed &&
+  build_commit "$A" docs/source.md changed || return 1
+  intake "$B" low none
+  sed -i '/^## Scope/,$d' "factory/jobs/$B/intake.md"
+  cat >> "factory/jobs/$B/intake.md" <<'MD'
+
+## Scope
+Run `git -C apps/web status` and cd `packages/api` to inspect the checkout.
+Check `git diff -- sample.ts`.
+
+## Sources
+- `docs/source.md`
+
+## Acceptance criteria
+- Update `sample.ts`.
+MD
+  factory/bin/route "$B" >/dev/null && J advance "$B" build >/dev/null || return 1
+  check "inline spec keeps the read-only source" "$(cat "factory/jobs/$B/spec.md")" $'## Sources\n- `docs/source.md`' &&
+  check "directories and sources don't cause a wait" "$(J next "$B")" "$B: start:" || return 1
+  sed -i 's/^- Update .*$/- Verify the result./' "factory/jobs/$B/spec.md"
+  build_commit "$A" sample.ts changed &&
+  check "a path after -- does cause a wait" "$(J next "$B")" "$B: wait: overlaps $A (sample.ts)"
 }
 
 # ---- protected-only tickets: work no builder may do stops before the build ----
