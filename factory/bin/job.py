@@ -5528,11 +5528,11 @@ def role_port(job, role):
 OVERLAP_STAGES = {"build", "gate", "review", "approve", "merging"}
 
 
-def repo_path(token, path_kind):
+def repo_path(token, path_kind, *, allow_top_level_dir=False):
     """A spec token as a repo-relative path (a directory ends in /), or None.
     Counts: a file or directory that exists under root, or a new file the spec
     plans, a path with a directory and an extension. A top-level directory
-    (`src/`) is too broad to wait on."""
+    (`src/`) can exclude paths but is too broad to wait on."""
     t = token.strip("*_\"'()[]{}<>,;!?")
     t = re.sub(r"(?::\d+(?:[-:]\d+)*|#L\d+\S*)$", "", t).rstrip(".:,;")
     t = t.removeprefix("./")
@@ -5543,7 +5543,7 @@ def repo_path(token, path_kind):
         return None
     kind = "tree" if is_dir else path_kind(t)
     if kind == "tree":
-        return t + "/" if "/" in t else None
+        return t + "/" if "/" in t or allow_top_level_dir else None
     if kind == "blob":
         return t
     if "/" in t and re.search(r"\.[A-Za-z]\w*$", t.rsplit("/", 1)[1]):
@@ -5553,7 +5553,7 @@ def repo_path(token, path_kind):
 
 def spec_paths(job):
     """The repo paths this job's spec.md names: backticked tokens and bare words
-    that read as paths (see repo_path), excluding sources and out-of-scope paths."""
+    that read as paths (see repo_path), excluding context, sources and out-of-scope paths."""
     f = job_dir(job["id"]) / "spec.md"
     if not f.exists():
         return []
@@ -5580,9 +5580,17 @@ def tree_path_kind(commit):
 
 
 def paths_in_spec(text, path_kind):
-    text = re.sub(r"^## (?:Out of scope|Sources)[ \t]*\n.*?(?=^## |\Z)", "", text, flags=re.M | re.S)
     found = []
+    excluded = set()
+    heading = ""
     for line in text.splitlines():
+        if line.startswith("## "):
+            heading = line[3:].rstrip()
+            if heading == "Out of scope":
+                continue
+        if heading in {"Context", "Sources"}:
+            continue
+        out_of_scope = heading == "Out of scope"
         skip_argument = False
         for ticked, bare in re.findall(r"`([^`]+)`|([^\s`]+)", line):
             for token in ticked.split() if ticked else [bare]:
@@ -5592,10 +5600,13 @@ def paths_in_spec(text, path_kind):
                 if token in {"-C", "cd"}:
                     skip_argument = True
                     continue
-                p = repo_path(token, path_kind)
-                if p and p not in found:
+                p = repo_path(token, path_kind, allow_top_level_dir=out_of_scope)
+                if p and out_of_scope:
+                    excluded.add(p)
+                elif p and p not in found:
                     found.append(p)
-    return found
+    folders = tuple(p for p in excluded if p.endswith("/"))
+    return [p for p in found if p not in excluded and not p.startswith(folders)]
 
 
 def changed_files(where, base):

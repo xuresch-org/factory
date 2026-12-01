@@ -3797,7 +3797,7 @@ overlap_setup() {  # overlap_setup <name>: jobs A (builds src/a.ts) and B (its s
   A=$(to_build 01 low none) || return 1
   build_commit "$A" src/a.ts a2
   B=$(to_build 02 low none) || return 1
-  printf '# Spec\n\n## Context\nThe parser lives in `src/a.ts:12`, see also the docs and/or README.\n' > "factory/jobs/$B/spec.md"
+  printf '# Spec\n\n## Requirements\nUpdate the parser in `src/a.ts:12`.\n' > "factory/jobs/$B/spec.md"
 }
 
 t_overlap_waits() {
@@ -3850,7 +3850,7 @@ t_overlap_none_starts() {
   local A B; A=$(to_build 01 low none) && B=$(to_build 02 low none) || return 1
   check "neither has changes: no wait either way" "$(J next "$A"; J next "$B")" "$B: start:" || return 1
   build_commit "$A" src/a.ts a2
-  printf '# Spec\n\n## Context\nChange **src/b.ts** and add `src/new/c.ts`.\n\n## Out of scope\nDon'"'"'t touch `src/a.ts`.\n' > "factory/jobs/$B/spec.md"
+  printf '# Spec\n\n## Requirements\nChange **src/b.ts** and add `src/new/c.ts`.\n\n## Out of scope\nDon'"'"'t touch `src/a.ts`.\n' > "factory/jobs/$B/spec.md"
   check "no overlap: next starts" "$(J next "$B")" "$B: start: factory/bin/job start $B builder" || return 1
   echo b2 > ".worktrees/$A/src/b.ts"
   check "uncommitted change counts" "$(J next "$B")" "$B: wait: overlaps $A (src/b.ts)" &&
@@ -3905,6 +3905,40 @@ MD
   sed -i 's/^- Update .*$/- Verify the result./' "factory/jobs/$B/spec.md"
   build_commit "$A" sample.ts changed &&
   check "a path after -- does cause a wait" "$(J next "$B")" "$B: wait: overlaps $A (sample.ts)"
+}
+
+t_overlap_ignores_context_and_excluded_paths() {
+  new_repo overlap-exclusions; ticket 01 One; ticket 02 Two
+  mkdir -p .github/workflows .github/workflows-extra docs src
+  touch .github/workflows/ci.yml .github/workflows-extra/ci.yml docs/background.md src/a.ts src/b.ts
+  commit_all
+  local A B
+  A=$(to_build 01 low none) && B=$(to_build 02 low none) || return 1
+  build_commit "$A" docs/background.md context || return 1
+  cat > "factory/jobs/$B/spec.md" <<'MD'
+# Spec
+
+## Context
+Read `docs/background.md`.
+
+## Requirements
+Check `.github/workflows/ci.yml`, `.github/workflows-extra/ci.yml`, `src/a.ts:12` and `src/b.ts`.
+
+## Out of scope
+- `.github/workflows/`
+- `./src/a.ts`
+MD
+  check "context is read-only" "$(J next "$B")" "$B: start:" &&
+  build_commit "$A" .github/workflows/ci.yml workflow &&
+  check "an excluded folder covers its files" "$(J next "$B")" "$B: start:" &&
+  build_commit "$A" src/a.ts a &&
+  check "an excluded file stays excluded when mentioned elsewhere" "$(J next "$B")" "$B: start:" &&
+  build_commit "$A" .github/workflows-extra/ci.yml sibling &&
+  check "a similarly named sibling folder still overlaps" "$(J next "$B")" "$B: wait: overlaps $A (.github/workflows-extra/ci.yml)" || return 1
+  sed -i 's|^- `./src/a.ts`$|- `src/`|' "factory/jobs/$B/spec.md"
+  build_commit "$A" src/b.ts b &&
+  sed -i 's|, `.github/workflows-extra/ci.yml`||' "factory/jobs/$B/spec.md" &&
+  check "a top-level folder can exclude its files" "$(J next "$B")" "$B: start:"
 }
 
 # ---- protected-only tickets: work no builder may do stops before the build ----
