@@ -19,6 +19,7 @@ Whether a declared Verdict lets the job move on (the Progression check) is the
 lifecycle's judgment, not this module's.
 """
 
+import fcntl
 import hashlib
 import json
 import re
@@ -31,6 +32,19 @@ DECLARATIONS = {
     "review": ("VERDICT", ("PASS", "CHANGES")),
     "checks": ("GATE", ("PASS", "FAIL")),
 }
+ROUND_GATE_LOCK = ".gate-run.lock"
+
+
+def round_gate_running(round_dir):
+    """Whether a round gate holds the lock from launch through its final report."""
+    try:
+        with (round_dir / ROUND_GATE_LOCK).open() as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except FileNotFoundError:
+        return False
+    except BlockingIOError:
+        return True
+    return False
 # Unicode White_Space, matching Rust trim and JavaScript \p{White_Space}.
 VERDICT_SPACE = (
     "\t\n\v\f\r \x85\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005"
@@ -57,6 +71,17 @@ def read_job(path):
 def load_job(jobs, job_id):
     """The job document of <jobs>/<job_id>, as `read_job` reads it."""
     return read_job(job_path(jobs, job_id))
+
+
+def builder_check_context(job, *, role=None, cwd=None, branch=None):
+    """Return the worktree and comparison base for a job builder or a slice."""
+    for slice_job in job.get("slices") or ():
+        n = slice_job["n"]
+        worktree = f"{job['worktree']}-s{n}"
+        if (role == f"builder-s{n}" or branch == f"{job['branch']}-s{n}"
+                or (cwd is not None and cwd.is_relative_to(Path(worktree).resolve()))):
+            return worktree, slice_job.get("fork") or job.get("base_ref")
+    return job["worktree"], job.get("base_ref")
 
 
 def job_snapshot(path):

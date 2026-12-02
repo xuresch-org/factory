@@ -34,7 +34,7 @@ gate (script)          → checks.sh, commit subjects and PR title; FAIL → bui
                          CONFLICT: the branch conflicts with the base → builder merges it, no checks run
 reviewers (routed)     → parallel, WAIT FOR ALL; CHANGES → builder → gate → reviewers
                          code and security never run on the builder's agent
-                         CHANGES from ux or ui → the next round's builder is claude
+                         repeated CHANGES from ux or ui → the next round's builder is claude
 approver (claude/opus) → APPROVE: sync with the base, gate, wait for CI (GitHub), merge (gh pr merge, or locally)
                          a round that only merged the base carries its reviews and APPROVE
                          ESCALATE: PR ready (GitHub), decision as a comment, label ready-for-human
@@ -92,15 +92,18 @@ through the scripts. `factory/jobs/` is gitignored runtime state.
 <repo>/factory/jobs/<job-id>/issue.md          the issue, quoted as data
 <repo>/factory/jobs/<job-id>/intake.md         intake's decision, scope, risk, surfaces
 <repo>/factory/jobs/<job-id>/spec.md
-<repo>/factory/jobs/<job-id>/build.md
+<repo>/factory/jobs/<job-id>/build.md        the builder's current handoff
+<repo>/factory/jobs/<job-id>/round-<N>/build.md         round N's report, kept even when the round ends before the gate
 <repo>/factory/jobs/<job-id>/round-<N>/checks.md        the gate's verdict for round N
 <repo>/factory/jobs/<job-id>/round-<N>/review-<r>.md    one per routed reviewer
 <repo>/factory/jobs/<job-id>/round-<N>/base-sync.md     the base merged in before round N's build
 <repo>/factory/jobs/<job-id>/round-<N>/merge-back.md    why the base merge failed; the builder fixes it in round N
 <repo>/factory/jobs/<job-id>/round-<N>/ci.md            the PR's CI on round N's head; `CI: CONFLICT`: the PR conflicts with its base, not a repo without CI
+<repo>/factory/jobs/<job-id>/round-<N>/ci.prev.md       a failing CI reading a later one replaced (`ci.prev-2.md` and on for more)
 <repo>/factory/jobs/<job-id>/round-<N>/merge-ci.md      the PR's CI on the head `job merge` merged
 <repo>/factory/jobs/<job-id>/round-<N>/main-ci.md       the base branch's CI on the merge commit (`job main-ci`)
 <repo>/factory/jobs/<job-id>/decision.md                APPROVE or ESCALATE
+<repo>/factory/jobs/<job-id>/approval.md                `job approve`: who approved, quoting the question in `decision.md` they answered
 <repo>/factory/jobs/<job-id>/feedback-<k>.md            the user's feedback on an escalated job
 <repo>/factory/jobs/_features/<branch>-review.md        the feature review (`job finish`)
 <repo>/factory/jobs/_features/<branch>-pr-comments.md   the open PR's comments (`job finish --pr`, re-run)
@@ -238,6 +241,8 @@ Each line is `<job>: <verb>: <what>`:
   <id> builder` refuses with the same reason). It clears by itself once that
   job merges or leaves build..merging: run `job next` again after the other
   job moves. Don't work around it; config.json `overlap_wait` turns it off.
+  The job's history records each wait with its start, end, blocking job and
+  path.
 - `wait: merge in progress since HH:MM (pid N)`: a `job merge` holds the job
   (its merge gate takes minutes). `job next`, `job queue` (a `wait` row) and
   `job summary` don't wait for it; other commands on that job say so and wait.
@@ -315,6 +320,11 @@ a new one. When it returns, read `build.md`'s first line:
 - `STATUS: READY`: `factory/bin/job advance <id> gate`, then go to **gate**. If
   `advance` refuses (nothing pushed, no PR, a dirty tree), resume the builder
   once with the refusal. If it refuses again, stop this job and tell the user.
+  `advance` posts each `## Deviations from spec` item no answer covers on the
+  issue or local ticket as a numbered yes/no question. Gate, review and CI go
+  on while the replies are pending; the factory copies a reply such as
+  `D1: yes` into `accepted.md` before the approver starts. A reply that only
+  answers a deviation question goes to `accepted.md`, not to `job feedback`.
 - `STATUS: PARTIAL`: the builder stopped with work left. Run
   `factory/bin/job continue <id>` and do exactly what it prints: usually
   `job send` the builder its continue message; after
@@ -342,6 +352,9 @@ to the spec worker and run `advance <id> build` again when it reports. In round
    - it lists slices to start: start them as in step 1;
    - `all ... slices merged`: run `factory/bin/job advance <id> gate` and go
      to **gate**;
+   - `whole-job builder needed for slice leftovers`: a slice left work under
+     `## Left for the whole-job round`. Run `factory/bin/job next <id>` and
+     start the builder it prints; the gate comes after its READY;
    - `needs-human`: the job is parked; stop its other slice workers.
 
 `job feedback` (or `job rewind <id> build`) on a job with slices not yet merged
@@ -358,8 +371,14 @@ prints whether to advance a READY build to the gate or start a whole-job builder
 Later rounds, after the gate or reviews, use one builder for the whole job:
 start a new `builder` worker told it takes over from the slice builders.
 
-**gate.** Run `factory/bin/gate <id>`. It prints `GATE: PASS`, `GATE: FAIL` or
-`GATE: CONFLICT`.
+**gate.** Run what `job next` prints, `factory/bin/gate <id> --background`,
+and go on with the other jobs. It prints the gate's PID and the paths of
+`gate-run.log` and `gate-run.json`; while it runs, `job next <id>` says
+`wait: round gate is running`. After it exits, `job next <id>` prints the
+next step; `gate-run.json` has the exit code when you need it. When your
+shell tool tells you when a background command ends, you can instead run
+the foreground form, `factory/bin/gate <id>`, with that tool's background
+option. The gate ends in `GATE: PASS`, `GATE: FAIL` or `GATE: CONFLICT`.
 The gate shares the repo's `heavy_parallel` command slots with builders and
 reviewers. If it prints `gate: waiting for …`, let it wait. `job next` reports
 slots held past `heavy_max_minutes`. A failing checks.md lists the failure
@@ -380,7 +399,8 @@ lines under `## Failures`.
 so they run in parallel. Each lens runs on the agent `job.json` gives it; that
 is how a Codex build gets a Claude review and the other way round. **WAIT FOR
 ALL.** Each time one finishes, run `factory/bin/job sync <id>` so the
-dashboard fills in.
+dashboard fills in. When it says another command holds the job (a merge in
+progress), it skipped the job: go on with the others.
 
 From round 2 on, only the lenses that asked for CHANGES, those config.json
 `rerun_every_round` lists for the job's risk, and those whose `review_skip`
@@ -389,10 +409,13 @@ its `review-<r>.md` carries the PASS forward under `## Skipped`, so don't
 start it (`job start` refuses). The reviewers that run get the diff since they last looked.
 A **merge-only round** (the round after a failed merge, when the builder only
 merged the base: `git diff <base>...HEAD` without lockfiles is the same patch
-as the last reviewed round's, and every lens passed it) carries every lens:
+as the last reviewed round's, comparing only the branch's added and removed
+lines and their paths, and every lens passed it) carries every lens:
 `advance` prints `merge-only round` and lists no reviewer; go straight to
 `job advance <id> approve`. A round after a human's feedback is never
-merge-only.
+merge-only. A base edit next to the branch's lines doesn't change the patch,
+so it carries the reviews and approval too; the merge gate and CI still check
+the final head.
 
 When every reviewer has finished:
 
@@ -406,11 +429,16 @@ When every reviewer has finished:
   was approved before, `advance` writes `decision.md` (`APPROVE`, carried from
   round k) itself and prints `approval carried`: don't start the approver
   (`job start` refuses), run `factory/bin/job merge <id>`. On GitHub, when
-  CI fails, `advance` reruns the failed checks once and waits for them (up to
-  `ci_wait_minutes`, it prints `rerunning once`); `job next` says `wait`
-  meanwhile. A check that fails again sends the job to **build** (or
+  CI fails, `advance` waits until the failed check's Actions run has
+  finished its other checks, then reruns the failed checks once and waits for
+  them (up to `ci_wait_minutes`, it prints `rerunning once`); `job next`
+  says `wait` meanwhile. A rerun GitHub accepted spends the commit's one
+  rerun. A check that fails again sends the job to **build** (or
   `needs-human` at the round limit): follow the stage `advance` prints, and
-  `job send` the builder what `job next <id>` prints.
+  `job send` the builder what `job next <id>` prints. `job start` and `job send`
+  check CI again before they reach a CI-fix builder: when they print `CI passed
+  on <sha>; skipped the builder`, run `factory/bin/job next <id>` and follow
+  the approval or merge step it prints.
 - any CHANGES: `factory/bin/job advance <id> build` (or `needs-human` when it
   refuses because this was the last round, or because a finding `stayed
   disputed`: the builder answered it `disagree` and the reviewer kept it
@@ -419,9 +447,13 @@ When every reviewer has finished:
   `job next <id>` prints: the builder answers every blocker and should under
   `## Review findings` in build.md. `advance <id> gate` refuses a build.md
   that leaves one unanswered: `job send` the builder the refusal.
-  When ux or ui asked for changes, `advance` switches the builder to the
-  fallback (claude), says so, and clears its dispatch id: `send` refuses, so
-  `job start <id> builder` with the same message plus the take-over line.
+  When ux or ui asked for changes again after the builder had
+  `ui_fixes_before_fallback` rounds to fix them (config.json, default 2), or
+  the next round is the last and it had at least one, `advance` switches the
+  builder to the fallback (claude), says so, and clears its dispatch id:
+  `send` refuses, so `job start <id> builder` with the same message plus the
+  take-over line. `ui_fixes_before_fallback: 0` switches at the first
+  CHANGES. `max_rounds` still applies.
 
 **approve.** `job start <id> approver`, and `advance <id> needs-human` after an
 ESCALATE, first check that the branch merges with the base. On a conflict they
@@ -434,27 +466,32 @@ When the approver returns, read `decision.md`'s first line:
   (regenerating lockfiles when only they conflict), runs the gate again, on
   GitHub pushes and waits for the PR's CI on that head, and merges (the PR, or
   locally), ending in `merged`.
-  - The CI wait can take up to `ci_wait_minutes` (default 30): run `job
-    merge` as a background command. When it exits, read its full output, then
+  - The CI wait can take up to `merge_ci_wait_minutes` (`ci_wait_minutes`,
+    default 30, when unset or null): run `job merge` as a background command. When it exits, read its full output, then
     always run `factory/bin/job next <id>` before you do anything else with
     that job. While it waits, the other jobs go on, `job next` says `wait` for
     this one and a second `job merge` refuses. If it was cut off, the job is
     still `merging` and `job next` says to run it again.
-  - A failing GitHub Actions check is rerun once per commit first (`Passed on
-    rerun` in `merge-ci.md` when it was a flake). A conflict, a failing gate
+  - A failing GitHub Actions check is rerun once per commit first, after its
+    Actions run has finished its other checks (`Passed on rerun` in
+    `merge-ci.md` when it was a flake). A conflict, a failing gate
     or a check that fails again after the sync is the builder's to fix: it
     sends the job back to **build** for another round and says so; `job send`
     the builder `Read round-<N>/merge-back.md and base-sync.md, fix it, and
-    update build.md.` Only with no round left does it go to `needs-human`,
-    and CI still pending after `ci_wait_minutes` goes there too.
+    update build.md.` When it prints `CI passed on <sha>; skipped the builder`
+    instead, run `factory/bin/job next <id>` and merge as it says. Only with
+    no round left does it go to `needs-human`,
+    and CI still pending after `merge_ci_wait_minutes` goes there too.
   - No check within `ci_start_grace_seconds` means the repo has no CI: it
     merges, with `CI: NONE` in `merge-ci.md` (when there was no check at
     approve either, it doesn't wait the grace).
-  - After the merge `job merge` starts `job main-ci <id>` in the background
-    (config.json `main_ci`): it watches the CI on the base branch at the merge
-    commit and on a failure comments on the issue and notifies the user.
-    Leave it running without waiting for it, and start no second one; `job
-    next` says `tell:` when it failed.
+  - After the merge `job merge` starts `job main-ci <id>` in the background:
+    it watches the CI on the base branch at the merge commit and on a failure
+    comments on the issue and notifies the user. config.json `main_ci`:
+    `true` watches every base, a list of branches only those bases, `false`
+    none; `job main-ci <id>` still runs when you start it yourself. Leave it
+    running without waiting for it, and start no second one; `job next` says
+    `tell:` when it failed.
 - `ESCALATE`: `factory/bin/job advance <id> needs-human`. It marks the PR ready,
   posts the decision on it and labels the issue `ready-for-human`.
 
@@ -655,8 +692,10 @@ new feature, ask.
   `job finish <branch> --pr`.
 - **Approving a `needs-human` job** ("merge 002", "approve it", "passt so"):
   `factory/bin/job approve <id>`. It merges the way an APPROVE does, with the
-  sync and the merge gate; a conflict goes back to the builder. It refuses when
-  the last round has no passing gate and reviews (a BLOCKED build, say); then
+  sync and the merge gate; a conflict goes back to the builder. It writes
+  `approval.md`, quoting the question from `decision.md` it answers. It
+  refuses when the last round has no passing gate and reviews (a BLOCKED
+  build, say); then
   ask for feedback instead. Never merge by hand.
 - **Feedback on a `needs-human` job**: pass their words verbatim on stdin:
 

@@ -17,6 +17,8 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 
+import jobfiles
+
 SLOT_ENVS = {"heavy": "FACTORY_HEAVY_SLOT", "browser": "FACTORY_BROWSER_SLOT"}
 POLL_SECONDS = 0.1
 STOP_GRACE_SECONDS = 2
@@ -201,6 +203,11 @@ def record_wait(repo, job, role, result, pool="heavy"):
             print(f"heavy: could not record wait: {exc}", file=sys.stderr)
 
 
+def runs_checks(argv):
+    command = argv[1:2] if Path(argv[0]).name in {"bash", "sh"} else argv[:1]
+    return bool(command and Path(command[0]).parts[-2:] == ("factory", "checks.sh"))
+
+
 def main(argv):
     if not argv or argv == ["--help"]:
         print(__doc__.strip(), file=sys.stdout if argv else sys.stderr)
@@ -212,15 +219,27 @@ def main(argv):
             return 2
         pool, argv = argv[1], argv[2:]
     try:
-        if SLOT_ENVS[pool] in os.environ:
-            os.execvp(argv[0], argv)
+        env = os.environ.copy()
+        job, role = env.get("FACTORY_JOB"), env.get("FACTORY_ROLE")
+        nested = SLOT_ENVS[pool] in env
+        needs_base = job and "FACTORY_BASE_REF" not in env and runs_checks(argv)
+        if nested and not needs_base:
+            os.execvpe(argv[0], argv, env)
         # Browser scripts can take heavy slots. Forbid the reverse order.
         if pool == "browser" and SLOT_ENVS["heavy"] in os.environ:
             raise ValueError("start the browser session before taking a heavy slot")
-        repo = main_checkout(Path.cwd())
+        cwd = Path.cwd()
+        repo = main_checkout(cwd)
+        if needs_base:
+            path = jobfiles.job_path(repo / "factory" / "jobs", job)
+            if path.is_file():
+                _, base_ref = jobfiles.builder_check_context(jobfiles.read_job(path), role=role, cwd=cwd)
+                if base_ref:
+                    env["FACTORY_BASE_REF"] = base_ref
+        if nested:
+            os.execvpe(argv[0], argv, env)
         config = json.loads((repo / "factory" / "config.json").read_text())
-        job, role = os.environ.get("FACTORY_JOB"), os.environ.get("FACTORY_ROLE")
-        result = run(repo, config, argv, job=job, role=role, pool=pool, prefix=pool)
+        result = run(repo, config, argv, env=env, job=job, role=role, pool=pool, prefix=pool)
     except subprocess.CalledProcessError as exc:
         print(f"heavy: cannot find the factory's Git checkout: {exc.stderr}", file=sys.stderr)
         return 2

@@ -111,10 +111,10 @@ def _gate(job, facts):
         return _transition("review", "the gate passed", report, Effect("open_review", (facts.head,)))
     ci = Effect("record_round_ci", (facts.head,))
     if rounds_left(job):
-        return _transition("build", _round_reason(job), report, ci, Effect("next_round"))
+        return _transition("build", f"gate FAIL ({_round_reason(job)})", report, ci, Effect("next_round"))
     reason = (f'The gate failed in round {job["round"]}, the last allowed round. '
               f'See round-{job["round"]}/checks.md.')
-    return _transition("needs-human", _round_reason(job), report, ci, Effect("escalate", (reason,)))
+    return _transition("needs-human", f"gate FAIL ({_round_reason(job)})", report, ci, Effect("escalate", (reason,)))
 
 
 def _review(job, facts):
@@ -137,7 +137,9 @@ def _review(job, facts):
     pr = Effect("update_pr_review")
     if not changes:
         if facts.review_ci and facts.review_ci.startswith("CI: FAIL\n"):
-            reason = f'CI failed on PR #{job["pr"]}. See round-{job["round"]}/ci.md.'
+            rerun = ((job.get("ci_reruns") or {}).get(facts.head) or {}).get("runs")
+            state = "CI: FAIL after rerun" if rerun else "CI: FAIL"
+            reason = f'{state} on PR #{job["pr"]}. See round-{job["round"]}/ci.md.'
             if rounds_left(job):
                 return _transition("build", reason, *record, Effect("remember_reviewed", (True,)),
                                    Effect("next_round"), pr, legacy_target="approve")
@@ -150,21 +152,24 @@ def _review(job, facts):
         return _transition("needs-human", f"{keys} stayed disputed", *record,
                            Effect("escalate_disputes", (facts.disputes,)), pr)
     if rounds_left(job):
-        return _transition("build", _round_reason(job), *record, Effect("maybe_fall_back", (changes,)),
+        return _transition("build", f"reviews requested changes ({', '.join(changes)})", *record,
+                           Effect("maybe_fall_back", (changes,)),
                            Effect("remember_reviewed"), Effect("next_round"), pr)
     reason = (f'Review rounds exhausted. Outstanding CHANGES in round-{job["round"]}/ '
               f'from: {", ".join(changes)}.')
-    return _transition("needs-human", _round_reason(job), *record, Effect("escalate", (reason,)), pr)
+    return _transition("needs-human", f"review rounds exhausted ({', '.join(changes)})",
+                       *record, Effect("escalate", (reason,)), pr)
 
 
 def _merge_failure(job, facts):
     reason = facts.merge_reason
     conflict = facts.merge_outcome == "conflict"
     at_gate = job["stage"] == "gate"
-    reviewed = () if at_gate else (Effect("remember_reviewed"),)
+    ci_failed = facts.merge_outcome == "ci-fail"
+    reviewed = () if at_gate else (Effect("remember_reviewed", ("merge" if ci_failed else False,)),)
     head = facts.head if at_gate else job.get("review_head")
     ci = (Effect("record_round_ci", (head,)),) if head else ()
-    if conflict or facts.merge_outcome == "recoverable":
+    if conflict or facts.merge_outcome in {"recoverable", "ci-fail"}:
         extra = conflict and job.get("merge_conflict_rounds", 0) < EXTRA_CONFLICT_ROUNDS
         if extra or rounds_left(job):
             allowance = (Effect("grant_conflict_round"),) if extra else ()
@@ -249,7 +254,7 @@ def _progression(job, facts, target, max_rounds):
         return _transition("needs-human", "the approver escalated")
     if stage == "merging":
         reason = facts.merge_reason or "only `job merge` can apply a merge outcome"
-        if facts.merge_outcome in {"conflict", "recoverable", "escalate"}:
+        if facts.merge_outcome in {"conflict", "recoverable", "ci-fail", "escalate"}:
             return _merge_failure(job, facts)
         approved = job.get("approved") or {}
         human_approved = facts.approval and approved.get("by") == "human" and approved.get("round") == job["round"]

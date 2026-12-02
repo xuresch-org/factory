@@ -248,6 +248,10 @@ elif cmd == ["issue", "list"]:  # open issues with every --label given (AND), fr
     found = [load(f.name) for f in sorted(d.glob("issue-*.json"))]
     print(json.dumps([{"number": i["number"], "title": i["title"]} for i in found
                       if i["state"] == "OPEN" and all(w in [l["name"] for l in i["labels"]] for w in want)]))
+elif cmd == ["api", "--paginate"] and args[2].startswith("repos/{owner}/{repo}/issues?state=open"):
+    found = [load(f.name) for f in sorted(d.glob("issue-*.json"))]
+    open_issues = [i for i in found if i["state"] == "OPEN"]
+    print("".join(json.dumps(open_issues[i:i + 2]) for i in range(0, len(open_issues), 2)) or "[]")
 elif cmd == ["issue", "create"]:  # a new issue-<n>.json with every --label given
     n = max([int(f.stem.split("-")[1]) for f in d.glob("issue-*.json")], default=0) + 1
     save(f"issue-{n}.json", {"number": n, "title": opt("--title"), "body": opt("--body"), "author": {"login": "op"},
@@ -315,6 +319,13 @@ elif cmd == ["issue", "edit"]:  # --add-label / --remove-label (comma-separated)
 elif cmd in (["issue", "comment"], ["pr", "comment"], ["pr", "close"]):
     if cmd == ["issue", "comment"] and (d / f"comment-fail-{args[2]}").exists():
         sys.exit("HTTP 403: Resource not accessible by integration")
+    if cmd == ["issue", "comment"] and "### Factory: spec deviations in " in (opt("--body") or ""):
+        from datetime import datetime, timezone
+        issue_file = f"issue-{args[2]}.json"
+        issue = load(issue_file)
+        issue["comments"].append({"author": {"login": "op"}, "body": opt("--body"),
+                                  "createdAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")})
+        save(issue_file, issue)
 elif cmd == ["issue", "close"]:  # close-fail: GitHub refuses
     if (d / "close-fail").exists():
         sys.exit("HTTP 403: Resource not accessible by integration")
@@ -335,6 +346,13 @@ elif cmd == ["pr", "view"]:
         save("pr-check-polls.json", polls)
     print(json.dumps({"headRefOid": head(), **pr}))
 elif cmd == ["run", "rerun"]:  # the rerun's results replace the PR's checks (and a commit's)
+    if (d / "rerun-refused").exists():
+        sys.exit("HTTP 403: rerun refused")
+    if (d / "rerun-requires-completed").exists():
+        url = f"/actions/runs/{args[2]}/"
+        if any(c.get("status") != "COMPLETED" and url in (c.get("detailsUrl") or "")
+               for c in pr["statusCheckRollup"]):
+            sys.exit("HTTP 409: run is still in progress")
     if load("rerun.json") is not None:
         pr["statusCheckRollup"] = load("rerun.json"); save("pr.json", pr)
     if load("commit-rerun.json") is not None:
@@ -469,6 +487,70 @@ t_gate_keeps_each_round_build() {
   check "the first copy survives the next build" "$(cat "$d/round-1/build.md")" 'Round one build.'
 }
 
+t_archives_builds_when_rounds_end_without_gate() {
+  new_repo round-build-no-gate; ticket 01 One; commit_all
+  local id d
+  id=$(to_build 01 low none) || return 1
+  d="factory/jobs/$id"
+  printf 'STATUS: BLOCKED\n\n## Blocked\nWhich format?\n' > "$d/build.md"
+  J advance "$id" needs-human >/dev/null &&
+  cmp "$d/build.md" "$d/round-1/build.md" &&
+  [[ ! -e "$d/round-1/checks.md" ]] || return 1
+
+  # A job can already be waiting for feedback when the archive behavior is installed.
+  rm "$d/round-1/build.md" &&
+  printf 'Use JSON.\n' | J feedback "$id" >/dev/null &&
+  cmp "$d/build.md" "$d/round-1/build.md" || return 1
+  printf 'STATUS: PARTIAL\n\n## Remaining\nUpdate the reader.\n' > "$d/build.md"
+  printf 'Revise the spec.\n' | J rewind "$id" spec >/dev/null &&
+  cmp "$d/build.md" "$d/round-2/build.md" &&
+  check "the first archive survives another round" "$(cat "$d/round-1/build.md")" 'Which format?' || return 1
+
+  printf '# Revised spec\n' > "$d/spec.md"
+  J advance "$id" build >/dev/null &&
+  printf 'Change course before the builder reports.\n' | J rewind "$id" build >/dev/null &&
+  [[ ! -e "$d/round-3/build.md" ]] &&
+  cmp "$d/build.md" "$d/round-2/build.md" || return 1
+
+  printf 'STATUS: PARTIAL\n\n## Remaining\nWrite the compatibility notes.\n' > "$d/build.md"
+  printf 'Revise the implementation.\n' | J rewind "$id" build >/dev/null &&
+  cmp "$d/build.md" "$d/round-4/build.md" || return 1
+  printf 'STATUS: PARTIAL\n\n## Remaining\nRun the test matrix.\n' > "$d/build.md"
+  printf 'The work is no longer needed.\n' | J reject "$id" >/dev/null &&
+  cmp "$d/build.md" "$d/round-5/build.md"
+}
+
+t_archives_decisions_and_counts_build_rounds() {
+  new_repo decision-history; ticket 01 One '**Factory:** hold after spec'; commit_all
+  local id jd n
+  id=$(to_spec 01) || return 1
+  jd="factory/jobs/$id"
+  for n in 1 2; do
+    printf '# Spec %s\n' "$n" > "$jd/spec.md"
+    J advance "$id" build >/dev/null &&
+    printf 'Revise the plan.\n' | J rewind "$id" spec >/dev/null || return 1
+  done
+  printf '# Final spec\n' > "$jd/spec.md"
+  J advance "$id" build >/dev/null && J resume "$id" </dev/null >/dev/null &&
+  build_commit "$id" y.txt first && to_review "$id" || return 1
+  review "$id" 3 code PASS
+  J advance "$id" approve >/dev/null || return 1
+  printf 'ESCALATE\n\n## Why\nThe operator should choose.\n' > "$jd/decision.md"
+  J advance "$id" needs-human >/dev/null &&
+  printf 'Use the smaller option.\n' | J feedback "$id" >/dev/null &&
+  cmp "$jd/decision.md" "$jd/round-3/decision.md" &&
+  build_commit "$id" y.txt second && to_review "$id" || return 1
+  review "$id" 4 code PASS
+  J advance "$id" approve >/dev/null || return 1
+  printf 'APPROVE\n\n## Why\nThe smaller option is ready.\n' > "$jd/decision.md"
+  J merge "$id" >/dev/null &&
+  cmp "$jd/decision.md" "$jd/round-4/decision.md" &&
+  check "the archived escalation survives the next approval" "$(cat "$jd/round-3/decision.md")" 'The operator should choose.' &&
+  check "each transition records a reason" "$(field "$id" "all(h.get('reason') for h in d['history'])")" "True" &&
+  check "a human resume is identifiable" "$(field "$id" "[h['reason'] for h in d['history']]")" 'human resume after spec' &&
+  check "the issue records two builds and two spec rewinds" "$(cat .scratch/f/issues/01-t.md)" 'after 2 build rounds and 2 spec rewinds'
+}
+
 t_ready_needs_self_review() {
   new_repo selfreview; ticket 01 One; commit_all
   local id; id=$(to_build 01 low none); build_commit "$id" y.txt y
@@ -582,6 +664,20 @@ t_ui_changes_switch_builder() {
     expected=$(config_value "cross_review('$r', reviewer('medium', '$r', 'ui', 'security'), c['builder']['fallback'])") || return 1
     check "$r uses the configured reviewer after the switch" "$(field "$id" "d['agents']['reviewers']['$r'] == $expected")" "True" || return 1
   done
+}
+
+t_gate_failure_leaves_the_builder_one_ui_fix_round() {
+  new_repo uigate; ticket 01 One; commit_all; builder_cfg ui_fixes_before_fallback 2
+  distinct_fallback low || return 1
+  local id initial
+  initial=$(config_value "builder('low')") && id=$(to_build 01 low ui) || return 1
+  build_commit "$id" FAIL x && ready "$id" && J advance "$id" gate >/dev/null || return 1
+  factory/bin/gate "$id" >/dev/null
+  [[ $? == 1 ]] && J advance "$id" build >/dev/null || return 1
+  (cd ".worktrees/$id" && git rm -q FAIL && git commit -qm unfail) || return 1
+  ui_round "$id" 2 >/dev/null &&
+  check "the first UX verdict keeps the builder in round 3 of 3" \
+    "$(field "$id" "d['round'], d['round_limit'], d['agents']['builder'] == $initial")" "(3, 3, True)"
 }
 
 t_base_sync_conflict() {
@@ -708,7 +804,7 @@ t_slices() {
   check "slice 2 waits" "$(J slice-start "$id" 2 2>&1)" "waits for slices [1]"
   J slice-start "$id" 1 >/dev/null
   (cd ".worktrees/$id-s1" && echo 'def test_alpha(): pass' > a/test_alpha.py && echo z > x.txt && git add -A && git commit -qm "feat: s1")
-  printf 'STATUS: READY\n\n## Acceptance criteria\n1. [x] Alpha. Test: `a/test_alpha.py::test_alpha`\n\n## Self-review\nok\n' > "factory/jobs/$id/slice-1.md"
+  printf 'STATUS: READY\n\n## Acceptance criteria\n1. [x] Alpha. Test: `a/test_alpha.py::test_alpha`\n\n## Left for the whole-job round\n\n## Self-review\nok\n' > "factory/jobs/$id/slice-1.md"
   check "outside owns refused" "$(J slice-done "$id" 1 2>&1)" "changed files it doesn't own"
   (cd ".worktrees/$id-s1" && git checkout -q HEAD~1 -- x.txt && git commit -qam "fix: s1 owns only a/")
   mkdir -p "target/factory-jobs/$id-s1" "target/factory-jobs/$id"
@@ -718,7 +814,7 @@ t_slices() {
   J slice-start "$id" 2 >/dev/null || return 1
   check "slice 2 is forked after refreshing the base" "$(cat ".worktrees/$id-s2/b/from-base.txt")" "base-after-slice-1" || return 1
   (cd ".worktrees/$id-s2" && test -f a/test_alpha.py && echo 'def test_beta(): pass' > b/test_beta.py && git add -A && git commit -qm "feat: s2")
-  printf 'STATUS: READY\n\n## Acceptance criteria\n2. [x] Beta. Test: `b/test_beta.py::test_beta`\n\n## Self-review\nok\n' > "factory/jobs/$id/slice-2.md"
+  printf 'STATUS: READY\n\n## Acceptance criteria\n2. [x] Beta. Test: `b/test_beta.py::test_beta`\n\n## Left for the whole-job round\n\nNone.\n\n## Self-review\nok\n' > "factory/jobs/$id/slice-2.md"
   check "all merged" "$(J slice-done "$id" 2)" "all 2 slices merged" &&
   check "gate passes" "$(J advance "$id" gate && factory/bin/gate "$id")" "GATE: PASS" || return 1
   local report; report=$(cat "factory/jobs/$id/round-1/report.md") || return 1
@@ -730,6 +826,42 @@ t_slices() {
   check "rewind opens round 2" "$(field "$id" "d['round']")" "2" &&
   check "completed split cannot be unsplit" "$(J unsplit "$id" 2>&1)" "has no unfinished slices" &&
   check "whole builder starts in round 2" "$(J start "$id" builder)" "started builder on"
+}
+
+t_slice_leftovers_run_before_gate() {
+  new_repo slice-leftovers; ticket 01 Big; mkdir a b; touch a/.keep b/.keep; commit_all
+  local id jd rd k owned
+  id=$(J create f/01) || return 1
+  jd="factory/jobs/$id"; rd="$jd/round-1"
+  intake "$id" low none
+  sed -i 's/SPLIT: no/SPLIT: yes/; s/SIZE: small/SIZE: large/' "$jd/intake.md"
+  factory/bin/route "$id" >/dev/null && J advance "$id" spec >/dev/null || return 1
+  printf '# Big\n\n## Slices\n### Slice 1: A\n**Owns:** a/\n**Needs:** none\n\n### Slice 2: B\n**Owns:** b/\n**Needs:** 1\n' > "$jd/spec.md"
+  J advance "$id" build >/dev/null || return 1
+  for k in 1 2; do
+    if [[ $k == 1 ]]; then owned=a; else owned=b; fi
+    J slice-start "$id" "$k" >/dev/null && build_commit "$id-s$k" "$owned/change" "$k" || return 1
+    printf 'STATUS: READY\n\n## Left for the whole-job round\n- Integrate component %s in x.txt.\n' "$k" > "$jd/slice-$k.md"
+    J slice-done "$id" "$k" >/dev/null || return 1
+  done
+  [[ ! -e "$jd/build.md" && ! -e "$rd/checks.md" ]] || return 1
+  check "the gate waits for a whole-job report" "$(J advance "$id" gate 2>&1)" "build.md" || return 1
+
+  # Recreate the saved state immediately before the final handoff.
+  rm "$rd/slice-leftovers.md"
+  python3 -c 'import json,sys; p=sys.argv[1]; d=json.load(open(p)); d["slice_finish_pending"]=2; json.dump(d,open(p,"w"))' "$jd/job.json"
+  check "next resumes an interrupted handoff" "$(J next "$id")" "run: factory/bin/job slice-done $id 2" &&
+  J slice-done "$id" 2 >/dev/null &&
+  check "next queues the whole-job builder" "$(J next "$id")" "start: factory/bin/job start $id builder" &&
+  J start "$id" builder >/dev/null &&
+  check "prompt names the first source" "$(cat "$SPECS")" 'Slice 1 (slice-1.md)' &&
+  check "prompt includes the first item" "$(cat "$SPECS")" 'Integrate component 1 in x.txt.' &&
+  check "prompt names the second source" "$(cat "$SPECS")" 'Slice 2 (slice-2.md)' &&
+  check "prompt includes the second item" "$(cat "$SPECS")" 'Integrate component 2 in x.txt.' &&
+  build_commit "$id" x.txt 'components 1 and 2' && ready "$id" &&
+  check "a single whole-job build reaches the round-one gate" "$(J next "$id")" "advance: factory/bin/job advance $id gate" &&
+  J advance "$id" gate >/dev/null && factory/bin/gate "$id" >/dev/null &&
+  [[ $(head -1 "$rd/checks.md") == 'GATE: PASS' ]]
 }
 
 t_blocked_slice_resumes_after_feedback() {
@@ -782,6 +914,48 @@ EOF
   check "capitalised" "$(cat .scratch/f/issues/02-*.md)" "It was too big" &&
   check "recorded" "$(field "$id" "d['follow_ups'][0]['issue']")" "f/02" &&
   check "only once" "$(ls .scratch/f/issues/ | grep -c '^0[2-9]-')" "1"
+}
+
+t_review_and_approval_follow_ups_use_existing_parent_issues() {
+  new_gh_repo followups-from-reviews
+  gh_issue 1 Parent
+  gh_issue 2 Unrelated
+  gh_issue 3 'fix(web): use the shared password input in the reset-password form' \
+    'Follow-up from #1. Use the existing component in `apps/web/src/components/reset-password-form.tsx`.'
+  gh_issue 4 "Add a reset audit entry" "Follow-up of #2."
+  local id jd
+  id=$(gh_to_merging 1) || return 1
+  jd="factory/jobs/$id"
+  cat >> "$jd/round-1/review-code.md" <<'MD'
+
+## Follow-ups
+- Use the shared password input on the reset-password form: Update `reset-password-form.tsx`.
+- Add a reset audit entry: Record password reset completion in `audit.ts`.
+- [nit] A small rename.
+
+## Notes
+- A nit about spacing.
+MD
+  cat >> "$jd/decision.md" <<'MD'
+
+## Follow-ups
+- Add reset audit entry: Same request from review in `audit.ts`.
+- Add accessibility docs: Explain how to exercise the screen.
+
+## Notes for later
+- Another advisory note.
+MD
+  J merge "$id" >/dev/null &&
+  check "records the open issue already filed for the parent" \
+    "$(field "$id" "d['follow_ups'][0]['issue']")" '3' &&
+  check "only the two new follow-ups were created" "$(grep -c '^issue create' "$GH_LOG")" '2' &&
+  check "the review source is recorded" "$(cat "$GH/issue-5.json")" 'round-1/review-code.md' &&
+  check "an approver follow-up was filed" "$(cat "$GH/issue-6.json")" 'Add accessibility docs' || return 1
+  job_set "$id" "d.pop('follow_ups')" &&
+  gh_issue_set 5 'i["title"] = "Retitled audit issue"' &&
+  jobpy "j.create_follow_ups(j.load('$id'), include_reviews=True)" &&
+  check "lookup prevents new issues even after losing local state" "$(grep -c '^issue create' "$GH_LOG")" '2' &&
+  check "the marker found the retitled issue" "$(field "$id" "[f['issue'] for f in d['follow_ups']]")" "['3', '5', '6']"
 }
 
 t_hold_resume_rewind_route() {
@@ -2122,9 +2296,14 @@ t_gh_approved_merge_closes_issue() {
   new_gh_repo ghopen; gh_issue 1 One
   local id; id=$(gh_to_approve 1) || return 1
   J advance "$id" approve >/dev/null
-  printf 'ESCALATE\n\n## Summary\n- needs a look\n\n## Why\nx\n' > "factory/jobs/$id/decision.md"
+  printf 'ESCALATE\n\n## Summary\n- needs a look\n\n## Why\nx\n\n## For the human\nCan we roll this out now?\n- Approve the changed default.\n' > "factory/jobs/$id/decision.md"
   J advance "$id" needs-human >/dev/null; echo "ok, merge it" | J approve "$id" >/dev/null 2>&1
   check "merged" "$(field "$id" "d['stage']")" "merged" &&
+  check "approval records the human's questions" "$(cat "factory/jobs/$id/approval.md")" \
+    $'## Decision answered\nCan we roll this out now?\n- Approve the changed default.' &&
+  check "merge and its gate exited successfully" \
+    "$(field "$id" "[(r['command'], r['exit_code'], r['ended'] >= r['started']) for h in d['history'] for r in h.get('runs', []) if r['command'] in ('merge', 'merge gate')]")" \
+    "[('merge', 0, True), ('merge gate', 0, True)]" &&
   check "issue closed" "$(python3 -c "import json; print(json.load(open('$GH/issue-1.json'))['state'])")" "CLOSED" &&
   check "says why" "$(cat "$GH_LOG")" "it needed a human decision"
 }
@@ -2919,6 +3098,76 @@ EOF
   check "once free, next works again" "$(J next "$id")" "$id: start: factory/bin/job start $id builder"
 }
 
+t_sync_skips_a_real_merge_lock() {
+  new_repo sync-busy-merge; ticket 01 One; ticket 02 Two
+  export MERGE_ENTERED="$TMP_ROOT/sync-busy-merge/merge-entered" MERGE_RELEASE="$TMP_ROOT/sync-busy-merge/release"
+  cat >> factory/checks.sh <<'SH'
+if [[ $FACTORY_GATE == merge ]]; then
+  echo "merge checks started" > "$MERGE_ENTERED"
+  while [[ ! -e $MERGE_RELEASE ]]; do sleep .05; done
+fi
+SH
+  commit_all
+  local id other pid out rc
+  id=$(to_build 01 low none) && other=$(to_build 02 low none) || return 1
+  build_commit "$id" y.txt one && to_review "$id" || return 1
+  review "$id" 1 code PASS
+  J advance "$id" approve >/dev/null || return 1
+  printf 'APPROVE\n\n## Why\nok\n' > "factory/jobs/$id/decision.md"
+  factory/bin/job merge "$id" > "$TMP_ROOT/sync-busy-merge/merge.log" 2>&1 & pid=$!
+  trap "touch \"\$MERGE_RELEASE\"; wait $pid" EXIT
+  await_event "$MERGE_ENTERED" 'merge checks started' || return 1
+  check "the merge and its gate recorded a start before checks finished" \
+    "$(field "$id" "[(r['command'], 'ended' in r) for h in d['history'] for r in h.get('runs', []) if r['command'] in ('merge', 'merge gate')]")" \
+    "[('merge', False), ('merge gate', False)]" || return 1
+  out=$(timeout 4 factory/bin/job sync "$id" 2>&1); rc=$?
+  check "sync by job ID returns while the merge is alive" "[$rc] $out" '[0]' &&
+  check "sync reports the busy job" "$out" 'Sync skipped.' &&
+  check "sync by issue ID skips the same job lock" "$(timeout 4 factory/bin/job sync f/01)" 'Sync skipped.' &&
+  check "sync by another issue ID does not wait for the merge lock" \
+    "$(timeout 1.5 factory/bin/job sync f/02)" "$other: build round 1" &&
+  kill -0 "$pid"
+}
+
+t_background_round_gate_reports_completion() {
+  new_repo bg-round-gate; ticket 01 One
+  export BG_GATE_ENTERED="$TMP_ROOT/bg-round-gate/entered" BG_GATE_RELEASE="$TMP_ROOT/bg-round-gate/release"
+  cat >> factory/checks.sh <<'SH'
+echo "round checks started" > "$BG_GATE_ENTERED"
+while [[ ! -e $BG_GATE_RELEASE ]]; do sleep .05; done
+SH
+  commit_all
+  local id rd out
+  id=$(to_build 01 low none) && build_commit "$id" y.txt y && ready "$id" &&
+  J advance "$id" gate >/dev/null || return 1
+  rd="factory/jobs/$id/round-1"
+  check "next queues the detached gate" "$(J next "$id")" "run: factory/bin/gate $id --background" || return 1
+  trap 'touch "$BG_GATE_RELEASE"' EXIT
+  out=$(timeout 3 factory/bin/gate "$id" --background) &&
+  check "launch returns a status path" "$out" "Result: $rd/gate-run.json" &&
+  await_event "$BG_GATE_ENTERED" 'round checks started' &&
+  check "live gate has a start without an exit" \
+    "$(field "$id" "[(r['command'], bool(r['started']), 'exit_code' in r) for r in d['history'][-1]['runs']]")" \
+    "[('gate', True, False)]" &&
+  check "next shows the gate in progress" "$(J next "$id")" 'wait: round gate is running' &&
+  check "a duplicate launch is refused" "$(factory/bin/gate "$id" --background 2>&1)" 'gate is already running' &&
+  check "review waits for the result" "$(J advance "$id" review 2>&1)" 'round gate is still running' &&
+  [[ ! -e "$rd/gate-run.json" ]] || return 1
+  touch "$BG_GATE_RELEASE"
+  await_event "$rd/gate-run.json" '"exit_code": 0' &&
+  check "the runner logs PASS" "$(cat "$rd/gate-run.log")" 'GATE: PASS' &&
+  [[ $(head -1 "$rd/checks.md") == 'GATE: PASS' ]] &&
+  check "next points to review after completion" "$(J next "$id")" "advance: factory/bin/job advance $id review" || return 1
+  build_commit "$id" FAIL x && factory/bin/gate "$id" --background >/dev/null &&
+  await_event "$rd/gate-run.json" '"exit_code": 1' &&
+  [[ $(head -1 "$rd/checks.md") == 'GATE: FAIL' ]] &&
+  check "a failed detached gate points back to the builder" "$(J next "$id")" "advance: factory/bin/job advance $id build" &&
+  check "both gates keep their timestamps and exits" \
+    "$(field "$id" "[(r['exit_code'], r['ended'] >= r['started']) for r in d['history'][-1]['runs']]")" "[(0, True), (1, True)]" &&
+  J advance "$id" build >/dev/null &&
+  check "build transition names the failed gate" "$(field "$id" "d['history'][-1]['reason']")" 'gate FAIL'
+}
+
 lockfile_repo() {  # lockfile_repo <name> <regenerate command> [gh]: deps/*.txt and a deps.lock generated from them
   if [[ "${3:-}" == gh ]]; then new_gh_repo "$1"; else new_repo "$1"; ticket 01 One; fi
   mkdir -p deps && echo a > deps/a.txt && echo a > deps.lock
@@ -3022,6 +3271,24 @@ t_real_change_or_feedback_is_not_carried() {
   J advance "$id" gate >/dev/null; factory/bin/gate "$id" >/dev/null
   out=$(J advance "$id" review)
   check "feedback round: every lens runs" "$out" "start reviewers: code, ux, ui"
+}
+
+t_change_id_ignores_nearby_base_edits() {
+  new_repo change-id-context; ticket 01 One
+  printf 'first\nold branch line\nseparator\nold base line\nlast\n' > x.txt
+  commit_all
+  local id before after
+  id=$(to_build 01 low none) || return 1
+  build_commit "$id" x.txt $'first\nnew branch line\nseparator\nold base line\nlast' || return 1
+  before=$(jobpy "print(j.change_id(j.load('$id'), 'HEAD'))") || return 1
+  [[ -n $before && $before != None ]] || return 1
+  sed -i 's/old base line/new base line/' x.txt && commit_all &&
+  git -C ".worktrees/$id" merge -q --no-edit master || return 1
+  after=$(jobpy "print(j.change_id(j.load('$id'), 'HEAD'))") || return 1
+  check "the nearby base edit leaves the change ID intact" "[$after]" "[$before]" || return 1
+  build_commit "$id" x.txt $'first\nupdated branch line\nseparator\nnew base line\nlast' || return 1
+  after=$(jobpy "print(j.change_id(j.load('$id'), 'HEAD'))") || return 1
+  [[ -n $after && $after != None && $before != "$after" ]]
 }
 
 t_feedback_carries_only_passes_on_untouched_paths() {
@@ -3151,6 +3418,53 @@ run rerun 102 --failed" &&
   check "once per commit: back to build" "$out" "back to the builder for round 2: CI failed on PR #7"
 }
 
+t_gh_ci_rerun_waits_for_the_failed_actions_run() {
+  local phase id out
+  for phase in approve merge; do
+    new_gh_repo "ghrerun-active-$phase"; gh_issue 1 One
+    if [[ $phase == merge ]]; then
+      id=$(gh_to_merging 1) || return 1
+      set_config ci_wait_minutes 0.001 merge_ci_wait_minutes 0.05
+    else
+      id=$(gh_to_approve 1) || return 1
+      set_config ci_wait_minutes 0.05
+    fi
+    touch "$GH/rerun-requires-completed"
+    python3 - "$GH" "$CI_RED" <<'PY'
+import ast, json, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+checks = ast.literal_eval(sys.argv[2])[:2]
+pending = [checks[0], dict(checks[1], status="IN_PROGRESS", conclusion=None)]
+(root / "pr-check-polls.json").write_text(json.dumps([pending] * 5 + [checks]))
+(root / "rerun.json").write_text(json.dumps([dict(c, conclusion="SUCCESS", completedAt="t2") for c in checks]))
+PY
+    if [[ $phase == merge ]]; then
+      out=$(J merge "$id" 2>&1) &&
+      check "merge uses its own CI limit" "$out" "up to 0.05 min" &&
+      check "merge succeeded after the rerun" "$out" 'merged PR #7' || return 1
+    else
+      out=$(J advance "$id" approve 2>&1) &&
+      check "approval waits for the Actions run" "$out" "to finish before rerunning" &&
+      check "approval advances after the rerun" "$(field "$id" "d['stage']")" 'approve' || return 1
+    fi
+    [[ $(grep -c '^run rerun' "$GH_LOG") == 1 && $out != *'HTTP 409'* ]] &&
+    check "records only the completed run" "$(field "$id" "[r['runs'] for r in d['ci_reruns'].values()]")" "[['101']]" || return 1
+  done
+}
+
+t_gh_ci_refused_rerun_is_not_recorded() {
+  new_gh_repo ghrerun-refused; gh_issue 1 One
+  local id out
+  id=$(gh_to_approve 1) || return 1
+  gh_pr_set "pr['statusCheckRollup'] = ($CI_RED)[:1]"
+  touch "$GH/rerun-refused"
+  out=$(J advance "$id" approve 2>&1) &&
+  check "the operator sees GitHub's error" "$out" 'HTTP 403: rerun refused' &&
+  check "there is no rerun record for the commit" "$(field "$id" "d.get('ci_reruns', {})")" '{}' &&
+  [[ $(grep -c '^run rerun' "$GH_LOG") == 1 ]]
+}
+
 t_gh_ci_reaches_the_next_builder() {
   local case id ci pending head
   pending="[{'name': 'test', 'status': 'IN_PROGRESS'}]"
@@ -3213,6 +3527,90 @@ t_gh_ci_fix_carries_unchanged_reviews() {
   check "passed lenses carry" "$(field "$id" "sorted(d['skipped_reviews'])")" "['security', 'ui', 'ux']" || return 1
   review "$id" 2 code PASS
   J advance "$id" approve >/dev/null && [[ $(head -1 "factory/jobs/$id/round-2/ci.md") == 'CI: PASS' ]]
+}
+
+t_gh_ci_recovers_before_builder_dispatch() {
+  local case id out previous current calls original
+  for case in approve merge failed moved; do
+    new_gh_repo "ghci-recovered-$case"; gh_issue 1 One
+    touch "$CALLS"
+    if [[ $case == merge ]]; then
+      id=$(gh_to_merging 1) || return 1
+    else
+      id=$(gh_to_approve 1) || return 1
+    fi
+    gh_pr_set "pr['statusCheckRollup'] = $CI_RED"; gh_rerun_set real
+    if [[ $case == merge ]]; then
+      J merge "$id" >/dev/null || return 1
+    else
+      J advance "$id" approve >/dev/null || return 1
+    fi
+    previous="factory/jobs/$id/round-1"
+    current="factory/jobs/$id/round-2"
+    [[ $(field "$id" "d['stage'], d['round']") == "('build', 2)" ]] || return 1
+    original=$(cat "$previous/ci.md")
+    if [[ $case != failed ]]; then
+      gh_pr_set "pr['statusCheckRollup'] = [{'name': 'test', 'status': 'COMPLETED', 'conclusion': 'SUCCESS'}]"
+    fi
+    [[ $case != moved ]] || build_commit "$id" moved.txt moved || return 1
+    if [[ $case == merge ]]; then
+      J dispatch "$id" builder ctx_existing >/dev/null || return 1
+      calls=$(cat "$CALLS")
+      out=$(J send "$id" builder "Fix CI." 2>&1) || return 1
+    else
+      calls=$(cat "$CALLS")
+      out=$(J start "$id" builder 2>&1) || return 1
+    fi
+    case $case in
+      approve|merge)
+        [[ $(cat "$CALLS") == "$calls" &&
+           $(head -1 "$previous/ci.md") == 'CI: PASS' &&
+           $(head -1 "$current/ci.md") == 'CI: PASS' &&
+           $(head -1 "$current/checks.md") == 'GATE: PASS' ]] &&
+        cmp "$previous/review-code.md" "$current/review-code.md" &&
+        check "reports why no builder ran" "$out" 'skipped the builder' || return 1
+        if [[ $case == approve ]]; then
+          [[ $(field "$id" "d['stage']") == approve &&
+             $(cat "$previous/ci.prev.md") == "$original" && $original == 'CI: FAIL'* ]] || return 1
+          check "history says why the build opened and why it was skipped" \
+            "$(field "$id" "d['history'][-2]['reason'], d['history'][-1]['reason']")" \
+            "CI: FAIL after rerun on PR #7. See round-1/ci.md.', 'CI: PASS before builder dispatch" || return 1
+          check "can start the approver" "$(J next "$id")" "start $id approver" || return 1
+        else
+          [[ $(field "$id" "d['stage'], d['approved']['round']") == "('merging', 2)" &&
+             $(head -1 "$previous/merge-ci.md") == 'CI: FAIL' ]] &&
+          check "can resume the merge" "$(J merge "$id")" 'merged PR #7' || return 1
+        fi ;;
+      failed|moved)
+        [[ $(cat "$CALLS") != "$calls" && $(field "$id" "d['stage']") == build ]] || return 1
+        [[ $case != failed ]] || check "still failing CI reaches the builder" "$(cat "$SPECS")" 'PR checks failed' || return 1 ;;
+    esac
+  done
+}
+
+t_gh_ci_recovery_keeps_merge_only_approval() {
+  new_gh_repo ghci-recovered-approval; gh_issue 1 One
+  # A merge gate failure opens a merge-only round. CI turns green before its
+  # proposed CI fix round needs a builder.
+  printf 'test "${FACTORY_GATE:-}" != merge || test ! -f "%s"\n' "$GH/fail-merge-gate" >> factory/checks.sh
+  commit_all && git push -q origin master || return 1
+  local id out
+  id=$(gh_to_merging 1) || return 1
+  touch "$GH/fail-merge-gate"
+  # A new base forces the merge gate to run instead of reusing checks.md.
+  "$GH/land" later.txt unrelated >/dev/null &&
+  J merge "$id" >/dev/null && [[ $(field "$id" "d['stage']") == build ]] || return 1
+  rm "$GH/fail-merge-gate"
+  git -C ".worktrees/$id" push -q &&
+  to_review "$id" &&
+  [[ $(field "$id" "d['merge_only']['from']") == 1 ]] || return 1
+  gh_pr_set "pr['statusCheckRollup'] = $CI_RED"; gh_rerun_set real
+  J advance "$id" approve >/dev/null && [[ $(field "$id" "d['stage']") == build ]] || return 1
+  gh_pr_set "pr['statusCheckRollup'] = [{'name': 'test', 'status': 'COMPLETED', 'conclusion': 'SUCCESS'}]"
+  out=$(J start "$id" builder 2>&1) &&
+  check "CI recovery carried approval" "$out" 'with the previous reviews and approval' &&
+  check "no approver needed" "$(J next "$id")" "run: factory/bin/job merge $id" &&
+  [[ $(field "$id" "d['stage'], d['approve_carried']") == "('approve', 3)" ]]
 }
 
 t_gh_ci_rerun_at_merge() {
@@ -3370,6 +3768,29 @@ t_main_ci_off() {
   check "no main_ci" "$(field "$id" "d.get('main_ci')")" "None"
 }
 
+t_main_ci_watches_configured_bases() {
+  local base id
+  for base in master feature/example; do
+    new_gh_repo "ghmainci-config-${base##*/}"
+    gh_issue 1 One "**Branch:** $base"
+    set_config main_ci '["master"]'
+    commit_all
+    factory/bin/update "$FACTORY_SRC/.." --force >/dev/null &&
+    check "update keeps the branch list" "$(config_value "repr(c['main_ci'])")" "['master']" || return 1
+    id=$(gh_to_merging 1) || return 1
+    check "created on the named base" "$(field "$id" "d['base']")" "$base" || return 1
+    main_checks commit-checks.json success
+    J merge "$id" >/dev/null || return 1
+    check "merged into $base" "$(field "$id" "d['stage']")" "merged" || return 1
+    if [[ $base == master ]]; then
+      check "configured base was watched" "$(field "$id" "d['main_ci']['verdict']")" "PASS" || return 1
+    else
+      check "unlisted base was skipped" "$(field "$id" "d.get('main_ci')")" "None" &&
+      [[ $(grep -c 'mergeCommit\|check-runs' "$GH_LOG") == 0 ]] || return 1
+    fi
+  done
+}
+
 t_first_build_and_resume_sync_with_base() {
   new_repo firstsync; ticket 01 One; ticket 02 Risky; commit_all
   local id; id=$(J create f/01); intake "$id" medium none
@@ -3409,7 +3830,7 @@ overlap_setup() {  # overlap_setup <name>: jobs A (builds src/a.ts) and B (its s
   A=$(to_build 01 low none) || return 1
   build_commit "$A" src/a.ts a2
   B=$(to_build 02 low none) || return 1
-  printf '# Spec\n\n## Context\nThe parser lives in `src/a.ts:12`, see also the docs and/or README.\n' > "factory/jobs/$B/spec.md"
+  printf '# Spec\n\n## Requirements\nUpdate the parser in `src/a.ts:12`.\n' > "factory/jobs/$B/spec.md"
 }
 
 t_overlap_waits() {
@@ -3462,7 +3883,7 @@ t_overlap_none_starts() {
   local A B; A=$(to_build 01 low none) && B=$(to_build 02 low none) || return 1
   check "neither has changes: no wait either way" "$(J next "$A"; J next "$B")" "$B: start:" || return 1
   build_commit "$A" src/a.ts a2
-  printf '# Spec\n\n## Context\nChange **src/b.ts** and add `src/new/c.ts`.\n\n## Out of scope\nDon'"'"'t touch `src/a.ts`.\n' > "factory/jobs/$B/spec.md"
+  printf '# Spec\n\n## Requirements\nChange **src/b.ts** and add `src/new/c.ts`.\n\n## Out of scope\nDon'"'"'t touch `src/a.ts`.\n' > "factory/jobs/$B/spec.md"
   check "no overlap: next starts" "$(J next "$B")" "$B: start: factory/bin/job start $B builder" || return 1
   echo b2 > ".worktrees/$A/src/b.ts"
   check "uncommitted change counts" "$(J next "$B")" "$B: wait: overlaps $A (src/b.ts)" &&
@@ -3474,11 +3895,83 @@ t_overlap_clears_when_merged() {
   check "waits while A builds" "$(J next "$B")" "wait: overlaps $A" || return 1
   to_review "$A"; review "$A" 1 code PASS
   check "still waits in review" "$(J next "$B")" "wait: overlaps $A" || return 1
+  check "repeated observations keep a single open wait" \
+    "$(field "$B" "[(w['blocker'], w['path'], 'ended' in w) for w in d['history'][-1]['overlap_waits']]")" \
+    "[('$A', 'src/a.ts', False)]" || return 1
   J advance "$A" approve >/dev/null; printf 'APPROVE\n\n## Why\nok\n' > "factory/jobs/$A/decision.md"
   check "A merges" "$(J merge "$A")" "merged factory/$A" &&
   check "B starts after A merged" "$(J next "$B")" "$B: start: factory/bin/job start $B builder" &&
   check "start works" "$(J start "$B" builder)" "started builder" &&
+  check "start keeps the closed wait with its timestamps" \
+    "$(field "$B" "[(w['blocker'], w['path'], w['ended'] >= w['started']) for w in d['history'][-1]['overlap_waits']]")" \
+    "[('$A', 'src/a.ts', True)]" &&
   check "B starts with the file A merged" "$(cat ".worktrees/$B/src/a.ts")" "a2"
+}
+
+t_overlap_ignores_command_directories_and_sources() {
+  new_repo overlap-sources; ticket 01 One; ticket 02 Two
+  mkdir -p apps/web packages/api docs
+  touch apps/web/peer.ts packages/api/peer.ts docs/source.md sample.ts
+  commit_all
+  local A B
+  A=$(to_build 01 low none) && B=$(J create f/02) || return 1
+  build_commit "$A" apps/web/peer.ts changed &&
+  build_commit "$A" packages/api/peer.ts changed &&
+  build_commit "$A" docs/source.md changed || return 1
+  intake "$B" low none
+  sed -i '/^## Scope/,$d' "factory/jobs/$B/intake.md"
+  cat >> "factory/jobs/$B/intake.md" <<'MD'
+
+## Scope
+Run `git -C apps/web status` and cd `packages/api` to inspect the checkout.
+Check `git diff -- sample.ts`.
+
+## Sources
+- `docs/source.md`
+
+## Acceptance criteria
+- Update `sample.ts`.
+MD
+  factory/bin/route "$B" >/dev/null && J advance "$B" build >/dev/null || return 1
+  check "inline spec keeps the read-only source" "$(cat "factory/jobs/$B/spec.md")" $'## Sources\n- `docs/source.md`' &&
+  check "directories and sources don't cause a wait" "$(J next "$B")" "$B: start:" || return 1
+  sed -i 's/^- Update .*$/- Verify the result./' "factory/jobs/$B/spec.md"
+  build_commit "$A" sample.ts changed &&
+  check "a path after -- does cause a wait" "$(J next "$B")" "$B: wait: overlaps $A (sample.ts)"
+}
+
+t_overlap_ignores_context_and_excluded_paths() {
+  new_repo overlap-exclusions; ticket 01 One; ticket 02 Two
+  mkdir -p .github/workflows .github/workflows-extra docs src
+  touch .github/workflows/ci.yml .github/workflows-extra/ci.yml docs/background.md src/a.ts src/b.ts
+  commit_all
+  local A B
+  A=$(to_build 01 low none) && B=$(to_build 02 low none) || return 1
+  build_commit "$A" docs/background.md context || return 1
+  cat > "factory/jobs/$B/spec.md" <<'MD'
+# Spec
+
+## Context
+Read `docs/background.md`.
+
+## Requirements
+Check `.github/workflows/ci.yml`, `.github/workflows-extra/ci.yml`, `src/a.ts:12` and `src/b.ts`.
+
+## Out of scope
+- `.github/workflows/`
+- `./src/a.ts`
+MD
+  check "context is read-only" "$(J next "$B")" "$B: start:" &&
+  build_commit "$A" .github/workflows/ci.yml workflow &&
+  check "an excluded folder covers its files" "$(J next "$B")" "$B: start:" &&
+  build_commit "$A" src/a.ts a &&
+  check "an excluded file stays excluded when mentioned elsewhere" "$(J next "$B")" "$B: start:" &&
+  build_commit "$A" .github/workflows-extra/ci.yml sibling &&
+  check "a similarly named sibling folder still overlaps" "$(J next "$B")" "$B: wait: overlaps $A (.github/workflows-extra/ci.yml)" || return 1
+  sed -i 's|^- `./src/a.ts`$|- `src/`|' "factory/jobs/$B/spec.md"
+  build_commit "$A" src/b.ts b &&
+  sed -i 's|, `.github/workflows-extra/ci.yml`||' "factory/jobs/$B/spec.md" &&
+  check "a top-level folder can exclude its files" "$(J next "$B")" "$B: start:"
 }
 
 # ---- protected-only tickets: work no builder may do stops before the build ----
@@ -3844,6 +4337,66 @@ t_gh_needs_a_human_asked_early() {
   check "not posted twice" "$(grep -c '^issue comment 1' "$GH_LOG")" "$n"
 }
 
+t_gh_spec_deviations_are_asked_early() {
+  new_gh_repo gh-deviations; gh_issue 1 One
+  local id jd first already agreed
+  id=$(J create 1) || return 1
+  jd="factory/jobs/$id"
+  intake "$id" low none
+  factory/bin/route "$id" >/dev/null && J advance "$id" spec >/dev/null || return 1
+  echo '# Spec' > "$jd/spec.md"
+  J advance "$id" build >/dev/null && build_commit "$id" y.txt change || return 1
+  (cd ".worktrees/$id" && git push -qu origin "factory/$id" &&
+   gh pr create --draft --base master --head "factory/$id" --title "feat: t" --body b >/dev/null) || return 1
+  first='R1: The flag defaults to off.'
+  already='R2: The option was removed.'
+  agreed='R3: The report appears below the list.'
+  printf '# Accepted by a human\n\n- Operator approved %s\n' "$already" > "$jd/accepted.md"
+  gh_comment 1 op OWNER 2026-01-01T00:00:02Z "Yes: $agreed"
+  ready "$id"
+  printf '\n## Deviations from spec\n- %s\n- %s\n- %s\n' "$first" "$already" "$agreed" >> "$jd/build.md"
+  J advance "$id" gate >/dev/null &&
+  check "the deviation is asked during the gate handoff" "$(cat "$GH_LOG")" "1. Accept this deviation? $first" &&
+  [[ $(grep -c -F 'Accept this deviation?' "$GH_LOG") == 1 && $(field "$id" "d['stage']") == gate ]] &&
+  check "the prior issue answer was copied" "$(cat "$jd/accepted.md")" "$agreed" &&
+  factory/bin/gate "$id" >/dev/null && J advance "$id" review >/dev/null || return 1
+  review "$id" 1 code CHANGES
+  J advance "$id" build >/dev/null && ready "$id" || return 1
+  printf '\n## Deviations from spec\n- %s\n' "$first" >> "$jd/build.md"
+  job_set "$id" "d.pop('deviation_questions')"
+  J advance "$id" gate >/dev/null &&
+  [[ $(grep -c -F '### Factory: spec deviations' "$GH_LOG") == 1 ]] &&
+  factory/bin/gate "$id" >/dev/null && J advance "$id" review >/dev/null || return 1
+  review "$id" 2 code PASS
+  gh_comment 1 op OWNER 2099-01-01T00:00:00Z $'```\nD1: yes\n```'
+  gh_comment 1 mallory NONE 2099-01-01T00:00:01Z 'D1: yes'
+  J advance "$id" approve >/dev/null &&
+  [[ $(grep -c -F 'answered D1:' "$jd/accepted.md") == 0 ]] || return 1
+  gh_comment 1 op OWNER 2099-01-01T00:00:02Z 'D1: yes'
+  J start "$id" approver >/dev/null &&
+  check "an answer before the approver starts covers the exact deviation" "$(cat "$jd/accepted.md")" \
+    "@op answered D1: yes for $first" &&
+  J send "$id" approver 'Continue approval.' >/dev/null &&
+  [[ $(grep -c -F 'answered D1:' "$jd/accepted.md") == 1 ]]
+}
+
+t_local_spec_deviations_are_asked_early() {
+  new_repo local-deviations; ticket 01 One; commit_all
+  local id jd
+  id=$(to_build 01 low none) && build_commit "$id" y.txt change || return 1
+  jd="factory/jobs/$id"
+  ready "$id"
+  printf '\n## Deviations from spec\n- R1: The flag defaults to off.\n' >> "$jd/build.md"
+  J advance "$id" gate >/dev/null &&
+  check "local ticket gets the early question" "$(cat .scratch/f/issues/01-t.md)" '1. Accept this deviation?' &&
+  [[ $(status_of 01) == ready-for-agent ]] &&
+  factory/bin/gate "$id" >/dev/null && J advance "$id" review >/dev/null || return 1
+  printf '\nD1: no\n' >> .scratch/f/issues/01-t.md
+  review "$id" 1 code PASS
+  J advance "$id" approve >/dev/null &&
+  check "an explicit no stays a no in accepted.md" "$(cat "$jd/accepted.md")" 'answered D1: no for R1: The flag defaults to off.'
+}
+
 t_gh_no_pr_ci_skips_grace() {
   new_gh_repo ghnoprci; gh_issue 1 One; set_config ci_start_grace_seconds 30
   local id; id=$(gh_to_merging 1) || return 1
@@ -4079,7 +4632,7 @@ t_findings_verdict_fits_severity() {
   check "nits pass" "$(J advance "$id" approve 2>&1)" "$id: approve"
 }
 
-t_earlier_nit_can_stay_open() {
+t_earlier_nit_is_not_owed() {
   new_repo earlier-nit; ticket 01 One; commit_all
   local id; id=$(to_build 01 medium ui) || return 1
   build_commit "$id" y.txt y && to_review "$id" || return 1
@@ -4088,6 +4641,8 @@ t_earlier_nit_can_stay_open() {
   J advance "$id" build >/dev/null && build_commit "$id" y.txt y2 && to_review "$id" || return 1
   rv "$id" 2 code PASS "F1 still open: current name is clear" "None."
   review "$id" 2 ux PASS; review "$id" 2 ui PASS
+  check "an unowed nit cannot stay open" "$(J advance "$id" approve 2>&1)" "marks F1 still open, but the builder did not owe" || return 1
+  rv "$id" 2 code PASS "" "None."
   J advance "$id" approve && [[ $(field "$id" "d['stage']") == approve ]]
 }
 
@@ -4148,6 +4703,8 @@ t_dispute_goes_to_a_human() {
   check "after the human decided, nothing is owed" "$(regate "$id" && field "$id" "d['stage']")" "review" || return 1
   J start "$id" reviewer-code >/dev/null
   check "the reviewer gets no earlier findings" "[$(tail -1 "$SPECS" | grep -c 'Earlier findings to answer')]" "[0]" || return 1
+  rv "$id" 3 code CHANGES "F1 still open: the API is public" "None."
+  check "human feedback prevents reopening the finding" "$(J advance "$id" build 2>&1)" "marks F1 still open, but the builder did not owe" || return 1
   rv "$id" 3 code PASS "" "None."
   check "and the job goes on" "$(J advance "$id" approve 2>&1)" "$id: approve"
 }
@@ -4454,6 +5011,33 @@ EOF
   check "PASS for the old commit cannot reuse FAIL for the new commit" "$out" "replaced while reading False" &&
   check "no checks.md" "$out" "missing False" &&
   check "a script that tells round from merge" "$out" "reads FACTORY_GATE False"
+}
+
+t_builder_checks_use_job_base() {
+  new_gh_repo builder-base; gh_issue 1 One
+  local id wt base fork
+  printf '\nprintf "%%s:%%s\\n" "$PWD" "${FACTORY_BASE_REF-unset}" >> "$BASE_LOG"\n' >> factory/checks.sh
+  export BASE_LOG="$PWD/../base.log"
+  unset FACTORY_BASE_REF FACTORY_JOB FACTORY_ROLE
+  id=$(J create 1) || return 1
+  intake "$id" low none
+  sed -i 's/SPLIT: no/SPLIT: yes/; s/SIZE: small/SIZE: large/' "factory/jobs/$id/intake.md"
+  factory/bin/route "$id" >/dev/null && J advance "$id" spec >/dev/null || return 1
+  printf '# One\n\n## Slices\n### Slice 1: A\n**Owns:** a/\n**Needs:** none\n\n### Slice 2: B\n**Owns:** b/\n**Needs:** 1\n' > "factory/jobs/$id/spec.md"
+  J advance "$id" build >/dev/null && J slice-start "$id" 1 >/dev/null && J start "$id" builder-s1 >/dev/null || return 1
+  wt="$PWD/.worktrees/$id"
+  base=$(field "$id" "d['base_ref']")
+  fork=$(field "$id" "d['slices'][0]['fork']")
+  [[ "$base" == origin/master && "$fork" == "$(git -C "$wt-s1" rev-parse HEAD)" ]] || return 1
+  local root=$PWD transcript="$PWD/../base-transcript.jsonl"
+  printf '{"message":{"content":"Job: %s."}}\n' "$id" > "$transcript"
+  printf '{"agent_transcript_path":"%s"}\n' "$transcript" | factory/bin/gate --hook || return 1
+  printf '{"message":{"content":"Job: %s. Branch: factory/%s-s1. Base: %s."}}\n' "$id" "$id" "$base" > "$transcript"
+  printf '{"agent_transcript_path":"%s"}\n' "$transcript" | factory/bin/gate --hook || return 1
+  (cd "$wt-s1" && FACTORY_JOB="$id" "$root/factory/bin/heavy" bash "$root/factory/checks.sh" &&
+    FACTORY_JOB="$id" FACTORY_BASE_REF=explicit FACTORY_HEAVY_SLOT=nested "$root/factory/bin/heavy" bash "$root/factory/checks.sh" &&
+    "$root/factory/bin/heavy" bash "$root/factory/checks.sh") || return 1
+  diff -u <(printf '%s\n' "$wt:$base" "$wt-s1:$fork" "$wt-s1:$fork" "$wt-s1:explicit" "$wt-s1:unset") "$BASE_LOG"
 }
 
 t_readers_share_jobfiles() {  # job, gate (and --hook), route and report read job.json through jobfiles.py
@@ -4867,6 +5451,8 @@ t_lifecycle_merge_gate_failure_does_not_get_extra_round() {
   printf 'APPROVE\n\n## Why\nok\n' > "factory/jobs/$id/decision.md"
   echo fail > FAIL && git add FAIL && git commit -qm "master breaks gate" || return 1
   check "failing merge gate escalates" "$(J merge "$id")" "needs-human: The gate failed" &&
+  check "the failed merge gate exit is still recorded" \
+    "$(field "$id" "[r['exit_code'] for h in d['history'] for r in h.get('runs', []) if r['command'] == 'merge gate']")" "[1]" &&
   check "no extra round" "$(field "$id" "d['stage'], d['round'], d['round_limit']")" "('needs-human', 1, 1)"
 }
 
@@ -5040,7 +5626,9 @@ t_report_claims_and_missing_inputs() {
   cat >> "factory/jobs/$id/build.md" <<'MD'
 
 ## Changes
-- `alpha.py`: Add alpha.
+- `alpha.py`: Set `DATABASE_URL` and inspect `$DATABASE_URL`.
+- DATABASE_URL: Set the database URL.
+- $DATABASE_URL: Read the database URL.
 - `tests/test_alpha.py`: Test alpha.
 - `ghost.py`: Claimed change.
 
@@ -5066,6 +5654,7 @@ MD
   check "missing name is a contradiction even when file logged" "$first" 'test_alpha.py::test_typo`. **Contradiction.** file exists on branch, name missing from file, file changed, seen in the gate log' &&
   check "criterion without a reference" "$first" 'Criterion 5 has no `Test:` reference' &&
   check "claimed but unchanged" "$first" 'names `ghost.py`, which the diff does not touch' &&
+  [[ "$first" != *DATABASE_URL* ]] &&
   check "unnamed changed file" "$first" 'changes `beta.py` without an entry' &&
   check "changed test linked to matching source" "$first" '`alpha.py`: changed tests with a matching filename stem: `tests/test_alpha.py`' &&
   check "unlinked source" "$first" '`beta.py`: no test link found' &&
@@ -5132,10 +5721,50 @@ MD
   check "Playwright file pass supplies evidence" "$report" \
     '`e2e/tests/drafts.spec.ts::keeps a draft on reload`. file exists on branch, name found in file, file unchanged, seen in the gate log (file passed).' &&
   check "a bare filename does not establish a pass" "$report" \
-    "`e2e/tests/archive.spec.ts::shows archived drafts`. file exists on branch, name found in file, file unchanged, the gate log doesn't list test names for this file." &&
+    '`e2e/tests/archive.spec.ts::shows archived drafts`. file exists on branch, name found in file, file unchanged, file listed in the gate log (result unknown).' &&
   check "a logged name still supplies evidence" "$report" \
     '`e2e/tests/editor.spec.ts::shows the editor`. file exists on branch, name found in file, file unchanged, seen in the gate log.' &&
   check "a criterion alone does not link a source file" "$report" '`web/src/DraftPanel.tsx`: no test link found'
+}
+
+t_report_parameterized_failed_and_unreadable_evidence() {
+  new_repo report-test-references; ticket 01 One
+  mkdir -p web/src
+  printf "test.each(['en', 'de'])('opens in %%s', () => {})\n" > web/src/panels.test.ts
+  printf "it.each([{locale: 'de'}])('can edit in \$locale', () => {})\n" > web/src/editor.test.ts
+  printf "test('only in the source', () => {})\n" > web/src/unknown.test.ts
+  printf "test('has a failure', () => {})\n" > web/src/broken.test.ts
+  cat >> factory/checks.sh <<'SH'
+printf '%s\n' ' ✓ src/panels.test.ts (2 tests)' ' ✓ src/editor.test.ts (1 test)' \
+  ' FAIL  src/broken.test.ts > has a failure' 'Discovered src/unknown.test.ts'
+exit 1
+SH
+  commit_all
+  local id report
+  id=$(to_build 01 low none) && build_commit "$id" web/src/panels.ts 'export const panel = true' || return 1
+  ready "$id"
+  cat >> "factory/jobs/$id/build.md" <<'MD'
+
+## Changes
+- `web/src/panels.ts`
+
+## Acceptance criteria
+1. [x] Open the panel. Test `web/src/panels.test.ts::opens in en`
+   - Test web/src/editor.test.ts::can edit in de
+2. [x] Unknown evidence. Test: `web/src/unknown.test.ts::only in the source`
+3. [x] Failed file. Test: `web/src/broken.test.ts::has a failure`
+4. [x] Bad reference. Test: `unknown`
+MD
+  J advance "$id" gate >/dev/null || return 1
+  factory/bin/gate "$id" >/dev/null
+  [[ $? == 1 ]] || return 1
+  report=$(cat "factory/jobs/$id/round-1/report.md") || return 1
+  check "both rendered templates match their source and package-relative passes" "$report" 'REPORT: 0 contradictions' &&
+  check "reference without a colon" "$report" 'Criterion 1, `web/src/panels.test.ts::opens in en`. file exists on branch, name found in file, file unchanged, seen in the gate log (file passed).' &&
+  check "nested bare reference" "$report" 'Criterion 1, `web/src/editor.test.ts::can edit in de`. file exists on branch, name found in file, file unchanged, seen in the gate log (file passed).' &&
+  check "a missing result remains unknown" "$report" "file listed in the gate log (result unknown)" &&
+  check "a failed file is reported separately" "$report" 'file failed in the gate log (case result unknown)' &&
+  check "the malformed reference is a warning" "$report" 'criterion 4 has an unreadable `Test` reference'
 }
 
 t_report_directory_changes_and_grouped_criteria() {
@@ -5229,7 +5858,8 @@ import json, sys
 from pathlib import Path
 args = sys.argv[1:]
 if args == ["affected", "--json", "--", "alpha.py"]:
-    print(json.dumps({"changedFiles": ["alpha.py"], "affectedTests": ["tests/integration.py"],
+    print(json.dumps({"changedFiles": ["alpha.py"],
+                      "affectedTests": ["tests/integration.py"] + [f"tests/test_{i:02}.py" for i in range(12)],
                       "totalDependentsTraversed": 1}))
 elif args == ["affected", "--json", "--", "beta.py"]:
     print("broken JSON")
@@ -5261,6 +5891,8 @@ PY
   check "changed symbol and caller" "$got" '`alpha` at line 4. Callers: `caller_00 (entry.py:1)`' &&
   check "caller cap" "$got" '`caller_04 (entry.py:5)`, and 18 more' &&
   check "affected test" "$got" '`alpha.py`: CodeGraph affected tests: `tests/integration.py`' &&
+  check "affected tests are capped" "$got" '`tests/test_08.py`, and 3 more' &&
+  [[ "$got" != *'tests/test_09.py'* ]] &&
   check "CodeGraph failures do not fail gate" "$got" 'CodeGraph: affected tests unavailable for `beta.py`.' &&
   check "second CodeGraph failure recorded" "$got" 'CodeGraph: symbol map unavailable for `beta.py`.' &&
   check "coverage only counts changed lines" "$got" '`alpha.py`: 1/4 changed lines covered (25.0%). Changed lines without a recorded hit: 6-7, 9.' &&

@@ -4,6 +4,8 @@
 Usage:
   gate <job-id>            write round-N/checks.md; exit 0 on PASS, 1 on FAIL (job in stage gate)
                            exit 3 when a base conflict skips the checks
+  gate <job-id> --background
+                           launch the round gate and report its log and status paths
   gate <job-id> --merge    same, as round-N/merge-checks.md (job merge runs it)
   gate --hook              builder SubagentStop hook: run the checks once, exit 2 on failure
 
@@ -33,14 +35,15 @@ ran, and checks.sh doesn't read FACTORY_GATE (a repo that runs less in a round
 always gets the full merge run).
 """
 
+import fcntl
 import hashlib
 import fnmatch
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -173,14 +176,14 @@ def commit_format(job, worktree, base_ref):
     return "\n".join(out)
 
 
-def run_checks(job, base_ref=None, mode="full"):
+def run_checks(job, base_ref=None, mode="full", *, worktree=None):
     """Run checks.sh in a shared slot with its round, merge or full settings."""
     env = dict(os.environ, FACTORY_GATE=mode)
     wait_fd = env.pop("FACTORY_GATE_WAIT_FD", None)
-    if base_ref:
+    if base_ref and (mode != "full" or "FACTORY_BASE_REF" not in env):
         env["FACTORY_BASE_REF"] = base_ref
     role = "builder" if mode == "full" else "gate"
-    result = heavy.run(REPO, CONFIG, ["bash", str(CHECKS)], cwd=job["worktree"],
+    result = heavy.run(REPO, CONFIG, ["bash", str(CHECKS)], cwd=worktree or job["worktree"],
                        env=env, job=job["id"], role=role, prefix="gate", capture=True)
     if mode == "merge" and wait_fd is not None:
         with os.fdopen(int(wait_fd), "w") as wait:
@@ -270,7 +273,8 @@ def coverage_snapshot(worktree, lcov):
         return None, None, "LCOV: could not inspect coverage file."
 
 
-def gate(job_id, merge):
+def validate_round(job, merge):
+    job_id = job["id"]
     job = jobfiles.load_job(FACTORY / "jobs", job_id)
     worktree = job["worktree"]
     if job["round"] < 1:
@@ -280,13 +284,42 @@ def gate(job_id, merge):
     if not merge and job["stage"] != "gate":
         die(f"{job_id} is in {job['stage']}, not gate: the round gate runs after "
             f"`factory/bin/job advance {job_id} gate`; `job next {job_id}` says what to do now")
+
+
+def gate(job_id, merge, *, expected_round=None):
+    job = jobfiles.load_job(FACTORY / "jobs", job_id)
+    validate_round(job, merge)
+    if expected_round is not None and job["round"] != expected_round:
+        die(f"{job_id} moved on from gate round {expected_round}")
+    if merge and "FACTORY_GATE_WAIT_FD" in os.environ:
+        return run_gate(job, merge)  # job merge holds the job lock and records this child
+    command = [str(FACTORY / "bin" / "job"), "_gate-run-history", job_id,
+               "merge gate" if merge else "gate", f"{os.getpid()}-{time.time_ns()}"]
+    subprocess.run(command, cwd=REPO, check=True)
+    exit_code = 1
+    try:
+        run_gate(job, merge)
+        exit_code = 0
+    except SystemExit as result:
+        exit_code = result.code
+        raise
+    except KeyboardInterrupt:
+        exit_code = 130
+        raise
+    finally:
+        subprocess.run([*command, str(exit_code)], cwd=REPO, check=True)
+
+
+def run_gate(job, merge):
+    job_id, worktree = job["id"], job["worktree"]
+    round_dir = FACTORY / "jobs" / job_id / f"round-{job['round']}"
     if not merge:
-        # The job command holds the state lock only during preflight. Checks
-        # can wait for a heavy slot or record their wait without that lock.
+        # Snapshot build.md during the locked preflight so the checks can run
+        # without the job lock even if a rewind later opens another round.
         preflight = subprocess.run([str(FACTORY / "bin" / "job"), "_gate-preflight", job_id, str(job["round"])])
         if preflight.returncode:
             sys.exit(3 if preflight.returncode == 3 else 2)
-    round_dir = FACTORY / "jobs" / job_id / f"round-{job['round']}"
+        (round_dir / "checks.md").unlink(missing_ok=True)
     # Local trackers have no remote: the job records which base ref it forked from.
     base_ref = job.get("base_ref", f"origin/{CONFIG['base_branch']}")
     stripped = strip_trailers(worktree, base_ref, job["branch"], bool(job.get("pr")))
@@ -318,9 +351,6 @@ def gate(job_id, merge):
     name = "merge-checks" if merge else "checks"
     (round_dir / f"{name}.log").write_text(log)
     if not merge:
-        build = round_dir.parent / "build.md"
-        if build.is_file():
-            shutil.copyfile(build, round_dir / build.name)
         try:
             report_job.write(worktree, base_ref, round_dir, verdict, lcov_before, lcov_after)
         except Exception as error:  # a report never changes the gate's verdict
@@ -370,7 +400,10 @@ def hook():
     prompt = content if isinstance(content, str) else " ".join(b.get("text", "") for b in content)
     job_id = prompt.split("Job: ", 1)[1].split(".", 1)[0]
     job = jobfiles.load_job(FACTORY / "jobs", job_id)
-    result = run_checks(job)
+    branch = re.search(r"\. Branch: (\S+)\. Base: ", prompt)
+    worktree, base_ref = jobfiles.builder_check_context(
+        job, branch=branch[1] if branch else None, cwd=Path.cwd())
+    result = run_checks(job, base_ref, worktree=worktree)
     code, log = result.returncode, strip_ansi(result.stdout or "")
     if code != 0:
         tail = "\n".join(log.rstrip().splitlines()[-40:])
@@ -380,13 +413,55 @@ def hook():
         sys.exit(2)
 
 
+def run_round_gate(job_id, background=False):
+    job = jobfiles.load_job(FACTORY / "jobs", job_id)
+    validate_round(job, merge=False)
+    n = job["round"]
+    rd = FACTORY / "jobs" / job_id / f"round-{n}"
+    with (rd / jobfiles.ROUND_GATE_LOCK).open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            die(f"{job_id}: round {n} gate is already running")
+        if not background:
+            return gate(job_id, merge=False, expected_round=n)
+        log_path, status = rd / "gate-run.log", rd / "gate-run.json"
+        status.unlink(missing_ok=True)
+        with log_path.open("w") as log:
+            child = subprocess.Popen([sys.executable, __file__, "_gate-run", job_id, str(n)],
+                                     cwd=REPO, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                                     start_new_session=True, pass_fds=(lock.fileno(),))
+        print(f"{job_id}: started round {n} gate (pid {child.pid}). "
+              f"Log: {log_path.relative_to(REPO)}. Result: {status.relative_to(REPO)}")
+
+
+def finish_background_gate(job_id, n):
+    rd = FACTORY / "jobs" / job_id / f"round-{n}"
+    exit_code = 2
+    try:
+        gate(job_id, merge=False, expected_round=n)
+    except SystemExit as result:
+        exit_code = result.code
+    finally:
+        sys.stdout.flush()
+        sys.stderr.flush()
+        status = rd / "gate-run.tmp"
+        status.write_text(json.dumps({"pid": os.getpid(), "exit_code": exit_code}) + "\n")
+        status.replace(rd / "gate-run.json")
+    sys.exit(exit_code)
+
+
 def main(argv):
     if argv == ["--hook"]:
         hook()
     elif len(argv) == 1 and not argv[0].startswith("-"):
-        gate(argv[0], merge=False)
+        run_round_gate(argv[0])
     elif len(argv) == 2 and argv[1] == "--merge":
         gate(argv[0], merge=True)
+    elif len(argv) == 2 and argv[1] == "--background":
+        run_round_gate(argv[0], background=True)
+    elif len(argv) == 3 and argv[0] == "_gate-run":
+        finish_background_gate(argv[1], int(argv[2]))
     else:
         die(__doc__.strip())
 

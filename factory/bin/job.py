@@ -81,7 +81,7 @@ Usage:
                                  or died), that one becomes <role>'s dispatch and `job next` waits on it
   job worker <job> <role>        the agent, model and Orca worktree to start <role> with
   job dispatch <job> <role> [<id>]  record (or print) the Orca dispatch id of <role>'s worker
-  job sync <job>                 refresh reviews, gate and cost from the job's files
+  job sync <job>                 refresh reviews, gate and cost from the job's files, or skip a busy job
   job summary [<job>...]         table of jobs: issue, stage, PR, cost, time
 
 <job> is a job id (004-dark-mode) or an issue: a GitHub number (12), or a
@@ -91,7 +91,8 @@ local ticket (<feature>/<NN>, or its path .scratch/<feature>/issues/NN-slug.md).
 A command holds each job it touches until it exits; `job merge` holds its job for
 the whole merge gate. `job next`, `queue`, `summary`, `worker` and `tracker`
 don't wait for that: after 2 s they show the job as "merge in progress since
-HH:MM (pid N)" and go on. Any other command on that job says so, then waits.
+HH:MM (pid N)" and go on. Sync skips the write after the same wait. Any other
+command on that job says so, then waits.
 
 While another live Claude Code session holds the claim, this session is a
 stand-in: `job create` and a new `job queue` selection refuse; everything that
@@ -105,6 +106,7 @@ runs while its issue is `ready-for-agent`, waits as `needs-info` or
 import contextlib
 import fcntl
 import fnmatch
+import hashlib
 import json
 import os
 import re
@@ -668,12 +670,13 @@ def job_dir(job_id):
 # read-only commands (next, queue, summary, worker, tracker, dispatch without an
 # id) don't wait for it: after LOCK_WAIT_SECONDS they read the job without the
 # lock, report "merge in progress since HH:MM (pid N)", and never save it. The
-# other commands say whom they wait for, then wait.
+# `sync` also stops waiting at the deadline and skips its write. Other
+# commands say whom they wait for, then wait.
 
 _locks = {}
 _busy = {}  # job id -> the lock holder, for jobs this process read without the lock
 COMMAND = "job"  # this process's command, for the lock file (main sets it)
-NO_WAIT = False  # main sets it for read-only commands
+NO_WAIT = False  # main sets it for read-only commands and sync
 LOCK_WAIT_SECONDS = 2
 
 
@@ -700,8 +703,8 @@ def busy(job):
 
 def take_lock(job_id):
     """Hold <job>'s lock until this process exits. Tries for LOCK_WAIT_SECONDS;
-    then a read-only command gives up (False), any other says whom it waits for
-    and waits."""
+    then a nonblocking command gives up (False). Other commands name the
+    lock holder and wait."""
     f = open(job_dir(job_id) / ".lock", "a+")
     deadline = time.monotonic() + LOCK_WAIT_SECONDS
     while True:
@@ -757,6 +760,49 @@ def add_heavy_wait(job, role, seconds, blocker=None, pool="heavy"):
         save(job)
 
 
+def record_transition(job, reason, **details):
+    job.setdefault("history", []).append({"stage": job["stage"], "round": job["round"],
+                                          "at": now(), "t": time.time(),
+                                          "reason": reason.partition("\n")[0], **details})
+
+
+def record_run(job, command, run_id, exit_code=None):
+    """Keep process timings on the stage where they began, even if it moved on."""
+    history = job["history"]
+    if exit_code is None:
+        history[-1].setdefault("runs", []).append({"command": command, "id": run_id, "started": now()})
+    else:
+        run_info = next((item for entry in reversed(history) for item in entry.get("runs", ())
+                         if item["id"] == run_id and item["command"] == command), None)
+        if run_info is None:
+            return
+        run_info.update(ended=now(), exit_code=exit_code)
+    save(job)
+
+
+@contextlib.contextmanager
+def history_run(job, command):
+    run_id = f"{os.getpid()}-{time.time_ns()}"
+    record_run(job, command, run_id)
+    result = {"exit_code": 0}
+    try:
+        yield result
+    except SystemExit as error:
+        result["exit_code"] = error.code if isinstance(error.code, int) else int(error.code is not None)
+        raise
+    except KeyboardInterrupt:
+        result["exit_code"] = 130
+        raise
+    except Exception:
+        result["exit_code"] = 1
+        raise
+    finally:
+        # Merge can save a freshly loaded job when it starts a retro worker.
+        latest = jobfiles.load_job(JOBS, job["id"])
+        record_run(latest, command, run_id, result["exit_code"])
+        job["history"] = latest["history"]
+
+
 def all_jobs():
     if not JOBS.exists():
         return []
@@ -780,10 +826,16 @@ def require_slot(job_id):
     require(problem is None, problem)
 
 
-def resolve(arg):
+def resolve(arg, *, lock_others=True):
     if (job_dir(arg) / "job.json").exists():
         return load(arg)
     key = issue_key(arg)
+    if not lock_others:
+        for path in sorted(JOBS.glob("*/job.json")):
+            snapshot, _ = jobfiles.job_snapshot(path)
+            if snapshot and snapshot.get("issue") == key:
+                return load(path.parent.name)
+        die(f"no job for issue {key}")
     matches = [j for j in all_jobs() if j["issue"] == key]
     if not matches:
         die(f"no job for issue {key}")
@@ -873,6 +925,8 @@ def write_issue_md(job, issue=None):
         job["issue_seen"] = max([c["createdAt"] for c in issue["comments"]], default=job.get("started") or "")
         job["issue_checked_at"] = time.time()
         job.pop("new_comments", None)
+    if job.get("deviation_questions"):
+        record_deviation_answers(job, issue)
     return issue
 
 
@@ -911,6 +965,8 @@ def check_comments(job, within=COMMENT_CHECK_SECONDS):
     if time.time() - job.get("issue_checked_at", 0) < within:
         return False
     issue = fetch_issue(job["issue"])
+    if job.get("deviation_questions"):
+        record_deviation_answers(job, issue)
     job["issue_checked_at"] = time.time()
     new = [{"id": c.get("id"), "author": c["author"]["login"], "createdAt": c["createdAt"],
             "line": first_text_line(c["body"])} for c in unseen_comments(job, issue)]
@@ -1063,9 +1119,48 @@ def require(cond, msg):
         raise Refused(msg)
 
 
+def archive_build(job, *, refresh=False):
+    """Keep the live report for the builder and snapshot it for this round."""
+    rd = round_dir(job)
+    target = rd / "build.md"
+    if target.exists() and not refresh:
+        return
+    started = next((entry_time(h) for h in job.get("history", ())
+                    if h["round"] == job["round"] and h["stage"] == "build"), None)
+    path = rd.parent / target.name
+    # A new round can end before a builder replaces the live report.
+    if started is None or not path.is_file() or path.stat().st_mtime < started:
+        return
+    tmp = target.with_suffix(".tmp")
+    shutil.copyfile(path, tmp)
+    tmp.replace(target)
+
+
+def archive_decision(job):
+    """Keep the live decision available and preserve each version before replacement."""
+    path = job_dir(job["id"]) / "decision.md"
+    if job["round"] < 1 or not path.is_file():
+        return
+    modified = path.stat().st_mtime_ns
+    if job.get("archived_decision_mtime") == modified:
+        return
+    rd = round_dir(job)
+    target = rd / "decision.md"
+    number = 1
+    while target.exists() and target.stat().st_mtime_ns != modified:
+        number += 1
+        target = rd / f"decision-{number}.md"
+    if not target.exists():
+        tmp = target.with_suffix(".tmp")
+        shutil.copy2(path, tmp)
+        tmp.replace(target)
+    job["archived_decision_mtime"] = modified
+
+
 def escalate(job, why, conflict=False):
     """Write decision.md for an escalation the approver didn't make."""
     path = job_dir(job["id"]) / "decision.md"
+    archive_decision(job)
     if conflict:
         job["merge_conflict_blocked"] = True
         if first_line(path) == "APPROVE" and job.get("approved"):
@@ -1150,22 +1245,26 @@ def classify_checks(checks, head):
     pending, passed, skipped, head, runs, ended}, verdict PASS | FAIL | PENDING |
     NONE; runs maps a failing check to its GitHub Actions run id (from
     detailsUrl; an external status has none), ended each check to its
-    completedAt. A skipped check is no failure: it is listed, not counted."""
+    completedAt, and pending_runs holds the Actions runs with pending checks.
+    A skipped check is no failure: it is listed, not counted."""
     rows, failing, pending, passed, skipped, runs, ended = [], [], [], [], [], {}, {}
+    pending_runs = set()
     for c in checks:
         name = c.get("name") or c.get("context") or "?"
         state = (c.get("conclusion") or c.get("state") or c.get("status") or "").upper()
         if c.get("status") and c["status"].upper() != "COMPLETED":
             state = "PENDING"
         url = ""
+        actions_run = re.search(r"/actions/runs/(\d+)", c.get("detailsUrl") or "")
         if state in FAILED_STATES:
             failing.append(name)
             url = c.get("detailsUrl") or c.get("targetUrl") or ""
-            m = re.search(r"/actions/runs/(\d+)", c.get("detailsUrl") or "")
-            if m:
-                runs[name] = m.group(1)
+            if actions_run:
+                runs[name] = actions_run[1]
         elif state in PENDING_STATES:
             pending.append(name)
+            if actions_run:
+                pending_runs.add(actions_run[1])
         elif state == "SKIPPED":
             skipped.append(name)
         else:
@@ -1174,7 +1273,7 @@ def classify_checks(checks, head):
         rows.append(f"- {name}: {state.lower() or 'pending'}" + (f" ({url})" if url else ""))
     verdict = "FAIL" if failing else "PENDING" if pending else "PASS" if rows else "NONE"
     return {"verdict": verdict, "rows": rows, "failing": failing, "pending": pending, "passed": passed,
-            "skipped": skipped, "head": head, "runs": runs, "ended": ended}
+            "skipped": skipped, "head": head, "runs": runs, "ended": ended, "pending_runs": pending_runs}
 
 
 def ci_checks(job, timeout=None):
@@ -1224,8 +1323,13 @@ def ci_poll_seconds():
     return float(os.environ.get("FACTORY_CI_POLL_SECONDS") or CONFIG.get("ci_poll_seconds", 20))
 
 
-def wait_for_ci(job, head, rerun=None, checks=None, grace=None, max_wait=None):
-    """Poll the PR's checks for the pushed `head` until none is pending. Returns
+def failed_actions_runs(ci):
+    return set(ci["runs"].values())
+
+
+def wait_for_ci(job, head, rerun=None, checks=None, grace=None, max_wait=None, *,
+                wait_minutes=None, wait_for_failed_runs=False):
+    """Poll the PR's checks for the pushed `head` until they settle. Returns
     {verdict, rows, failing, pending, passed, waited}: verdict PASS, FAIL, NONE (no
     check showed up within `ci_start_grace_seconds`: a repo without CI) or TIMEOUT
     (still pending after `ci_wait_minutes`). Results for another head count as
@@ -1233,10 +1337,12 @@ def wait_for_ci(job, head, rerun=None, checks=None, grace=None, max_wait=None):
     record), a missing rerun check stays pending until the wait limit. An old
     failure is given up to the grace period to restart. `checks` (default: the
     PR's, ci_checks) is what is asked each time; `grace` overrides ci_start_grace_seconds.
-    `max_wait` caps the poll window for the builder handoff."""
+    `wait_minutes` overrides ci_wait_minutes, and `max_wait` caps the poll window
+    for the builder handoff. A caller about to rerun an Actions run can wait for
+    its pending jobs before handling FAIL."""
     rerun_failures = rerun["failed"] if rerun else {}
     grace = float(CONFIG.get("ci_start_grace_seconds", 180) if grace is None else grace)
-    limit = float(CONFIG.get("ci_wait_minutes", 30)) * 60
+    limit = float(CONFIG.get("ci_wait_minutes", 30) if wait_minutes is None else wait_minutes) * 60
     if max_wait is not None:
         limit = min(limit, max_wait)
     start = time.monotonic()
@@ -1255,7 +1361,8 @@ def wait_for_ci(job, head, rerun=None, checks=None, grace=None, max_wait=None):
             ci["pending"].extend(missing)
             ci["rows"].extend(f"- {n}: pending" for n in missing)
         old = any(rerun_failures.get(n) and ci["ended"][n] == rerun_failures[n] for n in ci["failing"])
-        if ci["verdict"] in {"PASS", "FAIL"} and not (old and waited < min(grace, limit)):
+        run_pending = wait_for_failed_runs and bool(ci["pending_runs"] & failed_actions_runs(ci))
+        if ci["verdict"] in {"PASS", "FAIL"} and not run_pending and not (old and waited < min(grace, limit)):
             return dict(ci, waited=waited)
         if ci["verdict"] == "NONE" and waited >= grace:
             return dict(ci, waited=waited)
@@ -1271,15 +1378,24 @@ def rerun_failed(job, ci):
     {check: completedAt}}) for wait_for_ci, or None when nothing was rerun: the
     commit had its rerun, or no failing check has an Actions run (an external
     status), or every rerun call failed."""
-    reruns = job.setdefault("ci_reruns", {})
-    runs = sorted({ci["runs"][n] for n in ci["failing"] if n in ci["runs"]})
-    if ci["head"] in reruns or not runs:
+    reruns = job.get("ci_reruns") or {}
+    if (reruns.get(ci["head"]) or {}).get("runs"):
         return None
-    done = [r for r in runs if run(["gh", "run", "rerun", r, "--failed"], check=False).returncode == 0]
-    reruns[ci["head"]] = {"at": now(), "runs": done,
-                          "failed": {n: ci["ended"].get(n, "") for n in ci["failing"] if ci["runs"].get(n) in done}}
+    done = []
+    for run_id in sorted(failed_actions_runs(ci)):
+        result = run(["gh", "run", "rerun", run_id, "--failed"], check=False)
+        if result.returncode == 0:
+            done.append(run_id)
+        else:
+            print(f"{job['id']}: couldn't rerun Actions run {run_id}: {(result.stderr or result.stdout).strip()}",
+                  file=sys.stderr)
+    if not done:
+        return None
+    record = {"at": now(), "runs": done,
+              "failed": {n: ci["ended"].get(n, "") for n in ci["failing"] if ci["runs"].get(n) in done}}
+    job.setdefault("ci_reruns", {})[ci["head"]] = record
     save(job)
-    return reruns[ci["head"]] if done else None
+    return record
 
 
 def passed_on_rerun(job, ci):
@@ -1292,18 +1408,26 @@ def approve_ci_rerun(job):
     """Read the checks at approval, giving a failing Actions run one retry.
     Like merge_ci, release the job's lock while waiting for the rerun."""
     ci = ci_checks(job)
-    if ci["verdict"] != "FAIL" or ci["head"] != job.get("review_head"):
+    head = ci["head"]
+    runs = failed_actions_runs(ci)
+    previous = (job.get("ci_reruns") or {}).get(head) or {}
+    if ci["verdict"] != "FAIL" or head != job.get("review_head") or not runs or previous.get("runs"):
         return ci
-    rerun = rerun_failed(job, ci)
-    if not rerun:
-        return ci
-    print(f"{job['id']}: CI failed on PR #{job['pr']} ({', '.join(ci['failing'])}); rerunning once and "
-          f"waiting, up to {CONFIG.get('ci_wait_minutes', 30)} min", flush=True)
     job["ci_wait"] = {"pid": os.getpid(), "start": proc_start(os.getpid()), "since": now(),
-                      "head": ci["head"], "command": "advance"}
+                      "head": head, "command": "advance"}
     save(job)
-    with unlocked(job):  # `job queue`, `job next` and the other jobs go on meanwhile
-        ci = wait_for_ci(job, ci["head"], rerun)
+    if ci["pending_runs"] & runs:
+        print(f"{job['id']}: waiting for the failed Actions run on PR #{job['pr']} to finish before rerunning",
+              flush=True)
+        with unlocked(job):
+            ci = wait_for_ci(job, head, wait_for_failed_runs=True)
+    if ci["verdict"] == "FAIL" and job["stage"] == "review" and ci["head"] == job.get("review_head") == head:
+        rerun = rerun_failed(job, ci)
+        if rerun:
+            print(f"{job['id']}: CI failed on PR #{job['pr']} ({', '.join(ci['failing'])}); rerunning once and "
+                  f"waiting, up to {CONFIG.get('ci_wait_minutes', 30)} min", flush=True)
+            with unlocked(job):
+                ci = wait_for_ci(job, head, rerun)
     job.pop("ci_wait", None)
     save(job)
     return ci
@@ -1338,7 +1462,7 @@ def record_ci(job, head, ci):
                      "changes no workflow; the factory didn't wait ci_start_grace_seconds."
                      if ci.get("no_ci") else
                      "No check reported within ci_start_grace_seconds: the repo has no CI for this PR."),
-            "TIMEOUT": f"Checks still pending after ci_wait_minutes: {', '.join(ci['pending'])}.",
+            "TIMEOUT": f"Checks still pending after merge_ci_wait_minutes: {', '.join(ci['pending'])}.",
             "FAIL": f"Failing: {', '.join(ci['failing'])}.", "PASS": "Every check passed."}[ci["verdict"]]
     flaky = passed_on_rerun(job, dict(ci, head=head))
     note += f"\n- Passed on rerun: {', '.join(flaky)}." if flaky else ""
@@ -1538,6 +1662,10 @@ def review_problem(lens, path, verdict, job=None):
         return (f"its `## Earlier findings` doesn't say what became of {', '.join(unanswered)} from "
                 f"round-{n}/review-{lens}.md: one line each, `F<n> resolved`, `F<n> still open: <why>` "
                 f"or `F<n> withdrawn: <why>`")
+    stale = [i for i, (status, _) in earlier.items() if status == "still open" and i not in owed]
+    if stale:
+        return (f"it marks {', '.join(stale)} still open, but the builder did not owe those findings "
+                "this round. Use a new finding ID for a current problem")
     still = open_findings(job, lens, job["round"], path)
     if verdict == "CHANGES" and not still:
         return ("it says CHANGES but no finding is a blocker or a should: write each finding as "
@@ -1741,18 +1869,19 @@ def set_builder(job, builder, why):
 def maybe_fall_back(job, changes):
     """Codex builds by default. UI trouble hands the job to the fallback builder,
     but only after the builder had `builder.ui_fixes_before_fallback` rounds
-    (default 2) to fix the UI reviewers' findings itself, or when the next
-    round is the last one the job has: the fallback gets that one."""
+    (default 2) to fix the UI reviewers' findings itself. The fallback can
+    take the last allowed round after at least one such opportunity."""
     cfg = CONFIG["builder"]
     triggers = [r for r in changes if r in cfg["fallback_on_changes_from"]]
     if not triggers or job["agents"]["builder"] == cfg["fallback"] or job.get("builder_pinned"):
         return
-    job["ui_changes"] = job.get("ui_changes", 0) + 1
+    fixes = job.get("ui_changes", 0)
+    job["ui_changes"] = fixes + 1
     allowed = cfg.get("ui_fixes_before_fallback", 2)
-    last = lifecycle.rounds_left(job) == 1
-    if job["ui_changes"] > allowed or last:
+    last = fixes > 0 and lifecycle.rounds_left(job) == 1
+    if fixes >= allowed or last:
         why = f"CHANGES from {', '.join(triggers)} in round {job['round']}"
-        why += (f" after {allowed} fix round(s)" if job["ui_changes"] > allowed
+        why += (f" after {allowed} fix round(s)" if fixes >= allowed
                 else ", and round " + str(job["round"] + 1) + " is the last one")
         set_builder(job, cfg["fallback"], why)
 
@@ -1906,6 +2035,8 @@ def grant_conflict_round(job):
 
 
 def next_round(job):
+    archive_build(job)
+    archive_decision(job)
     if GITHUB and job.get("pr") and job["round"] and not (round_dir(job) / "ci.md").exists():
         head = job.get("review_head") if job["stage"] in {"review", "approve", "merging"} else None
         head = head or git(job, "rev-parse", "HEAD", check=False).stdout.strip()
@@ -1923,7 +2054,7 @@ def remember_reviewed(job, ci_fix=False):
     job["carry"] = {"round": job["round"], "head": job["review_head"],
                     "passed": [r for r, v in job["reviews"].items() if v == "PASS"]}
     if ci_fix:
-        job["carry"]["ci_fix"] = True
+        job["carry"]["ci_fix"] = ci_fix
     seen = job.setdefault("reviewed_at", {})
     for lens in job["reviews"]:
         if lens not in (job.get("skipped_reviews") or {}):
@@ -1940,9 +2071,10 @@ def remember_reviewed(job, ci_fix=False):
 
 def change_id(job, head):
     """What `head` changes compared to the base: the patch-id of
-    `git diff <base>...<head>` without the lockfile_regenerate paths, or None."""
+    `git diff -U0 <base>...<head>` without the lockfile_regenerate paths, or None."""
     exclude = [f":(exclude){p}" for p in (CONFIG.get("lockfile_regenerate") or {})]
-    diff = git(job, "diff", "--no-color", "--no-ext-diff", f"{jref(job)}...{head}", "--", ".", *exclude, check=False)
+    diff = git(job, "diff", "--no-color", "--no-ext-diff", "--unified=0",
+               f"{jref(job)}...{head}", "--", ".", *exclude, check=False)
     if diff.returncode != 0 or not diff.stdout.strip():
         return None
     res = subprocess.run(["git", "patch-id", "--stable"], cwd=job["worktree"], input=diff.stdout,
@@ -1954,7 +2086,7 @@ def merge_only_from(job, head):
     """The reviewed round whose change `head` repeats, when every lens passed it:
     this round only merged the base. Ordinary feedback permits path-based carry only."""
     carry = job.get("carry")
-    if (job["round"] < 2 or not carry or carry.get("ci_fix") or carry.get("paths_only")
+    if (job["round"] < 2 or not carry or carry.get("ci_fix") is True or carry.get("paths_only")
             or not set(reviewers(job)) <= set(carry["passed"])):
         return None
     now_id = change_id(job, head)
@@ -1982,7 +2114,8 @@ def carry_approval(job):
     approver. Returns the round it came from, or None."""
     merge_only, approved = job.get("merge_only") or {}, job.get("approved") or {}
     k = merge_only.get("from") if merge_only.get("round") == job["round"] else None
-    if k is None or approved.get("round") != k or approved.get("head") != (job.get("carry") or {}).get("head"):
+    source_head = merge_only.get("head") or (job.get("carry") or {}).get("head")
+    if k is None or approved.get("round") != k or approved.get("head") != source_head:
         return None
     d = job_dir(job["id"])
     human = approved.get("by") == "human"
@@ -1999,6 +2132,7 @@ def carry_approval(job):
         body = old.replace("## Summary\n", f"## Summary\n{note}\n", 1)
     else:
         body = f"\n## Summary\n{note}\n{old}"
+    archive_decision(job)
     (d / "decision.md").write_text(f"APPROVE\n{body}")
     job["approve_carried"] = job["round"]
     return k
@@ -2070,7 +2204,12 @@ def observe_transition(job, target=None, *, reading=None, review_ci=None):
         except Refused as e:
             return facts(problem=str(e))
     if stage == "build":
+        if job.get("slice_finish_pending"):
+            return facts(problem="finish the slice handoff before the gate (see `job next`)")
         path = d / "build.md"
+        leftovers = round_dir(job) / "slice-leftovers.md"
+        if leftovers.is_file() and not newer_report(path, leftovers):
+            return facts(problem="whole-job builder must write build.md for the slice leftovers")
         status = first_line(path)
         if status == "STATUS: PARTIAL":
             used = (job.get("continues") or {}).get(str(job["round"]), 0)
@@ -2093,6 +2232,8 @@ def observe_transition(job, target=None, *, reading=None, review_ci=None):
             return facts(report=status, builder_answers=answers, pull_request=pr)
         return facts(report=status)
     if stage == "gate":
+        require(not jobfiles.round_gate_running(round_dir(job)),
+                f"{job['id']}: round gate is still running. See `job next {job['id']}`.")
         gate = jobfiles.checks(round_dir(job) / "checks.md")
         head = git(job, "rev-parse", "HEAD").stdout.strip() if gate["verdict"] in {"PASS", "FAIL"} else None
         return facts(gate=gate, head=head)
@@ -2137,12 +2278,12 @@ def transition_decision(job, target=None, *, review_ci=None):
 
 
 def close_merged(job):
+    archive_decision(job)
     rough = problems(job)
-    if (job_dir(job["id"]) / "intake.md").exists():
-        try:  # the scope held to the end: what intake left out becomes tickets now
-            create_follow_ups(job)
-        except Exception as e:
-            print(f"{job['id']}: couldn't file the follow-ups: {str(e).strip()[:200]}", file=sys.stderr)
+    try:
+        create_follow_ups(job, include_reviews=True)
+    except Exception as e:
+        print(f"{job['id']}: couldn't file the follow-ups: {str(e).strip()[:200]}", file=sys.stderr)
     waited = {"needs-human": "human", "paused": "human", "needs-info": "info"}.get(job["stage"])
     TICKETS.done(job["issue"], merge_summary(job, rough), waited=waited,
                  why=f"{job['title']} (factory job {job['id']})")
@@ -2287,6 +2428,10 @@ def record_build_gate(job, answers, pr):
         job["pr"], job["pr_url"] = pr["number"], pr["url"]
     if answers:
         job.setdefault("answers", {})[str(job["round"])] = answers
+    try:
+        ask_deviations_early(job)
+    except (Refused, OSError, ValueError) as error:
+        print(f"{job['id']}: couldn't post the spec deviations: {str(error).strip()[:200]}", file=sys.stderr)
 
 
 def escalate_build(job, status):
@@ -2310,7 +2455,7 @@ def open_review(job, head):
     job["reviews"] = {r: "pending" for r in reviewers(job)}
     job["review_head"] = head
     k = merge_only_from(job, head)
-    job["merge_only"] = {"round": job["round"], "from": k} if k else None
+    job["merge_only"] = {"round": job["round"], "from": k, "head": job["carry"]["head"]} if k else None
     job["skipped_reviews"] = carry_merge_only(job, k) if k else skip_unchanged_reviews(job)
     job["reviews"].update({r: "PASS" for r in job["skipped_reviews"]})
     job.setdefault("review_log", {})[str(job["round"])] = {
@@ -2347,17 +2492,35 @@ def publish_round_report(job):
         print(f"{job['id']}: couldn't publish round {job['round']} report to the PR", file=sys.stderr)
 
 
-def record_round_ci(job, head, ci=None):
+def record_round_ci(job, head, ci=None, *, n=None):
     ci = ci or ci_status(job, head)
-    path = round_dir(job) / "ci.md"
-    if ci and (not ci.startswith("CI: UNKNOWN\n") or not path.exists()):
-        path.write_text(ci)
+    path = round_dir(job, n) / "ci.md"
+    if not ci:
+        return
+    old = path.read_text() if path.exists() else None
+    if ci == old or (old is not None and ci.startswith("CI: UNKNOWN\n")):
+        return
+    if old and old.startswith("CI: FAIL\n"):
+        previous = path.with_name("ci.prev.md")
+        version = 1
+        while previous.exists() and previous.read_text() != old:
+            version += 1
+            previous = path.with_name(f"ci.prev-{version}.md")
+        if not previous.exists():
+            tmp = previous.with_suffix(".tmp")
+            tmp.write_text(old)
+            tmp.replace(previous)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(ci)
+    tmp.replace(path)
 
 
 def open_approval(job):
     note_pr_ci(job, first_line(round_dir(job) / "ci.md"))
     if GITHUB and job.get("human_asked"):
         write_issue_md(job)
+    else:
+        refresh_deviation_answers(job, snapshot=True)
     job.pop("approve_carried", None)
     carry_approval(job)
 
@@ -2424,7 +2587,7 @@ def apply_effects(job, decision):
     }
     for effect in decision.effects:
         if effect.name == "finish":
-            return finish_transition(job, decision.stage)
+            return finish_transition(job, decision.stage, decision.reason)
         effects[effect.name](job, *effect.args)
 
 
@@ -2463,12 +2626,15 @@ def cleanup_transition(job):
         cleanup_slice(job, s["n"], check=False)
 
 
-def finish_transition(job, stage):
+def finish_transition(job, stage, reason):
     old = job["stage"]
+    if stage == "needs-human" or stage in TERMINAL:
+        archive_build(job)
     after = hold_point(job, old, stage)
     if after:
         pause(job, after, stage)
         stage = "paused"
+        reason = f"paused after {after}: {reason}"
     elif stage == "build" and old in {"spec", "gate", "review", "approve", "needs-human", "merging"}:
         sync_with_base(job)  # a paused job syncs when it resumes
     if stage == "build" and old in {"spec", "paused"}:
@@ -2490,7 +2656,8 @@ def finish_transition(job, stage):
         check_comments(job, within=10)  # not again when this command just read the issue
     except Refused:
         pass  # neither does a comment check
-    job.setdefault("history", []).append({"stage": stage, "round": job["round"], "at": now(), "t": time.time()})
+    close_overlap_waits(job)
+    record_transition(job, reason)
     return job
 
 
@@ -2676,6 +2843,7 @@ def cmd_unsplit(job):
     set_slices(job, None)
     job.pop("slice_merge_order", None)
     append_acceptance(job, entry)
+    close_overlap_waits(job)
     save(job)
     step = f"advance {i} gate" if first_line(job_dir(i) / "build.md") == "STATUS: READY" else f"start {i} builder"
     print(f"{i}: split removed. Run `job {step}`")
@@ -2744,13 +2912,35 @@ def composite_build_md(job, status, blocked=()):
     (d / "build.md").write_text("\n".join(parts) + "\n")
 
 
+def slice_leftovers(job):
+    """Whole-job work named in completed slice reports."""
+    d = job_dir(job["id"])
+    leftovers = []
+    for s in job["slices"]:
+        name = f"slice-{s['n']}.md"
+        path = d / name
+        body = section(path, "Left for the whole-job round") if path.is_file() else None
+        items = [line for line in (body or "").splitlines()
+                 if re.sub(r"^\s*(?:[-*+] |\d+[.)] )", "", line).strip().lower() not in {"", "none", "none."}]
+        if items:
+            leftovers.append(f"### Slice {s['n']} ({name})\n\n" + "\n".join(items))
+    return "\n\n".join(leftovers)
+
+
 def finish_slices(job):
     """Every slice is done or blocked and none runs: hand the job on."""
+    job.pop("slice_finish_pending", None)
     blocked = [s for s in job["slices"] if s["state"] == "blocked"]
     if blocked:
         composite_build_md(job, "BLOCKED", blocked)
         save(advance(sync(job), "needs-human"))
         print(f"{job['id']}: needs-human: slices {', '.join(str(s['n']) for s in blocked)} are blocked")
+        return
+    if leftovers := slice_leftovers(job):
+        path = round_dir(job) / "slice-leftovers.md"
+        path.write_text("# Left for the whole-job round\n\n" + leftovers + "\n")
+        save(job)
+        print(f"{job['id']}: whole-job builder needed for slice leftovers; run `factory/bin/job next {job['id']}`")
         return
     composite_build_md(job, "READY")
     if GITHUB:
@@ -2767,6 +2957,10 @@ def cmd_slice_done(job, k):
     """A slice builder reported. Merge it, send it back, or park it; then say what's next."""
     require(job["stage"] == "build" and job.get("slices"), f"{job['id']} isn't building slices")
     s = slice_of(job, k)
+    if job.get("slice_finish_pending") == s["n"]:
+        if s["state"] == "done":
+            cleanup_slice(job, k)
+        return finish_slices(job)
     require(s["state"] == "running", f"slice {k} is {s['state']}, not running")
     d = job_dir(job["id"])
     status = first_line(d / f"slice-{k}.md")
@@ -2798,66 +2992,149 @@ def cmd_slice_done(job, k):
             git(job, "merge", "--abort", check=False)
             raise Refused(f"slice {k} conflicts with {job['branch']}. In its worktree, run "
                           f"`git merge {job['branch']}`, resolve, commit, and report again.")
-        remove_worktree(where, teardown=job_dir(job["id"]) / f"worktree-teardown-s{k}.log")
-        run(["git", "branch", "-D", slice_branch(job, k)], check=False)
         s["state"] = "done"
         job.setdefault("slice_merge_order", []).append(int(k))
-    save(job)
     if any(x["state"] == "running" for x in job["slices"]) or ready_slices(job):
+        save(job)
+        if s["state"] == "done":
+            cleanup_slice(job, k)
         print(f"{job['id']}: slice {k} {s['state']}\n{slices_status(job)}")
         return
     pending = [x for x in job["slices"] if x["state"] in {"pending", "resume"}]
     if pending:  # they wait on a blocked slice
         for x in pending:
             x["state"] = "blocked"
+    job["slice_finish_pending"] = s["n"]
+    save(job)
+    if s["state"] == "done":
+        cleanup_slice(job, k)
     finish_slices(job)
 
 
-# ---- Follow-ups: what intake left out becomes a ticket ----------------------
+# ---- Follow-ups: explicitly deferred work becomes a ticket ------------------
 
 
-def follow_ups(intake):
-    """`- <title>: <why>` bullets under intake.md's `## Follow-ups`."""
-    body = section(intake, "Follow-ups") or ""
+def follow_ups(path):
+    """Explicit `- <title>: <why>` bullets under `## Follow-ups`."""
+    body = section(path, "Follow-ups") if path.is_file() else ""
     out = []
-    for line in body.splitlines():
+    for line in (body or "").splitlines():
         m = re.match(r"^\s*[-*]\s+(.+?)(?::\s+(.+))?$", line)
-        if m and m.group(1).strip().lower() not in {"none", "none."}:
-            out.append((m.group(1).strip().rstrip("."), (m.group(2) or "").strip()))
+        if not m:
+            continue
+        title = m[1].strip().rstrip(".")
+        if not title or title.casefold() == "none" or re.match(r"(?:F\d+\s+)?\[(?:nit|advisory)\]", title, re.I):
+            continue
+        out.append((title, (m[2] or "").strip()))
     return out
 
 
-def create_follow_ups(job):
-    """File each follow-up once, as needs-triage: a human triages it like any
-    ticket. An accepted job files them when it merges, not at intake: until
-    then they stand in the intake comment, and a human who wants one in this
-    ticket says so before it becomes an issue. With labels.factory set it carries that label too, so it comes
-    back to the factory once triage makes it ready-for-agent."""
-    d = job_dir(job["id"])
-    done = {f["title"] for f in job.get("follow_ups") or []}
-    created = []
-    for title, why in follow_ups(d / "intake.md"):
-        if title in done:
+def follow_up_title(title):
+    title = re.sub(r"^[\w-]+(?:\([^)]+\))?!?:\s+", "", title.casefold())
+    return " ".join(re.sub(r"[^\w]+", " ", title).split())
+
+
+def follow_up_key(parent, title):
+    return hashlib.sha256(f"{parent}\0{follow_up_title(title)}".encode()).hexdigest()
+
+
+def follow_up_context(title, body):
+    """A title with minor wording differences needs a shared file to match."""
+    words = tuple(word for word in follow_up_title(title).split() if word not in {"a", "an", "the", "in", "on"})
+    files = re.findall(r"`([\w./-]+\.[\w]+)(?::\d+)?`", body)
+    return {(words, Path(file).name) for file in files}
+
+
+def open_parent_follow_ups(job):
+    """Find open tracker issues that reference the parent, including existing manual tickets."""
+    parent = str(job["issue"])
+    if GITHUB:
+        issues = gh_api_list("repos/{owner}/{repo}/issues?state=open&per_page=100")
+        reference = rf"(?<![\w/&#])#{re.escape(parent)}\b|/issues/{re.escape(parent)}\b"
+    else:
+        folder = ticket_path(parent).parent
+        issues = (local_issue(issue_key(str(path))) for path in folder.glob("[0-9]*.md"))
+        reference = rf"(?<![\w/]){re.escape(parent)}\b"
+    existing, by_context = {}, {}
+    for issue in issues:
+        if ("pull_request" in issue or str(issue["number"]) == parent
+                or issue.get("state", "").upper() != "OPEN"):
             continue
-        origin = f"Follow-up from {job['issue']} (factory job {job['id']}): intake left this out of that job."
-        why = why[:1].upper() + why[1:]
-        body = f"{origin}\n\n{why}".strip()
-        if GITHUB:
-            url = gh("issue", "create", "--label", LABELS["returned"],
-                     *(["--label", FACTORY_LABEL] if FACTORY_LABEL else []), "--title", title,
-                     "--body", f"{body}\n\nFollow-up of #{job['issue']}.").strip()
-            ref = url.rsplit("/", 1)[-1]
-        else:
-            folder = ticket_path(job["issue"]).parent
-            numbers = [int(p.name.split("-")[0]) for p in folder.glob("*.md") if p.name[:2].isdigit()]
-            nn = f"{max(numbers, default=0) + 1:02d}"
-            path = folder / f"{nn}-{slugify(title)}.md"
-            path.write_text(f"# {nn}: {title}\n\n{body}\n\n**Blocked by:** None\n\n"
-                            + (f"**Labels:** {FACTORY_LABEL}\n\n" if FACTORY_LABEL else "")
-                            + f"**Status:** {LABELS['returned']}\n")
-            ref = f"{folder.parent.name}/{nn}"
-        job.setdefault("follow_ups", []).append({"title": title, "issue": ref})
-        created.append(f"{ref}: {title}")
+        body = issue.get("body") or ""
+        key = re.search(r"<!-- factory:follow-up ([0-9a-f]{64}) -->", body)
+        if key:
+            existing[key[1]] = str(issue["number"])
+        if re.search(reference, body):
+            title = issue["title"] if GITHUB else re.sub(r"^\d+:\s*", "", issue["title"])
+            existing[follow_up_key(parent, title)] = str(issue["number"])
+            for context in follow_up_context(title, body):
+                by_context.setdefault(context, set()).add(str(issue["number"]))
+    return existing, by_context
+
+
+def follow_up_sources(job, include_reviews):
+    folder = job_dir(job["id"])
+    yield folder / "intake.md"
+    if include_reviews:
+        for n in range(1, job["round"] + 1):
+            rd = round_dir(job, n)
+            yield from sorted(rd.glob("review-*.md"))
+            yield from sorted(rd.glob("decision*.md"))
+        yield folder / "decision.md"
+
+
+def file_follow_up(job, title, body):
+    if GITHUB:
+        url = gh("issue", "create", "--label", LABELS["returned"],
+                 *(["--label", FACTORY_LABEL] if FACTORY_LABEL else []), "--title", title,
+                 "--body", f"{body}\n\nFollow-up of #{job['issue']}.").strip()
+        return url.rsplit("/", 1)[-1]
+    folder = ticket_path(job["issue"]).parent
+    numbers = [int(p.name.split("-")[0]) for p in folder.glob("*.md") if p.name[:2].isdigit()]
+    nn = f"{max(numbers, default=0) + 1:02d}"
+    path = folder / f"{nn}-{slugify(title)}.md"
+    path.write_text(f"# {nn}: {title}\n\n{body}\n\n**Blocked by:** None\n\n"
+                    + (f"**Labels:** {FACTORY_LABEL}\n\n" if FACTORY_LABEL else "")
+                    + f"**Status:** {LABELS['returned']}\n")
+    return f"{folder.parent.name}/{nn}"
+
+
+def create_follow_ups(job, include_reviews=False):
+    """Find or file each explicit follow-up. Accepted jobs file them at merge."""
+    d = job_dir(job["id"])
+    parent = str(job["issue"])
+    recorded = job.get("follow_ups") or []
+    done = {f.get("source_key") or follow_up_key(parent, f["title"]) for f in recorded}
+    refs = {f["issue"] for f in recorded if f.get("issue")}
+    pending = {}
+    for source in follow_up_sources(job, include_reviews):
+        for title, why in follow_ups(source):
+            key = follow_up_key(parent, title)
+            if key not in done:
+                pending.setdefault(key, (title, why, source.relative_to(d)))
+    if not pending:
+        return []
+    existing, by_context = open_parent_follow_ups(job)
+    created = []
+    for key, (title, why, source) in pending.items():
+        contexts = follow_up_context(title, why)
+        ref = existing.get(key)
+        if not ref:
+            matches = {found for context in contexts for found in by_context.get(context, ())}
+            if len(matches) == 1:
+                ref = matches.pop()
+        if not ref:
+            origin = f"Follow-up from {parent} (factory job {job['id']}, {source})."
+            why = why[:1].upper() + why[1:]
+            body = f"<!-- factory:follow-up {key} -->\n\n{origin}\n\n{why}".rstrip()
+            ref = file_follow_up(job, title, body)
+            created.append(f"{ref}: {title}")
+        for context in contexts:
+            by_context.setdefault(context, set()).add(ref)
+        if ref not in refs:
+            job.setdefault("follow_ups", []).append({"title": title, "issue": ref, "source_key": key})
+            save(job)
+            refs.add(ref)
     if created:
         TICKETS.comment(job["issue"], "### Factory: follow-ups filed\n\n"
                 + "\n".join(f"- {c}" for c in created)
@@ -3124,12 +3401,14 @@ def render_inline_spec(job, path, h):
     if not criteria or not scope:
         return None
     title = h.get("TITLE") or job["title"]
+    sources = section(path, "Sources")
     return (
         f"# {title}\n\n> Issue {job['issue']}: {job['title']}\n\n"
         f"> Small, low-risk job: written from intake.md, no spec writer.\n\n"
         f"## Summary\n- Built from intake's scope and acceptance criteria.\n\n"
         f"## Requirements\n{scope}\n\n## Acceptance criteria\n{criteria}\n\n"
-        f"## Out of scope\nAnything not in the requirements above.\n")
+        + (f"## Sources\n{sources}\n\n" if sources is not None else "")
+        + "## Out of scope\nAnything not in the requirements above.\n")
 
 
 def spec_title(job):
@@ -3174,6 +3453,102 @@ def ask_human_early(job):
     notify(f"Factory: {job['id']} (#{job['issue']}) has {len(items)} question(s) for you",
            f"{items[0]}" + (f" (+{len(items) - 1} more)" if len(items) > 1 else "")
            + "\nAnswer on the issue; the build goes on meanwhile.", "default", link_of(job), ["question"])
+
+
+DEVIATION_QUESTION = re.compile(r"^(\d+)\. Accept this deviation\? (.+)$", re.M)
+DEVIATION_REPLY = re.compile(r"^D([1-9]\d*)\s*:\s*(yes|no)[.!]?$", re.I)
+DEVIATION_TEXT_REPLY = re.compile(r"^(yes|no|approved|rejected)\s*:\s*(.+)$", re.I)
+
+
+def deviation_key(text):
+    return " ".join(text.split())
+
+
+def record_deviation_answers(job, issue, items=()):
+    questions = job.get("deviation_questions") or {}
+    texts = {deviation_key(item): item for item in items}
+    texts.update((deviation_key(q["text"]), q["text"]) for q in questions.values())
+    answers = {}
+    for comment in issue["comments"]:
+        if comment["body"].startswith(MARKER) or not trusted(issue, comment):
+            continue
+        at, author = comment["createdAt"], comment["author"]["login"]
+        fence = ""
+        for line in comment["body"].splitlines():
+            marker = line.lstrip()[:3]
+            if marker in {"```", "~~~"} and (not fence or marker == fence):
+                fence = "" if fence else marker
+                continue
+            if fence:
+                continue
+            line = re.sub(r"^\s*[-*+]\s+", "", line.strip())
+            if match := DEVIATION_REPLY.match(line):
+                number, answer = match.groups()
+                if (q := questions.get(number)) and (not GITHUB or at >= q["at"]):
+                    answers[deviation_key(q["text"])] = (at, author, f"D{number}", answer.lower())
+            elif match := DEVIATION_TEXT_REPLY.fullmatch(line):
+                answer, text = match.groups()
+                if (key := deviation_key(text)) in texts:
+                    answers[key] = (at, author, "on the issue", "yes" if answer.lower() in {"yes", "approved"} else "no")
+    path = job_dir(job["id"]) / "accepted.md"
+    previous = path.read_text().splitlines() if path.exists() else ()
+    lines = []
+    for key, (at, author, source, answer) in answers.items():
+        suffix = f" for {texts[key]}"
+        line = f"- {at + ' ' if at else ''}@{author} answered {source}: {answer}{suffix}"
+        latest = next((entry for entry in reversed(previous) if " answered " in entry and entry.endswith(suffix)), None)
+        if line != latest:
+            lines.append(line)
+    if lines:
+        append_acceptance(job, "\n".join(lines) + "\n")
+
+
+def ask_deviations_early(job):
+    body = section(job_dir(job["id"]) / "build.md", "Deviations from spec") or ""
+    items = [re.sub(r"^(?:[-*+]|\d+[.)])\s+", "", line.strip()) for line in body.splitlines() if line.strip()]
+    items = [item for item in items if item.rstrip(".").casefold() != "none"]
+    if not items:
+        return
+    issue = fetch_issue(job["issue"])
+    questions = job.setdefault("deviation_questions", {})
+    heading = f"### Factory: spec deviations in {job['id']}"
+    for comment in issue["comments"]:
+        text = comment["body"]
+        if (text.startswith(MARKER) and text.removeprefix(MARKER).lstrip().startswith(heading + "\n")
+                and trusted(issue, comment)):
+            for number, item in DEVIATION_QUESTION.findall(text):
+                questions.setdefault(number, {"text": item, "at": comment["createdAt"]})
+    record_deviation_answers(job, issue, items)
+    path = job_dir(job["id"]) / "accepted.md"
+    accepted = path.read_text().splitlines() if path.exists() else ()
+    covered = {deviation_key(q["text"]) for q in questions.values()}
+    next_number = max(map(int, questions), default=0) + 1
+    new = {}
+    for item in items:
+        key = deviation_key(item)
+        if key in covered or any(key in deviation_key(line) for line in accepted):
+            continue
+        covered.add(key)
+        new[str(next_number + len(new))] = {"text": item, "at": now()}
+    if new:
+        first = next(iter(new))
+        TICKETS.comment(job["issue"], heading + "\n\n"
+                        + "\n".join(f"{n}. Accept this deviation? {q['text']}" for n, q in new.items())
+                        + f"\n\nReply with `D{first}: yes` or `D{first}: no` for question {first}. "
+                          "Use the number beside each item. Gate, review and CI continue meanwhile.")
+        questions.update(new)
+
+
+def refresh_deviation_answers(job, *, snapshot=False):
+    if job.get("deviation_questions"):
+        try:
+            if snapshot:
+                write_issue_md(job)
+            else:
+                record_deviation_answers(job, fetch_issue(job["issue"]))
+        except (Refused, OSError, ValueError) as error:
+            print(f"{job['id']}: couldn't read replies about spec deviations: {str(error).strip()[:200]}",
+                  file=sys.stderr)
 
 
 def hold_point(job, old, stage):
@@ -3302,7 +3677,7 @@ def cmd_resume(job, note=""):
     job.pop("paused")
     if job["stage"] == "build":  # it may have waited for hours: build on the current base
         sync_with_base(job)
-    job.setdefault("history", []).append({"stage": job["stage"], "round": job["round"], "at": now(), "t": time.time()})
+    record_transition(job, f"human resume after {p['after']}")
     save(job)
     resumed = f"{job['id']}: resumed at {job['stage']}" + (f" with your edited {f.name}" if edited else "")
     if job["stage"] == "build" and unfinished_slices(job):
@@ -3338,7 +3713,10 @@ def cmd_rewind(job, target, text):
         write_issue_md(job)
     absorb_comments(job)
     if target in {"intake", "spec"}:
+        archive_build(job)
+        archive_decision(job)
         job["slices"] = None
+        job.pop("slice_finish_pending", None)
         for role in ("intake", "spec"):
             (job.get("dispatch") or {}).pop(role, None)
     apply_effects(job, decision)
@@ -3349,7 +3727,8 @@ def cmd_rewind(job, target, text):
     job.pop("protected_only", None)
     TICKETS.resume(job["issue"])
     job["stage"], job["ended"] = target, None
-    job.setdefault("history", []).append({"stage": target, "round": job["round"], "at": now(), "t": time.time()})
+    close_overlap_waits(job)
+    record_transition(job, decision.reason, rewind=True)
     save(job)
     role = {"intake": "intake", "spec": "spec", "build": "builder"}[target]
     how = (f"`job send {job['id']} builder` or `job start` it" if role == "builder" else f"`job start {job['id']} {role}`")
@@ -3880,12 +4259,12 @@ def cmd_create(number):
         "stage": "intake", "round": 0, "round_limit": CONFIG["max_rounds"],
         "intake": None, "agents": None, "gate": None, "reviews": {},
         "dispatch": {}, "cost_usd": 0.0, "heavy_wait_s": {}, "started": now(), "ended": None,
-        "history": [{"stage": "intake", "round": 0, "at": now(), "t": time.time()}],
         "holds": holds,
         "commit_format": "conventional",  # the gate checks commit subjects and the PR title
     }
     if isinstance(version := CONFIG.get("template_version"), dict):
         job["template_version"] = version
+    record_transition(job, "created from the issue")
     write_issue_md(job)
     save(job)
     print(job_id)
@@ -4252,11 +4631,27 @@ def cmd_queue(args=()):
         pass  # a notification never fails the queue
 
 
+def build_history_counts(job):
+    """Rounds that reached build, and returns to spec after the initial intake."""
+    history = job.get("history") or []
+    builds = {h["round"] for h in history if h["stage"] == "build" and not h.get("builder_skipped")}
+    rewinds = sum(h["stage"] == "spec" and (h.get("rewind") or prev["stage"] != "intake")
+                  for prev, h in zip(history, history[1:]))
+    return len(builds), rewinds
+
+
+def build_rounds_text(count):
+    return f"{count} build round" + ("s" if count != 1 else "")
+
+
 def merge_summary(job, rough):
     """The issue comment after a merge: what was built, how it went, what's next."""
     d = job_dir(job["id"])
     where = f"PR #{job['pr']} is merged into {jbase(job)}" if job.get("pr") else f"{job['branch']} is merged into {jbase(job)}"
-    rounds = f"{job['round']} build round" + ("" if job["round"] == 1 else "s")
+    builds, rewinds = build_history_counts(job)
+    rounds = build_rounds_text(builds)
+    if rewinds:
+        rounds += f" and {rewinds} spec rewind" + ("s" if rewinds != 1 else "")
     lines = [f"### Factory: merged", "", f"{where} after {rounds} (${job.get('cost_usd', 0):.2f} API-equivalent)."]
     built = section(d / "build.md", "Summary") if (d / "build.md").exists() else None
     if built:
@@ -4300,8 +4695,9 @@ def friction(job):
     """What made this job harder than one clean pass, or [] for a clean job."""
     d = job_dir(job["id"])
     out = []
-    if job["round"] > 1:
-        out.append(f"{job['round']} build rounds")
+    builds, _ = build_history_counts(job)
+    if builds > 1:
+        out.append(build_rounds_text(builds))
     if any((job.get("continues") or {}).values()):
         out.append("the builder stopped early (PARTIAL)")
     if job.get("builder_log"):
@@ -4421,16 +4817,19 @@ def finish_merge_failure(job, facts):
 def cmd_gate_preflight(job, round_number):
     require(job["stage"] == "gate" and str(job["round"]) == round_number,
             f"{job['id']} moved on from gate round {round_number}; see `job next {job['id']}`")
+    archive_build(job, refresh=True)
     if conflict := base_preflight(job):
-        build = job_dir(job["id"]) / "build.md"
-        if build.is_file():
-            shutil.copyfile(build, round_dir(job) / build.name)
         print(f"GATE: CONFLICT ({job['id']} round {job['round']})")
         finish_merge_failure(job, conflict)
         sys.exit(3)
 
 
 def cmd_merge(job):
+    with history_run(job, "merge"):
+        return merge_job(job)
+
+
+def merge_job(job):
     warn_dirty_protected_paths(jbase(job))
     sync(job)
     if job["stage"] == "approve":
@@ -4471,10 +4870,11 @@ def cmd_merge(job):
                                   merge_conflict_reason(job, out, note) if conflict
                                   else f"Couldn't merge {jbase(job)} into the branch:\n\n```\n{out}\n```")
         # This process owns the job lock. Record the child's wait here.
-        with tempfile.TemporaryFile(mode="w+t") as wait:
+        with history_run(job, "merge gate") as gate_run, tempfile.TemporaryFile(mode="w+t") as wait:
             fd = wait.fileno()
             gate = subprocess.run([str(BIN / "gate"), job["id"], "--merge"], stdout=subprocess.PIPE,
                                   text=True, env=dict(os.environ, FACTORY_GATE_WAIT_FD=str(fd)), pass_fds=(fd,))
+            gate_run["exit_code"] = gate.returncode
             wait.seek(0)
             if recorded := wait.read():
                 add_heavy_wait(job, "gate", *json.loads(recorded))
@@ -4559,23 +4959,26 @@ def merge_ci(job):
     """Wait for the PR's CI on the head `job merge` just pushed, and write
     round-<N>/merge-ci.md. None when the merge may go on (PASS, or NONE: no
     check within the grace period); ("recoverable", why) when a check failed;
-    ("escalate", why) when checks were still pending after ci_wait_minutes;
+    ("escalate", why) when checks were still pending after merge_ci_wait_minutes;
     ("gone", why) when another command moved the job on during the wait."""
     head = git(job, "rev-parse", "HEAD").stdout.strip()
+    minutes = CONFIG.get("merge_ci_wait_minutes")
+    if minutes is None:
+        minutes = CONFIG.get("ci_wait_minutes", 30)
     print(f"{job['id']}: waiting for CI on PR #{job['pr']} ({head[:7]}), up to "
-          f"{CONFIG.get('ci_wait_minutes', 30)} min", flush=True)
+          f"{minutes} min", flush=True)
     job["ci_wait"] = {"pid": os.getpid(), "start": proc_start(os.getpid()), "since": now(), "head": head}
     save(job)
     grace = ci_grace(job)
     with unlocked(job):  # `job queue`, `job next` and the other jobs go on meanwhile
-        ci = wait_for_ci(job, head, grace=grace)
+        ci = wait_for_ci(job, head, grace=grace, wait_minutes=minutes, wait_for_failed_runs=True)
     if grace is not None and ci["verdict"] == "NONE":
         ci["no_ci"] = True
     rerun = rerun_failed(job, ci) if ci["verdict"] == "FAIL" and job["stage"] == "merging" else None
     if rerun:  # a flaky check shouldn't cost a builder round: FAIL only when it fails twice
         print(f"{job['id']}: CI failed ({', '.join(ci['failing'])}); rerunning once and waiting", flush=True)
         with unlocked(job):
-            ci = wait_for_ci(job, head, rerun)
+            ci = wait_for_ci(job, head, rerun, wait_minutes=minutes)
     job.pop("ci_wait", None)
     if job["stage"] != "merging":  # moved on while we waited: a human merged the PR, say
         save(job)
@@ -4583,11 +4986,11 @@ def merge_ci(job):
     record_ci(job, head, ci)
     where = f"round-{job['round']}/merge-ci.md"
     if ci["verdict"] == "FAIL":
-        return ("recoverable", f"CI failed on PR #{job['pr']} after syncing with {jbase(job)}: "
+        return ("ci-fail", f"CI failed on PR #{job['pr']} after syncing with {jbase(job)}: "
                          f"{', '.join(ci['failing'])}. See {where} and the PR's checks.")
     if ci["verdict"] == "TIMEOUT":
-        return ("escalate", f"CI on PR #{job['pr']} was still running after {CONFIG.get('ci_wait_minutes', 30)} "
-                               f"min (ci_wait_minutes): pending {', '.join(ci['pending']) or 'no result yet'}. "
+        return ("escalate", f"CI on PR #{job['pr']} was still running after {minutes} "
+                               f"min (merge_ci_wait_minutes): pending {', '.join(ci['pending']) or 'no result yet'}. "
                                f"Nothing was merged. When CI passes, merge PR #{job['pr']} on GitHub (the "
                                f"factory then marks the job merged), or give feedback. See {where}.")
     return None
@@ -4623,7 +5026,10 @@ def start_main_ci(job):
     session, so it outlives this command and the orchestrator's terminal),
     logging to factory/jobs/<job>/main-ci.log, its pid in job.json
     `main_ci_wait`. FACTORY_MAIN_CI_SYNC=1 runs it in this process (the tests)."""
-    if not (GITHUB and job.get("pr") and CONFIG.get("main_ci", True)):
+    watched = CONFIG.get("main_ci", True)
+    if not (GITHUB and job.get("pr")):
+        return
+    if watched is not True and not (isinstance(watched, list) and jbase(job) in watched):
         return
     w = main_ci_waiting(job)
     if w:
@@ -4872,8 +5278,12 @@ def cmd_approve(job):
         if base_preflight(job):
             die("the base still conflicts with the branch; use `job feedback --merge-only` to send it back")
         job.pop("merge_conflict_blocked")
-    (job_dir(job["id"]) / "approval.md").write_text(
-        f"APPROVED\n\nBy @{operator()} after the job escalated.\n")
+    d = job_dir(job["id"])
+    decision = d / "decision.md"
+    question = (section(decision, "For the human") or section(decision, "Why")
+                or decision.read_text().partition("\n")[2].strip())
+    (d / "approval.md").write_text(f"APPROVED\n\nBy @{operator()} after the job escalated.\n\n"
+                                    f"## Decision answered\n{question}\n")
     save(advance(sync(job), "merging"))
     cmd_merge(job)
 
@@ -5137,11 +5547,11 @@ def role_port(job, role):
 OVERLAP_STAGES = {"build", "gate", "review", "approve", "merging"}
 
 
-def repo_path(token, path_kind):
+def repo_path(token, path_kind, *, allow_top_level_dir=False):
     """A spec token as a repo-relative path (a directory ends in /), or None.
     Counts: a file or directory that exists under root, or a new file the spec
     plans, a path with a directory and an extension. A top-level directory
-    (`src/`) is too broad to wait on."""
+    (`src/`) can exclude paths but is too broad to wait on."""
     t = token.strip("*_\"'()[]{}<>,;!?")
     t = re.sub(r"(?::\d+(?:[-:]\d+)*|#L\d+\S*)$", "", t).rstrip(".:,;")
     t = t.removeprefix("./")
@@ -5152,7 +5562,7 @@ def repo_path(token, path_kind):
         return None
     kind = "tree" if is_dir else path_kind(t)
     if kind == "tree":
-        return t + "/" if "/" in t else None
+        return t + "/" if "/" in t or allow_top_level_dir else None
     if kind == "blob":
         return t
     if "/" in t and re.search(r"\.[A-Za-z]\w*$", t.rsplit("/", 1)[1]):
@@ -5162,8 +5572,7 @@ def repo_path(token, path_kind):
 
 def spec_paths(job):
     """The repo paths this job's spec.md names: backticked tokens and bare words
-    that read as paths (see repo_path). What `## Out of scope` names is left
-    out: the builder must not touch it."""
+    that read as paths (see repo_path), excluding context, sources and out-of-scope paths."""
     f = job_dir(job["id"]) / "spec.md"
     if not f.exists():
         return []
@@ -5190,14 +5599,33 @@ def tree_path_kind(commit):
 
 
 def paths_in_spec(text, path_kind):
-    text = re.sub(r"^## Out of scope[ \t]*\n.*?(?=^## |\Z)", "", text, flags=re.M | re.S)
     found = []
-    for ticked, bare in re.findall(r"`([^`\n]+)`|(\S+)", text):
-        for token in ticked.split() if ticked else [bare]:
-            p = repo_path(token, path_kind)
-            if p and p not in found:
-                found.append(p)
-    return found
+    excluded = set()
+    heading = ""
+    for line in text.splitlines():
+        if line.startswith("## "):
+            heading = line[3:].rstrip()
+            if heading == "Out of scope":
+                continue
+        if heading in {"Context", "Sources"}:
+            continue
+        out_of_scope = heading == "Out of scope"
+        skip_argument = False
+        for ticked, bare in re.findall(r"`([^`]+)`|([^\s`]+)", line):
+            for token in ticked.split() if ticked else [bare]:
+                if skip_argument:
+                    skip_argument = False
+                    continue
+                if token in {"-C", "cd"}:
+                    skip_argument = True
+                    continue
+                p = repo_path(token, path_kind, allow_top_level_dir=out_of_scope)
+                if p and out_of_scope:
+                    excluded.add(p)
+                elif p and p not in found:
+                    found.append(p)
+    folders = tuple(p for p in excluded if p.endswith("/"))
+    return [p for p in found if p not in excluded and not p.startswith(folders)]
 
 
 def changed_files(where, base):
@@ -5263,31 +5691,101 @@ def overlap(job, slice_=None):
     return None
 
 
+def overlap_waits(job):
+    history = job.get("history") or []
+    return history[-1].get("overlap_waits", []) if history else []
+
+
+def close_overlap_waits(job):
+    for wait in overlap_waits(job):
+        if "ended" not in wait:
+            wait["ended"] = time.time()
+
+
+def record_overlap_wait(job, role, hit):
+    active = next((wait for wait in overlap_waits(job) if wait["role"] == role and "ended" not in wait), None)
+    if active and hit == (active["blocker"], active["path"]):
+        return
+    if active:
+        active["ended"] = time.time()
+    if hit:
+        job["history"][-1].setdefault("overlap_waits", []).append(
+            {"role": role, "started": time.time(), "blocker": hit[0], "path": hit[1]})
+    if active or hit:
+        save(job)
+
+
 def overlap_wait(job, slice_=None):
     """`overlaps <job> (<file>)`, the reason this job's builder waits, or None."""
     hit = overlap(job, slice_)
+    role = f"builder-s{slice_['n']}" if slice_ else "builder"
+    record_overlap_wait(job, role, hit)
     return f"overlaps {hit[0]} ({hit[1]})" if hit else None
 
 
+def resume_after_ci(job, previous, head, from_merge):
+    """Keep the round history, but reuse the evidence for the work already done."""
+    for path in previous.iterdir():
+        if path.name in {"build.md", "checks.md", "checks.log", "diff.md", "report.md"} or (
+                path.name.startswith("review-") and path.suffix == ".md"):
+            shutil.copyfile(path, round_dir(job) / path.name)
+    shutil.copyfile(previous / "ci.md", round_dir(job) / "ci.md")
+    carry = job.pop("carry")
+    if from_merge:
+        job["approved"]["round"] = job["round"]
+    else:
+        merge_only = job.get("merge_only") or {}
+        if merge_only.get("round") == carry["round"]:
+            merge_only["round"] = job["round"]
+            if not merge_only.get("head"):
+                # Older merge-only rounds kept the source head only in carry,
+                # which the later CI failure replaced.
+                approved = job.get("approved") or {}
+                old_head = approved.get("head")
+                if old_head and (patch := change_id(job, head)) and patch == change_id(job, old_head):
+                    merge_only["head"] = old_head
+        open_approval(job)
+    stage = "merging" if from_merge else "approve"
+    job["history"][-1]["builder_skipped"] = True
+    finish_transition(job, stage, "CI: PASS before builder dispatch")
+    save(sync(job))
+    print(f"{job['id']}: CI passed on {head[:7]}; skipped the builder and moved to {job['stage']} "
+          f"with the previous reviews"
+          + (" and approval." if from_merge or job.get("approve_carried") == job["round"] else "."))
+
+
 def builder_ci_context(job, role):
-    """Refresh pending results once before dispatch and attach failing checks."""
+    """Refresh CI before dispatch and attach failures. None means dispatch was skipped."""
     if not (GITHUB and job.get("pr") and role == "builder" and job["stage"] == "build" and job["round"] > 1):
         return ""
     n = job["round"] - 1
-    path = round_dir(job, n) / "ci.md"
+    previous = round_dir(job, n)
+    carry = job.get("carry") or {}
+    ci_fix = carry.get("ci_fix") if carry.get("round") == n else False
+    from_merge = ci_fix == "merge"
+    path = previous / ("merge-ci.md" if from_merge else "ci.md")
     if not path.exists():
         return ""
     metadata = header(path)
     head = metadata.get("COMMIT")
-    if not head or metadata.get("CI") not in {"FAIL", "PENDING"}:
+    if not head or (metadata.get("CI") not in {"FAIL", "PENDING"} and not ci_fix):
         return ""
     ci = path.read_text()
-    if metadata["CI"] == "PENDING" or any(line.endswith(": pending") for line in ci.splitlines()):
+    if ci_fix or metadata["CI"] == "PENDING" or any(line.endswith(": pending") for line in ci.splitlines()):
         grace = float(CONFIG.get("ci_start_grace_seconds", 180))
         refreshed = ci_status(job, head, checks=lambda: wait_for_ci(job, head, max_wait=grace))
         if not refreshed.startswith(("CI: UNKNOWN\n", "CI: NONE\n")):
-            path.write_text(refreshed)
+            record_round_ci(job, head, refreshed, n=n)
             ci = refreshed
+        if (ci_fix and refreshed.startswith("CI: PASS\n")
+                and (job.get("workers") or {}).get("builder", {}).get("round") != job["round"]
+                and set(reviewers(job)) <= set(carry["passed"])
+                and (not from_merge or (job.get("approved") or {}).get("round") == n)
+                and (from_merge or head == carry.get("head"))
+                and git(job, "rev-parse", "HEAD").stdout.strip() == head
+                and not git(job, "status", "--porcelain").stdout.strip()):
+            resume_after_ci(job, previous, head, from_merge)
+            return None
     failed = "|".join(sorted(s.lower() for s in FAILED_STATES))
     rows = re.findall(rf"^- .+: (?:{failed})(?: \([^\n]+\))?$", ci, re.M)
     if not rows:
@@ -5298,13 +5796,17 @@ def builder_ci_context(job, role):
 
 def cmd_start(job, role, extra):
     if role == "builder" and job["stage"] == "build":
-        extra += builder_ci_context(job, role)
+        context = builder_ci_context(job, role)
+        if context is None:
+            return
         with overlap_start_lock():
-            return start_worker(job, role, extra)
+            return start_worker(job, role, extra + context)
     return start_worker(job, role, extra)
 
 
 def start_worker(job, role, extra):
+    if role == "builder" and job.get("slice_finish_pending"):
+        die(f"{job['id']}: finish the slice handoff first (see `job next`)")
     if role == "builder" and unfinished_slices(job):
         i = job["id"]
         die(f"{i} has unfinished slices. See `job slices {i}` and use `job slice-start {i} <k>` "
@@ -5359,6 +5861,8 @@ def start_worker(job, role, extra):
                 "the branch changed after review")
         if conflict := base_preflight(job):
             return finish_merge_failure(job, conflict)
+        refresh_deviation_answers(job)
+        archive_decision(job)
         lines.append(f"PR: {'#' + str(job['pr']) if job['pr'] else 'none'}. Final round: {job['round']}.")
     if role in {"intake", "spec"} and CONFIG.get("protected_paths"):
         lines.append(protected_note())
@@ -5367,6 +5871,10 @@ def start_worker(job, role, extra):
     brief = job_brief(job, role)
     spec = (" ".join(lines) + f"\n\nYour brief is {brief}. Read it in full and follow it exactly. "
             "When you're done, report with worker_done; its summary is the one line your brief names.")
+    leftovers = round_dir(job) / "slice-leftovers.md"
+    if role == "builder" and leftovers.is_file():
+        spec += "\n\nFinish the work below before writing build.md. Use the slice reports for acceptance evidence.\n\n"
+        spec += leftovers.read_text()
     cmd = [orca_cli(), "orchestration", "worker-start", "--agent", entry["agent"]]
     if entry.get("model"):
         cmd += ["--model", entry["model"]]
@@ -5435,13 +5943,23 @@ def follow_up_of(receipt, dispatch):
 
 
 def cmd_send(job, role, text):
+    if role == "builder" and job.get("slice_finish_pending"):
+        die(f"{job['id']}: finish the slice handoff first (see `job next`)")
     dispatch = (job.get("dispatch") or {}).get(role)
     if dispatch:
         dispatch = live_dispatch(job, dispatch)
     if not dispatch:
         die(f"{job['id']} has no {role} worker recorded (a new session, or the builder was switched); "
             f"start one with `job start {job['id']} {role} ...`")
-    text += builder_ci_context(job, role)
+    if role == "approver":
+        refresh_deviation_answers(job)
+        archive_decision(job)
+    context = builder_ci_context(job, role)
+    if context is None:
+        return
+    text += context
+    if role == "builder" and (leftovers := round_dir(job) / "slice-leftovers.md").is_file():
+        text += f" Finish the work listed by source slice in {leftovers} and use the slice reports for acceptance evidence."
     # The worker may have been closed and reopened as a fresh agent: point it at its brief.
     brief = job_brief(job, role, reuse=True)
     body = (f"{job_header(job, role)} {text.strip()}\n\nYour brief is {brief}. "
@@ -5574,7 +6092,9 @@ def build_message(job):
     hist = job.get("history") or []
     before = hist[-2] if len(hist) > 1 else {}
     feedback = sorted(d.glob("feedback-*.md"), key=lambda p: p.stat().st_mtime)
-    if (rd / "merge-back.md").exists():
+    if (rd / "slice-leftovers.md").exists():
+        msg = f"Finish the slice leftovers in round-{n}/slice-leftovers.md and record slice evidence in build.md."
+    elif (rd / "merge-back.md").exists():
         msg = f"Read round-{n}/merge-back.md and base-sync.md, fix it, and update build.md."
     elif feedback and before and feedback[-1].stat().st_mtime >= entry_time(before):
         msg = f"The user gave feedback: read {feedback[-1].name} and address it, push, and update build.md for round {n}."
@@ -5616,7 +6136,7 @@ def decision_step(job, decision, role=None):
     if decision.action == "run-merge":
         return ("run", f"{JOB} merge {i}")
     if decision.action == "rerun-gate":
-        return ("run", f"factory/bin/gate {i}")
+        return ("run", f"factory/bin/gate {i} --background")
     if decision.action == "continue":
         return ("run", f"{JOB} continue {i}")
     if decision.action == "send":
@@ -5657,8 +6177,13 @@ def next_slices(job, since):
 
 def next_build(job, since):
     d = job_dir(job["id"])
+    if k := job.get("slice_finish_pending"):
+        return [("run", f"{JOB} slice-done {job['id']} {k}")]
     if unfinished_slices(job):
         return next_slices(job, since)
+    leftovers = round_dir(job) / "slice-leftovers.md"
+    if leftovers.is_file():
+        since = max(since, leftovers.stat().st_mtime)
     c = job.get("continued") or {}
     w = (job.get("workers") or {}).get("builder") or {}
     if (c.get("round") == job["round"] and c["at"] >= since and w.get("at", 0) < c["at"]
@@ -5675,6 +6200,9 @@ def next_build(job, since):
 
 
 def next_gate(job, since):
+    rd = round_dir(job)
+    if jobfiles.round_gate_running(rd):
+        return [("wait", "round gate is running")]
     return [decision_step(job, transition_decision(job))]
 
 
@@ -5854,7 +6382,7 @@ def main(argv):
     cmd, args = argv[0], argv[1:]
     global COMMAND, NO_WAIT
     COMMAND = cmd
-    NO_WAIT = cmd in READ_ONLY or (cmd == "dispatch" and len(args) == 2)
+    NO_WAIT = cmd in READ_ONLY or cmd == "sync" or (cmd == "dispatch" and len(args) == 2)
     try:
         if cmd == "_heavy-wait" and len(args) in (3, 4, 5):
             job_id, role, seconds, *details = args
@@ -5864,7 +6392,12 @@ def main(argv):
             return
         if cmd != "claim":
             refresh_claim()
-        if cmd == "_gate-preflight" and len(args) == 2:
+        if cmd == "_gate-run-history" and len(args) in {3, 4}:
+            job_id, command, run_id, *exit_code = args
+            require(Path(job_id).name == job_id and job_id not in {"", ".", ".."}, "invalid job ID")
+            require(command in {"gate", "merge gate"}, "invalid gate command")
+            record_run(load(job_id), command, run_id, int(exit_code[0]) if exit_code else None)
+        elif cmd == "_gate-preflight" and len(args) == 2:
             job_id, round_number = args
             require(Path(job_id).name == job_id and job_id not in {"", ".", ".."}, "invalid job ID")
             cmd_gate_preflight(load(job_id), round_number)
@@ -5970,7 +6503,11 @@ def main(argv):
         elif cmd == "dispatch" and len(args) in (2, 3):
             cmd_dispatch(resolve(args[0]), args[1], args[2] if len(args) == 3 else None)
         elif cmd == "sync" and len(args) == 1:
-            job = sync(resolve(args[0]))
+            job = resolve(args[0], lock_others=False)
+            if note := busy(job):
+                print(f"{job['id']}: {note}. Sync skipped.")
+                return
+            sync(job)
             save(job)
             skipped = job.get("skipped_reviews") or {}
             reviews = " ".join(f"{k}:{v}" + (" (skipped)" if k in skipped else "") for k, v in job["reviews"].items())
