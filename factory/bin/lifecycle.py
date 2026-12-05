@@ -224,7 +224,7 @@ def _progression(job, facts, target, max_rounds):
             return _transition("needs-human", f'every path spec.md names is protected ({", ".join(facts.protected)})',
                                Effect("stop_protected", (facts.protected, None)))
         effects = (Effect("set_slices", (facts.slices,)),) if facts.slices is not None else ()
-        return _transition("build", "spec.md names paths outside protected_paths (or none)",
+        return _transition("build", "the spec is ready",
                            *effects, Effect("next_round"))
     if stage == "build":
         if report == "STATUS: READY":

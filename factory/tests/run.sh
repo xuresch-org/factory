@@ -6097,6 +6097,39 @@ t_gate_refuses_stale_factory_tree() {
   [[ $(cat "$GATES_LOG") == round ]]
 }
 
+t_spec_pause_reasons_and_numbered_answers() {
+  local scenario id dir reason
+  for scenario in risk questions both; do
+    new_repo "pause-$scenario"
+    if [[ $scenario == questions ]]; then
+      ticket 01 One '**Factory:** hold after spec'
+      set_config hold '{"after_spec_risk":[]}'
+    else
+      ticket 01 One
+    fi
+    commit_all
+    id=$(J create f/01) || return 1
+    intake "$id" high security
+    factory/bin/route "$id" >/dev/null && J advance "$id" spec >/dev/null || return 1
+    dir="factory/jobs/$id"
+    printf '# Spec\n' > "$dir/spec.md"
+    if [[ $scenario != risk ]]; then
+      printf '\n## Needs a human\n- Confirm the row count: count production rows.\n- Confirm the flag.\n' >> "$dir/spec.md"
+    fi
+    J advance "$id" build >/dev/null || return 1
+    reason=$(field "$id" "d['history'][-1]['reason']") || return 1
+    [[ ${#reason} -lt 200 && $reason == 'paused after spec:'* ]] || return 1
+    if [[ $scenario != questions ]]; then
+      check "names the risk hold" "$reason" "high risk hold (hold.after_spec_risk)" || return 1
+    fi
+    if [[ $scenario != risk ]]; then
+      check "names both questions" "$reason" "1. Confirm the row count; 2. Confirm the flag." &&
+      printf '1. Zero rows.\n2. Enabled.\n' | J resume "$id" >/dev/null &&
+      check "records both numbered answers" "$(cat "$dir/accepted.md")" $'  - 1. Zero rows.\n  - 2. Enabled.' || return 1
+    fi
+  done
+}
+
 # ---- runner ----------------------------------------------------------------
 
 selected=("$@")

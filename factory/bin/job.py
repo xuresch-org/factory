@@ -2671,7 +2671,7 @@ def finish_transition(job, stage, reason):
     if after:
         pause(job, after, stage)
         stage = "paused"
-        reason = f"paused after {after}: {reason}"
+        reason = f"paused after {after}: {spec_pause_reason(job) if after == 'spec' else reason}"
     elif stage == "build" and old in {"spec", "gate", "review", "approve", "needs-human", "merging"}:
         sync_with_base(job)  # a paused job syncs when it resumes
     if stage == "build" and old in {"spec", "paused"}:
@@ -3608,6 +3608,25 @@ def hold_point(job, old, stage):
     return None
 
 
+def spec_pause_reason(job):
+    hold = CONFIG.get("hold", {})
+    risk = (job.get("intake") or {}).get("risk")
+    items = needs_a_human(job)
+    causes = []
+    if risk in hold.get("after_spec_risk", []) and (items or not hold.get("only_when_needed", True)):
+        causes.append(f"{risk} risk hold (hold.after_spec_risk)")
+    if "spec" in (job.get("holds") or []):
+        causes.append("ticket requests a spec hold")
+    titles = [f"{i}. {item.split(':', 1)[0].strip()[:55]}" for i, item in enumerate(items, 1)]
+    for i, title in enumerate(titles):
+        more = f" and {len(titles) - i - 1} more" if i + 1 < len(titles) else ""
+        if len("; ".join([*causes, title]) + more) > 175:
+            causes.append(f"{'and ' if i else ''}{len(titles) - i} more questions")
+            break
+        causes.append(title)
+    return "; ".join(causes) or "operator review"
+
+
 def pause(job, after, resume):
     job["paused"] = {"after": after, "resume": resume, "at": now()}
     if after == "budget":
@@ -3670,15 +3689,19 @@ def record_acceptance(job, after, edited, note):
     what = {"intake": "intake.md", "spec": "spec.md", "dependencies": "the new dependencies in spec.md",
             "budget": "more budget"}.get(after, after)
     lines = [l.strip() for l in note.strip().splitlines() if l.strip()]
-    line = lines[0] if lines else f"accepted {what}" + (" with their edits" if edited else " as written")
+    items = needs_a_human(job) if after == "spec" else []
+    first_is_answer = bool(items and lines and re.match(r"^(?:- |\d+[.):]\s*)", lines[0]))
+    default = f"accepted {what}" + (" with their edits" if edited else " as written")
+    line = lines[0] if lines and not first_is_answer else default
+    answers = [l.removeprefix("- ") for l in (lines if first_is_answer else lines[1:])]
     reason = {"spec": "held after spec", "intake": "held after intake",
               "dependencies": "new dependencies", "budget": "over budget"}.get(after, after)
     risk = (job.get("intake") or {}).get("risk")
     entry = (f"- {now()} @{operator()} resumed after {after} ({reason}, risk {risk}): {line}\n"
-             + "".join(f"  - {l.removeprefix('- ')}\n" for l in lines[1:]))
+             + "".join(f"  - {answer}\n" for answer in answers))
     append_acceptance(job, entry)
     job.setdefault("accepted", []).append({"after": after, "note": line, "at": now(), "by": operator()}
-                                          | ({"answers": [l.removeprefix("- ") for l in lines[1:]]} if lines[1:] else {}))
+                                          | ({"answers": answers} if answers else {}))
 
 
 def cmd_resume(job, note=""):
