@@ -6130,6 +6130,34 @@ t_spec_pause_reasons_and_numbered_answers() {
   done
 }
 
+t_overlap_ignores_docs_and_honors_merge_order() {
+  new_gh_repo overlap-order; gh_issue 1 One; gh_issue 2 Two
+  set_config overlap_ignore '["**/CONTEXT.md"]'
+  local first second
+  first=$(gh_to_gate 1 packages/api/CONTEXT.md docs src/shared.ts one src/other.ts another) || return 1
+  second=$(J create 2) || return 1
+  intake "$second" low none
+  factory/bin/route "$second" >/dev/null && J advance "$second" spec >/dev/null || return 1
+  local spec="factory/jobs/$second/spec.md"
+  printf '# Spec\n\nEdit `packages/api/CONTEXT.md`.\n' > "$spec"
+  J advance "$second" build >/dev/null || return 1
+  check "docs do not block" "$(J next "$second")" "start: factory/bin/job start $second builder" || return 1
+  printf '# Spec\n\nEdit `src/shared.ts` and `src/other.ts`.\n' > "$spec"
+  check "both shared paths are shown" "$(J next "$second")" "overlaps $first (src/other.ts, src/shared.ts)" &&
+  check "both shared paths are saved" "$(field "$second" "d['history'][-1]['overlap_waits'][-1]['paths']")"     "['src/other.ts', 'src/shared.ts']" || return 1
+  printf '\n- #2: merge this job after #2.\n' >> "factory/jobs/$first/spec.md"
+  check "the predecessor can start despite overlap" "$(J next "$second")" "start: factory/bin/job start $second builder" &&
+  (
+    PYTHONDONTWRITEBYTECODE=1 python3 - "$first" <<'PY'
+import sys
+sys.path.insert(0, "factory/bin")
+import job
+data = job.load(sys.argv[1])
+assert job.overlap(data) == ("002-two", ())
+PY
+  )
+}
+
 # ---- runner ----------------------------------------------------------------
 
 selected=("$@")

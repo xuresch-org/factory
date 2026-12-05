@@ -5720,18 +5720,60 @@ def overlap_start_lock():
         yield
 
 
+def merge_after(job):
+    spec = job_dir(job["id"]) / "spec.md"
+    if not spec.is_file():
+        return set()
+    text = spec.read_text()
+    explicit = re.findall(r"(?i)\bmerge(?: this job)?\s+after\s+#([1-9]\d*)\b", text)
+    shorthand = re.findall(r"(?im)^[ \t]*(?:[-*] +)?after\s+#([1-9]\d*)\b", text)
+    return set(explicit + shorthand)
+
+
+def overlap_ignored(path):
+    return any(fnmatch.fnmatchcase(path, pattern) or (
+        pattern.startswith("**/") and fnmatch.fnmatchcase(path, pattern[3:]))
+        for pattern in CONFIG.get("overlap_ignore") or [])
+
+
 def overlap(job, slice_=None):
-    """Return the peer and path blocking a build that has yet to change files."""
+    """Return the peer and all paths blocking a builder, or an explicit predecessor."""
     if not CONFIG.get("overlap_wait", True) or not Path(job["worktree"]).exists():
         return None
-    mine = slice_["owns"] if slice_ else spec_paths(job)
+    peers = [other for other in peer_jobs() if other["stage"] not in TERMINAL]
+    by_issue = {str(other["issue"]): other for other in peers}
+    graph = {str(other["issue"]): merge_after(other) & by_issue.keys() for other in peers}
+
+    def predecessors(issue):
+        seen, pending = set(), list(graph.get(issue, ()))
+        while pending:
+            peer = pending.pop()
+            if peer not in seen:
+                seen.add(peer)
+                pending.extend(graph[peer])
+        return seen
+
+    issue = str(job["issue"])
+    before = predecessors(issue)
+    after = {peer for peer in graph if issue in predecessors(peer)}
+    if cycle := before & after:
+        print(f"{job['id']}: circular merge-after order; use job creation order", file=sys.stderr)
+        before -= cycle
+        after -= cycle
+        # The earliest job in the cycle goes first, regardless of resume order.
+        before.update(peer for peer in cycle if by_issue[peer]["id"] < job["id"])
+        after.update(peer for peer in cycle if by_issue[peer]["id"] > job["id"])
+    if before:
+        return min(by_issue[peer]["id"] for peer in before), ()
+
+    mine = [p for p in (slice_["owns"] if slice_ else spec_paths(job)) if not overlap_ignored(p)]
     where = slice_worktree(job, slice_["n"]) if slice_ else job["worktree"]
     base = (slice_.get("fork") if slice_ else None) or jref(job)
-    if not mine or (Path(where).exists() and changed_files(where, base)):
+    if not mine or (Path(where).exists() and any(not overlap_ignored(p) for p in changed_files(where, base))):
         return None
     split_underway = slice_ and any(s["state"] != "pending" for s in job["slices"])
-    for other in peer_jobs():
-        if other["id"] == job["id"] or other["stage"] not in OVERLAP_STAGES:
+    for other in peers:
+        if other["id"] == job["id"] or str(other["issue"]) in after or other["stage"] not in OVERLAP_STAGES:
             continue
         slices = unfinished_slices(other)
         # Once the peer has no active slice, break a possible wait between
@@ -5748,9 +5790,10 @@ def overlap(job, slice_=None):
             place = slice_worktree(other, s["n"])
             changed = changed_files(place, s.get("fork") or jref(other)) if Path(place).exists() else set()
             paths.update(changed or (s["owns"] if s["state"] == "running" else []))
-        for path in sorted(paths):
-            if any(owns_overlap(path, p) for p in mine):
-                return other["id"], path
+        matches = tuple(path for path in sorted(paths) if not overlap_ignored(path)
+                        and any(owns_overlap(path, p) for p in mine))
+        if matches:
+            return other["id"], matches
     return None
 
 
@@ -5767,13 +5810,14 @@ def close_overlap_waits(job):
 
 def record_overlap_wait(job, role, hit):
     active = next((wait for wait in overlap_waits(job) if wait["role"] == role and "ended" not in wait), None)
-    if active and hit == (active["blocker"], active["path"]):
+    if active and hit == (active["blocker"], tuple(active.get("paths", [active["path"]]))):
         return
     if active:
         active["ended"] = time.time()
     if hit:
         job["history"][-1].setdefault("overlap_waits", []).append(
-            {"role": role, "started": time.time(), "blocker": hit[0], "path": hit[1]})
+            {"role": role, "started": time.time(), "blocker": hit[0],
+             "path": hit[1][0] if hit[1] else "", "paths": list(hit[1])})
     if active or hit:
         save(job)
 
@@ -5783,7 +5827,10 @@ def overlap_wait(job, slice_=None):
     hit = overlap(job, slice_)
     role = f"builder-s{slice_['n']}" if slice_ else "builder"
     record_overlap_wait(job, role, hit)
-    return f"overlaps {hit[0]} ({hit[1]})" if hit else None
+    if hit:
+        blocker, paths = hit
+        return f"overlaps {blocker} ({', '.join(paths)})" if paths else f"merge after {blocker}"
+    return None
 
 
 def resume_after_ci(job, previous, head, from_merge):

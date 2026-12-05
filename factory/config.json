@@ -12,6 +12,7 @@
   },
   "max_parallel_builders": 3,
   "overlap_wait": true,
+  "overlap_ignore": [],
   "base_branch": "main",
   "merge_method": "merge",
   "labels": {
