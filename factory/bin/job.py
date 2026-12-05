@@ -36,6 +36,7 @@ Usage:
                                  rerun once per commit; CI fails only when a check fails twice. A
                                  conflict, a failing gate or CI goes back to build; CI still pending
                                  at the timeout, to a human
+  job ci-rerun <job>             request and record a retry of the PR's failed Actions runs
   job main-ci <job>              after a merge on GitHub (job merge starts it in the background): wait
                                  for the CI on the base branch at the merge commit, rerun a failing
                                  Actions run once, write round-N/main-ci.md and job.json main_ci; on
@@ -1350,8 +1351,9 @@ def ci_status(job, head=None, checks=None):
     flaky = passed_on_rerun(job, ci)
     return (f"CI: {verdict}\n{commit}\n" + (f"Passed on rerun: {', '.join(flaky)}\n\n" if flaky else "")
             + ("The PR conflicts with its base.\n\n" if conflict else "")
+            + (f"Waited {int(ci['waited'])}s for CI.\n\n" if ci.get("waited") else "")
             + f"## Checks on PR #{job['pr']}\n" + ("\n".join(ci["rows"]) or "No checks reported.")
-            + "\n")
+            + "\n" + ci_attempt_text(job, ci))
 
 
 def ci_poll_seconds():
@@ -1408,18 +1410,87 @@ def wait_for_ci(job, head, rerun=None, checks=None, grace=None, max_wait=None, *
         time.sleep(min(ci_poll_seconds(), max(0, limit - (time.monotonic() - start))))
 
 
-def rerun_failed(job, ci):
-    """Rerun the GitHub Actions runs behind the failing checks (`gh run rerun
-    <run> --failed`), at most once per commit: job.json `ci_reruns`, keyed by the
-    head sha, remembers it. Saves the job. Returns the record ({at, runs, failed:
-    {check: completedAt}}) for wait_for_ci, or None when nothing was rerun: the
-    commit had its rerun, or no failing check has an Actions run (an external
-    status), or every rerun call failed."""
-    reruns = job.get("ci_reruns") or {}
-    if (reruns.get(ci["head"]) or {}).get("runs"):
-        return None
+def actions_attempts(run_ids, names):
+    """Gather failed check evidence without making it a dependency for CI."""
+    rows, infra = [], {}
+    for run_id in sorted(run_ids):
+        try:
+            path = f"repos/{{owner}}/{{repo}}/actions/runs/{run_id}"
+            workflow = gh_json("api", path, timeout=5)
+            if not isinstance(workflow, dict) or not isinstance(workflow.get("run_attempt"), int):
+                rows.append(f"- Run {run_id}: attempt details unavailable.")
+                continue
+            attempts = workflow["run_attempt"]
+            for number in range(1, attempts + 1):
+                payload = gh_json("api", f"{path}/attempts/{number}/jobs?per_page=100", timeout=5)
+                jobs = payload.get("jobs") or [] if isinstance(payload, dict) else []
+                for item in jobs:
+                    name = item.get("name")
+                    conclusion = item.get("conclusion") or "pending"
+                    if name not in names:
+                        continue
+                    start, end = item.get("started_at"), item.get("completed_at")
+                    seconds = max(0, int(entry_time({"at": end}) - entry_time({"at": start}))) if start and end else None
+                    duration = f"{seconds}s" if seconds is not None else "duration unavailable"
+                    summary = f"- {name}, run {run_id}, attempt {number}: {conclusion}, {duration}"
+                    details = []
+                    if conclusion.upper() in FAILED_STATES and item.get("id"):
+                        try:
+                            jid = item["id"]
+                            check_id = str(item.get("check_run_url") or "").rsplit("/", 1)[-1] or jid
+                            annotations = gh_json("api", f"repos/{{owner}}/{{repo}}/check-runs/{check_id}/annotations",
+                                                  timeout=5)
+                            details.extend(" ".join(row["message"].split())[:300] for row in annotations[:4]
+                                           if row.get("message"))
+                        except (Refused, subprocess.TimeoutExpired, ValueError):
+                            pass
+                        if number == attempts and any(re.search(
+                            r"runner.*lost communication|runner.*lost connection|exceeded.*(?:maximum|time limit)|"
+                            r"cancel(?:led|ed).*time(?:d?\s*out| limit)", note, re.I) for note in details
+                        ):
+                            infra.setdefault(run_id, set()).add(name)
+                        if number == attempts and conclusion == "timed_out":
+                            infra.setdefault(run_id, set()).add(name)
+                        try:
+                            log = gh("run", "view", run_id, "--job", str(jid), "--log-failed", timeout=5)
+                            failures = [line.split("\t")[-1].strip()[:240] for line in log.splitlines()
+                                        if re.search(r"\bFAIL\s+", line)]
+                            details.extend(list(dict.fromkeys(failures))[:6])
+                        except (Refused, subprocess.TimeoutExpired):
+                            details.append("Failed test log unavailable.")
+                    rows.append(summary + ("\n" + "\n".join(f"  - {detail}" for detail in details) if details else ""))
+        except (Refused, subprocess.TimeoutExpired, ValueError):
+            rows.append(f"- Run {run_id}: attempt details unavailable.")
+    return rows, infra
+
+
+def ci_attempt_text(job, ci):
+    record = (job.get("ci_reruns") or {}).get(ci["head"]) or {}
+    runs = set(record.get("runs") or []) | failed_actions_runs(ci)
+    names = set(record.get("failed") or {}) | set(ci["failing"])
+    if not runs:
+        return ""
+    rows, _ = actions_attempts(runs, names)
+    return "\n## Actions attempts\n" + "\n".join(rows) + "\n" if rows else ""
+
+
+def rerun_failed(job, ci, *, persist=None):
+    """Request a retry, persist its receipt, and spend extra retries only on runner failures."""
+    records = job.get("ci_reruns") or {}
+    previous = records.get(ci["head"]) or {}
+    issued = set(previous.get("runs") or [])
+    eligible = failed_actions_runs(ci) if not issued else set()
+    infra_count = previous.get("infra_count", 0)
+    if issued and infra_count < CONFIG.get("ci_infra_reruns", 1):
+        _, infra = actions_attempts(failed_actions_runs(ci) & issued, set(ci["failing"]))
+        for run_id, infrastructure_checks in infra.items():
+            failed = {name for name in ci["failing"] if ci["runs"].get(name) == run_id}
+            if failed <= infrastructure_checks and any(
+                ci["ended"].get(name) != previous["failed"].get(name) for name in failed
+            ):
+                eligible.add(run_id)
     done = []
-    for run_id in sorted(failed_actions_runs(ci)):
+    for run_id in sorted(eligible):
         result = run(["gh", "run", "rerun", run_id, "--failed"], check=False)
         if result.returncode == 0:
             done.append(run_id)
@@ -1428,12 +1499,25 @@ def rerun_failed(job, ci):
                   file=sys.stderr)
     if not done:
         return None
-    record = {"at": now(), "runs": done,
-              "failed": {n: ci["ended"].get(n, "") for n in ci["failing"] if ci["runs"].get(n) in done}}
+    record = {"at": now(), "runs": sorted(issued | set(done)),
+              "infra_count": infra_count + bool(issued.intersection(done)),
+              "failed": dict(previous.get("failed") or {})}
+    record["failed"].update({n: ci["ended"].get(n, "") for n in ci["failing"] if ci["runs"].get(n) in done})
     job.setdefault("ci_reruns", {})[ci["head"]] = record
-    save(job)
+    (persist or save)(job)
     return record
 
+
+def cmd_ci_rerun(job):
+    require(GITHUB and job.get("pr"), "CI reruns require a GitHub pull request")
+    require(not merge_waiting(job), "the factory is already waiting for this job's CI")
+    ci = ci_checks(job)
+    require(ci["verdict"] == "FAIL" and not ci["pending_runs"] & failed_actions_runs(ci),
+            "there is no completed failing Actions run to rerun")
+    if rerun_failed(job, ci):
+        print(f"{job['id']}: requested and recorded a rerun on {ci['head'][:7]}")
+    else:
+        die(f"{job['id']}: the failed checks have no available factory rerun")
 
 def passed_on_rerun(job, ci):
     """The checks that failed on this head, were rerun and passed: flaky."""
@@ -1447,8 +1531,7 @@ def approve_ci_rerun(job):
     ci = ci_checks(job)
     head = ci["head"]
     runs = failed_actions_runs(ci)
-    previous = (job.get("ci_reruns") or {}).get(head) or {}
-    if ci["verdict"] != "FAIL" or head != job.get("review_head") or not runs or previous.get("runs"):
+    if ci["verdict"] != "FAIL" or head != job.get("review_head") or not runs:
         return ci
     job["ci_wait"] = {"pid": os.getpid(), "start": proc_start(os.getpid()), "since": now(),
                       "head": head, "command": "advance"}
@@ -1458,13 +1541,16 @@ def approve_ci_rerun(job):
               flush=True)
         with unlocked(job):
             ci = wait_for_ci(job, head, wait_for_failed_runs=True)
-    if ci["verdict"] == "FAIL" and job["stage"] == "review" and ci["head"] == job.get("review_head") == head:
-        rerun = rerun_failed(job, ci)
-        if rerun:
-            print(f"{job['id']}: CI failed on PR #{job['pr']} ({', '.join(ci['failing'])}); rerunning once and "
-                  f"waiting, up to {CONFIG.get('ci_wait_minutes', 30)} min", flush=True)
-            with unlocked(job):
-                ci = wait_for_ci(job, head, rerun)
+    total = ci.get("waited", 0)
+    while ci["verdict"] == "FAIL" and job["stage"] == "review" and ci["head"] == job.get("review_head") == head:
+        if not (rerun := rerun_failed(job, ci)):
+            break
+        print(f"{job['id']}: CI failed on PR #{job['pr']} ({', '.join(ci['failing'])}); rerunning once and "
+              f"waiting, up to {CONFIG.get('ci_wait_minutes', 30)} min", flush=True)
+        with unlocked(job):
+            ci = wait_for_ci(job, head, rerun, wait_for_failed_runs=True)
+        total += ci["waited"]
+    ci["waited"] = total
     job.pop("ci_wait", None)
     save(job)
     return ci
@@ -1505,7 +1591,7 @@ def record_ci(job, head, ci):
     note += f"\n- Passed on rerun: {', '.join(flaky)}." if flaky else ""
     (round_dir(job) / "merge-ci.md").write_text(
         f"CI: {state}\nCOMMIT: {head}\n\n## Summary\n- {note}\n- Waited {int(ci['waited'])}s before merging.\n\n"
-        f"## Checks on PR #{job['pr']}\n" + ("\n".join(ci["rows"]) or "No checks reported.") + "\n")
+        f"## Checks on PR #{job['pr']}\n" + ("\n".join(ci["rows"]) or "No checks reported.") + "\n" + ci_attempt_text(job, dict(ci, head=head)))
 
 
 def pr_state(job):
@@ -5037,11 +5123,13 @@ def merge_ci(job):
         ci = wait_for_ci(job, head, grace=grace, wait_minutes=minutes, wait_for_failed_runs=True)
     if grace is not None and ci["verdict"] == "NONE":
         ci["no_ci"] = True
-    rerun = rerun_failed(job, ci) if ci["verdict"] == "FAIL" and job["stage"] == "merging" else None
-    if rerun:  # a flaky check shouldn't cost a builder round: FAIL only when it fails twice
+    total = ci["waited"]
+    while ci["verdict"] == "FAIL" and job["stage"] == "merging" and (rerun := rerun_failed(job, ci)):  # a flaky check shouldn't cost a builder round: FAIL only when it fails twice
         print(f"{job['id']}: CI failed ({', '.join(ci['failing'])}); rerunning once and waiting", flush=True)
         with unlocked(job):
-            ci = wait_for_ci(job, head, rerun, wait_minutes=minutes)
+            ci = wait_for_ci(job, head, rerun, wait_minutes=minutes, wait_for_failed_runs=True)
+        total += ci["waited"]
+    ci["waited"] = total
     job.pop("ci_wait", None)
     if job["stage"] != "merging":  # moved on while we waited: a human merged the PR, say
         save(job)
@@ -6576,6 +6664,8 @@ def main(argv):
                       "start a new builder worker")
         elif cmd == "merge" and len(args) == 1:
             cmd_merge(resolve(args[0]))
+        elif cmd == "ci-rerun" and len(args) == 1:
+            cmd_ci_rerun(resolve(args[0]))
         elif cmd == "main-ci" and len(args) == 1:
             cmd_main_ci(resolve(args[0]))
         elif cmd == "slices" and len(args) == 1:

@@ -6158,6 +6158,46 @@ PY
   )
 }
 
+t_ci_infra_retry_and_attempts() {
+  new_gh_repo infra-retry; gh_issue 1 One
+  local id
+  id=$(gh_to_approve 1) || return 1
+  PYTHONDONTWRITEBYTECODE=1 python3 - "$id" <<'PY'
+import sys
+from unittest.mock import patch
+sys.path.insert(0, "factory/bin")
+import job
+
+j = job.load(sys.argv[1])
+head = j["review_head"]
+url = "https://github.com/x/y/actions/runs/121/job/2"
+def state(result, ended):
+    return job.classify_checks([dict(name="Tests", status="COMPLETED", conclusion=result,
+                                     completedAt=ended, detailsUrl=url)], head)
+
+responses = iter([state("FAILURE", "first"), dict(state("FAILURE", "second"), waited=4),
+                  dict(state("SUCCESS", "third"), waited=6)])
+def fake_api(*args, **kwargs):
+    endpoint = args[1]
+    if endpoint.endswith("/annotations"):
+        return [{"message": "The self-hosted runner lost communication with the server"}]
+    if "/attempts/" in endpoint:
+        n = int(endpoint.split("/attempts/")[1].split("/")[0])
+        return {"jobs": [{"id": n, "name": "Tests", "conclusion": ["failure", "failure", "success"][n-1],
+                          "started_at": "2026-01-01T00:00:00Z", "completed_at": "2026-01-01T00:00:03Z"}]}
+    return {"run_attempt": 3 if j["ci_reruns"][head]["infra_count"] else 2}
+
+with patch.object(job, "ci_checks", lambda _: next(responses)), patch.object(job, "wait_for_ci", lambda *_a, **_kw: next(responses)),         patch.object(job, "gh_json", fake_api), patch.object(job, "gh", return_value="FAIL tests/example.test.ts"):
+    ci = job.approve_ci_rerun(j)
+    assert ci["verdict"] == "PASS" and ci["waited"] == 10
+    assert j["round"] == 1 and j["ci_reruns"][head]["infra_count"] == 1
+    text = job.ci_status(j, head, lambda: ci)
+    assert "attempt 3: success, 3s" in text
+    assert "runner lost communication" in text and "FAIL tests/example.test.ts" in text
+PY
+  [[ $(grep -c '^run rerun 121' "$GH_LOG") == 2 ]]
+}
+
 # ---- runner ----------------------------------------------------------------
 
 selected=("$@")
