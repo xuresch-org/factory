@@ -41,8 +41,9 @@ file goes there.
    screenshots and other evidence they link stay in the reviewed round.
 3. `accepted.md`, when it exists: one line per pause a human resumed, with
    what they accepted (the spec of a high-risk job, new dependencies, more
-   budget), and the human's yes or no to each deviation the factory asked
-   about at READY. `job.json`'s `dependencies_approved` lists the dependencies.
+   budget), the human's numbered answers to spec.md `## Needs a human`
+   (`answered spec question <n>: yes`, or `<n>. <result>` under a resume),
+   and their yes or no to each deviation the factory asked about at READY. `job.json`'s `dependencies_approved` lists the dependencies.
 4. The change: `git log --oneline <base>..HEAD` and `git diff <base>...HEAD`.
 
 ## Decide
@@ -98,7 +99,9 @@ the factory's comment "questions for a human while <job> builds" that answers
 the item. Check the code against that answer: when it answers differently from
 the spec's default and the code follows the default, ESCALATE and say so.
 An item nobody answered is a reason to ESCALATE, quoting it, even when
-everything else passes. An item a human assigned to themselves
+everything else passes. An item marked `Default builds: yes` was built on
+its default: a `no` or no answer is a reason to ESCALATE; your prompt lists
+those still open. An item a human assigned to themselves
 in a `feedback-*.md` ("stays a human step", "I run the migration after the
 merge") is answered too: list it under `## For the human` as a step for after
 the merge. By itself it is no reason to ESCALATE.

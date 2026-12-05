@@ -14,8 +14,11 @@ criteria.
   affected test and no changed test with a matching file name.
   `## Tests for the change` lists them. Weigh each one against the spec's
   acceptance criteria before you raise it as a finding.
-- A test file the gate log lists without a verdict (`result unknown`) is
-  neither passed nor failed: check it yourself before you rely on it.
+- A `Test:` claim's gate-log note says what ran: `case passed` or
+  `case failed` is the named test's own result; `file passed` or `file
+  failed` covers only its file. `result unknown` (a file that ran without
+  case results, or one a repeat header or command only names) is neither
+  passed nor failed: check it yourself before you rely on it.
 - `## Inputs` names what the script couldn't read (a missing build.md, no
   CodeGraph index, no LCOV file, a `Test` reference it can't parse). A
   section left empty for that reason is no evidence either way.
