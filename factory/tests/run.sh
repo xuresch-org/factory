@@ -81,7 +81,7 @@ c["builder"]["fallback_on_changes_from"] = ["ux", "ui"]
 json.dump(c, open(p, "w"), indent=2)
 EOF
   mkdir -p .scratch/f/issues
-  printf '/factory/jobs/\n/.worktrees/\n/target/\n' > .gitignore
+  printf '__pycache__/\n/factory/jobs/\n/.worktrees/\n/target/\n' > .gitignore
   echo base > x.txt
 }
 
@@ -3777,6 +3777,7 @@ t_main_ci_watches_configured_bases() {
     commit_all
     factory/bin/update "$FACTORY_SRC/.." --force >/dev/null &&
     check "update keeps the branch list" "$(config_value "repr(c['main_ci'])")" "['master']" || return 1
+    commit_all && git push -q origin master || return 1
     id=$(gh_to_merging 1) || return 1
     check "created on the named base" "$(field "$id" "d['base']")" "$base" || return 1
     main_checks commit-checks.json success
@@ -4003,7 +4004,7 @@ t_warn_dirty_protected_paths() {
   out=$(J merge "$id" 2>&1) || return 1
   check "warns when merging" "$out" "$warning" &&
   [[ $(grep -c '^warning: uncommitted protected paths' <<< "$out") == 1 ]] &&
-  check "still merges" "$out" "merged PR #"
+  check "dirty checks block merge" "$out" "GATE: STALE CHECKS"
 }
 
 protected_intake() {  # protected_intake <job> <file>...: intake says the whole change is in protected files
@@ -6069,6 +6070,31 @@ assert "[should]" in code and "contradiction" in code and "untested" in code
 assert "ESCALATE" in approver and "contradiction" in approver and "untested" in approver
 assert "Test:" in builder and "contradiction" in builder
 PY
+}
+
+t_gate_refuses_stale_factory_tree() {
+  new_gh_repo stale-checks; gh_issue 1 One
+  local id rc=0 before out tip
+  id=$(gh_to_gate 1 work.txt work) || return 1
+  before=$(git rev-parse HEAD)
+  tip=$("$GH/land" factory/remote-marker current) || return 1
+  out=$(J next) || return 1
+  check "warns before gate runs" "$out" "GATE: STALE CHECKS" &&
+  [[ $(J next) != *"GATE: STALE CHECKS"* ]] || return 1
+  out=$(factory/bin/gate "$id") || rc=$?
+  [[ $rc == 4 && ! -s "$GATES_LOG" && $(git rev-parse HEAD) == "$before" ]] &&
+  check "clean checkout gets the update command" "$out" "merge --ff-only origin/master" &&
+  check "stale verdict is recorded" "$(cat "factory/jobs/$id/round-1/checks.md")" "GATE: STALE CHECKS" &&
+  check "job next shows the stopped gate" "$(J next "$id")" "GATE: STALE CHECKS" || return 1
+  echo dirty > unrelated
+  rc=0
+  out=$(factory/bin/gate "$id") || rc=$?
+  [[ $rc == 4 && ! -s "$GATES_LOG" ]] &&
+  check "dirty checkout names the reason" "$out" "main checkout has local changes" || return 1
+  rm unrelated
+  git merge --ff-only "$tip" >/dev/null &&
+  factory/bin/gate "$id" >/dev/null &&
+  [[ $(cat "$GATES_LOG") == round ]]
 }
 
 # ---- runner ----------------------------------------------------------------

@@ -46,8 +46,10 @@ import sys
 import time
 from pathlib import Path
 
+sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import heavy  # noqa: E402
+import job as factory_job  # noqa: E402
 import jobfiles  # noqa: E402  (factory/bin/jobfiles.py: how a job folder reads)
 import report_job  # noqa: E402
 
@@ -320,6 +322,18 @@ def run_gate(job, merge):
         if preflight.returncode:
             sys.exit(3 if preflight.returncode == 3 else 2)
         (round_dir / "checks.md").unlink(missing_ok=True)
+    try:
+        stale = factory_job.stale_checks(factory_job.jbase(job))
+    except factory_job.Refused as error:
+        stale = None, str(error)
+    if stale:
+        _, reason = stale
+        path = round_dir / ("merge-checks.md" if merge else "checks.md")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"GATE: STALE CHECKS\n\n## Summary\n- {reason}\n")
+        print(f"GATE: STALE CHECKS ({job_id}): {reason}")
+        factory_job.notify(f"{job_id}: GATE: STALE CHECKS", reason)
+        sys.exit(4)
     # Local trackers have no remote: the job records which base ref it forked from.
     base_ref = job.get("base_ref", f"origin/{CONFIG['base_branch']}")
     stripped = strip_trailers(worktree, base_ref, job["branch"], bool(job.get("pr")))

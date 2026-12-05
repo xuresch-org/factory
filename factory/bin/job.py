@@ -1235,6 +1235,43 @@ def fetch_base(branch, cwd=REPO):
     raise Refused(f"`git fetch origin {branch}` failed: {(res.stderr or res.stdout).strip()}")
 
 
+def stale_checks(base):
+    """Return the fetched tip and the reason the checkout cannot judge it."""
+    if not GITHUB:
+        return None
+    remote = f"origin/{base}"
+    fetch_base(base)
+    tip = run(["git", "rev-parse", remote]).stdout.strip()
+    trees = [run(["git", "rev-parse", "--verify", f"{ref}:factory"], check=False)
+             for ref in ("HEAD", tip)]
+    dirty_checks = run(["git", "status", "--porcelain", "--", "factory/checks.sh"]).stdout.strip()
+    if not dirty_checks and all(tree.returncode == 0 for tree in trees) and trees[0].stdout == trees[1].stdout:
+        return None
+    if dirty_checks or run(["git", "status", "--porcelain"]).stdout.strip():
+        reason = "The main checkout has local changes. Resolve them before updating the checkout."
+    elif run(["git", "merge-base", "--is-ancestor", "HEAD", tip], check=False).returncode == 0:
+        reason = f"Fast-forward the main checkout with `git -C {shlex.quote(str(REPO))} merge --ff-only {shlex.quote(remote)}`."
+    else:
+        reason = f"The main checkout cannot fast-forward to {remote}. Reconcile the checkout with that branch."
+    return tip, reason
+
+
+def warn_stale_checks(base):
+    try:
+        stale = stale_checks(base)
+    except Refused:
+        return  # the gate reports fetch failures when a job needs this base
+    if stale:
+        tip, reason = stale
+        warnings = JOBS / ".stale-checks"
+        warnings.mkdir(parents=True, exist_ok=True)
+        try:
+            (warnings / tip).touch(exist_ok=False)
+        except FileExistsError:
+            return
+        print(f"warning: GATE: STALE CHECKS for origin/{base}. {reason}")
+
+
 FAILED_STATES = {"FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE"}
 PENDING_STATES = {"PENDING", "QUEUED", "IN_PROGRESS", "EXPECTED", "WAITING", "REQUESTED", ""}
 
@@ -4878,6 +4915,9 @@ def merge_job(job):
             wait.seek(0)
             if recorded := wait.read():
                 add_heavy_wait(job, "gate", *json.loads(recorded))
+        if gate.returncode == 4:
+            print(gate.stdout.strip())
+            return
         if gate.returncode != 0:
             return finish_failure("recoverable", f"The gate failed after syncing with {jbase(job)}. "
                                   f"See round-{job['round']}/merge-checks.md and merge-checks.log.\n\n{gate.stdout.strip()}")
@@ -6203,6 +6243,13 @@ def next_gate(job, since):
     rd = round_dir(job)
     if jobfiles.round_gate_running(rd):
         return [("wait", "round gate is running")]
+    checks = rd / "checks.md"
+    try:
+        if first_line(checks) == "GATE: STALE CHECKS":
+            reason = first_text_line(section(checks, "Summary"))
+            return [("tell", f"GATE: STALE CHECKS. {reason} Once fixed, run factory/bin/gate {job['id']} --background.")]
+    except (OSError, UnicodeDecodeError):
+        pass  # the lifecycle reports unreadable checks as an invalid verdict
     return [decision_step(job, transition_decision(job))]
 
 
@@ -6325,6 +6372,7 @@ def cmd_next(args):
     if args:
         job = resolve(args[0])
         warn_dirty_protected_paths(jbase(job))
+        warn_stale_checks(jbase(job))
         for verb, what in steps_and_comments(job):
             print(f"{job['id']}: {verb}: {what}")
         if name := job.get("structure_review"):
@@ -6336,6 +6384,8 @@ def cmd_next(args):
     warn_dirty_protected_paths(BASE)
     every = all_jobs()
     jobs = [j for j in every if j["stage"] not in TERMINAL]
+    for base in sorted({BASE, *(jbase(j) for j in jobs)}):
+        warn_stale_checks(base)
     for j in jobs:
         print(f"{j['id']}: " + "; ".join(f"{verb}: {what}" for verb, what in steps_and_comments(j)))
     for j, alert in main_ci_alerts(every):
