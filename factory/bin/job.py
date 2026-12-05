@@ -36,6 +36,9 @@ Usage:
                                  rerun once per commit; CI fails only when a check fails twice. A
                                  conflict, a failing gate or CI goes back to build; CI still pending
                                  at the timeout, to a human
+  job ci-rerun <job>             request and record a retry of the PR's failed Actions runs
+  job stalled                  report stalled jobs without starting their next steps
+  job bisect [<base>]           bisect red push CI in a temporary worktree and report the job
   job main-ci <job>              after a merge on GitHub (job merge starts it in the background): wait
                                  for the CI on the base branch at the merge commit, rerun a failing
                                  Actions run once, write round-N/main-ci.md and job.json main_ci; on
@@ -112,6 +115,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -126,6 +130,8 @@ import codegraph_tools  # noqa: E402
 import heavy  # noqa: E402
 import session_usage  # noqa: E402  (factory/bin/session_usage.py)
 import jobfiles  # noqa: E402  (factory/bin/jobfiles.py: how a job folder reads)
+import report_job  # noqa: E402
+import project_skills  # noqa: E402
 import lifecycle  # noqa: E402
 from jobfiles import first_line, header, section  # noqa: E402
 from lifecycle import REJECTABLE, TERMINAL, WAITING  # noqa: E402
@@ -701,7 +707,7 @@ def busy(job):
     return busy_note(_busy[job["id"]]) if job["id"] in _busy else None
 
 
-def take_lock(job_id):
+def take_lock(job_id, *, wait=True):
     """Hold <job>'s lock until this process exits. Tries for LOCK_WAIT_SECONDS;
     then a nonblocking command gives up (False). Other commands name the
     lock holder and wait."""
@@ -713,6 +719,9 @@ def take_lock(job_id):
             break
         except BlockingIOError:
             pass
+        if not wait:
+            f.close()
+            return False
         if time.monotonic() < deadline:
             time.sleep(0.1)
             continue
@@ -770,7 +779,8 @@ def record_run(job, command, run_id, exit_code=None):
     """Keep process timings on the stage where they began, even if it moved on."""
     history = job["history"]
     if exit_code is None:
-        history[-1].setdefault("runs", []).append({"command": command, "id": run_id, "started": now()})
+        history[-1].setdefault("runs", []).append({"command": command, "id": run_id, "started": now(),
+                                                   "pid_start": proc_start(int(run_id.partition("-")[0]))})
     else:
         run_info = next((item for entry in reversed(history) for item in entry.get("runs", ())
                          if item["id"] == run_id and item["command"] == command), None)
@@ -1235,6 +1245,43 @@ def fetch_base(branch, cwd=REPO):
     raise Refused(f"`git fetch origin {branch}` failed: {(res.stderr or res.stdout).strip()}")
 
 
+def stale_checks(base):
+    """Return the fetched tip and the reason the checkout cannot judge it."""
+    if not GITHUB:
+        return None
+    remote = f"origin/{base}"
+    fetch_base(base)
+    tip = run(["git", "rev-parse", remote]).stdout.strip()
+    trees = [run(["git", "rev-parse", "--verify", f"{ref}:factory"], check=False)
+             for ref in ("HEAD", tip)]
+    dirty_checks = run(["git", "status", "--porcelain", "--", "factory/checks.sh"]).stdout.strip()
+    if not dirty_checks and all(tree.returncode == 0 for tree in trees) and trees[0].stdout == trees[1].stdout:
+        return None
+    if dirty_checks or run(["git", "status", "--porcelain"]).stdout.strip():
+        reason = "The main checkout has local changes. Resolve them before updating the checkout."
+    elif run(["git", "merge-base", "--is-ancestor", "HEAD", tip], check=False).returncode == 0:
+        reason = f"Fast-forward the main checkout with `git -C {shlex.quote(str(REPO))} merge --ff-only {shlex.quote(remote)}`."
+    else:
+        reason = f"The main checkout cannot fast-forward to {remote}. Reconcile the checkout with that branch."
+    return tip, reason
+
+
+def warn_stale_checks(base):
+    try:
+        stale = stale_checks(base)
+    except Refused:
+        return  # the gate reports fetch failures when a job needs this base
+    if stale:
+        tip, reason = stale
+        warnings = JOBS / ".stale-checks"
+        warnings.mkdir(parents=True, exist_ok=True)
+        try:
+            (warnings / tip).touch(exist_ok=False)
+        except FileExistsError:
+            return
+        print(f"warning: GATE: STALE CHECKS for origin/{base}. {reason}")
+
+
 FAILED_STATES = {"FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE"}
 PENDING_STATES = {"PENDING", "QUEUED", "IN_PROGRESS", "EXPECTED", "WAITING", "REQUESTED", ""}
 
@@ -1313,8 +1360,9 @@ def ci_status(job, head=None, checks=None):
     flaky = passed_on_rerun(job, ci)
     return (f"CI: {verdict}\n{commit}\n" + (f"Passed on rerun: {', '.join(flaky)}\n\n" if flaky else "")
             + ("The PR conflicts with its base.\n\n" if conflict else "")
+            + (f"Waited {int(ci['waited'])}s for CI.\n\n" if ci.get("waited") else "")
             + f"## Checks on PR #{job['pr']}\n" + ("\n".join(ci["rows"]) or "No checks reported.")
-            + "\n")
+            + "\n" + ci_attempt_text(job, ci))
 
 
 def ci_poll_seconds():
@@ -1371,18 +1419,87 @@ def wait_for_ci(job, head, rerun=None, checks=None, grace=None, max_wait=None, *
         time.sleep(min(ci_poll_seconds(), max(0, limit - (time.monotonic() - start))))
 
 
-def rerun_failed(job, ci):
-    """Rerun the GitHub Actions runs behind the failing checks (`gh run rerun
-    <run> --failed`), at most once per commit: job.json `ci_reruns`, keyed by the
-    head sha, remembers it. Saves the job. Returns the record ({at, runs, failed:
-    {check: completedAt}}) for wait_for_ci, or None when nothing was rerun: the
-    commit had its rerun, or no failing check has an Actions run (an external
-    status), or every rerun call failed."""
-    reruns = job.get("ci_reruns") or {}
-    if (reruns.get(ci["head"]) or {}).get("runs"):
-        return None
+def actions_attempts(run_ids, names):
+    """Gather failed check evidence without making it a dependency for CI."""
+    rows, infra = [], {}
+    for run_id in sorted(run_ids):
+        try:
+            path = f"repos/{{owner}}/{{repo}}/actions/runs/{run_id}"
+            workflow = gh_json("api", path, timeout=5)
+            if not isinstance(workflow, dict) or not isinstance(workflow.get("run_attempt"), int):
+                rows.append(f"- Run {run_id}: attempt details unavailable.")
+                continue
+            attempts = workflow["run_attempt"]
+            for number in range(1, attempts + 1):
+                payload = gh_json("api", f"{path}/attempts/{number}/jobs?per_page=100", timeout=5)
+                jobs = payload.get("jobs") or [] if isinstance(payload, dict) else []
+                for item in jobs:
+                    name = item.get("name")
+                    conclusion = item.get("conclusion") or "pending"
+                    if name not in names:
+                        continue
+                    start, end = item.get("started_at"), item.get("completed_at")
+                    seconds = max(0, int(entry_time({"at": end}) - entry_time({"at": start}))) if start and end else None
+                    duration = f"{seconds}s" if seconds is not None else "duration unavailable"
+                    summary = f"- {name}, run {run_id}, attempt {number}: {conclusion}, {duration}"
+                    details = []
+                    if conclusion.upper() in FAILED_STATES and item.get("id"):
+                        try:
+                            jid = item["id"]
+                            check_id = str(item.get("check_run_url") or "").rsplit("/", 1)[-1] or jid
+                            annotations = gh_json("api", f"repos/{{owner}}/{{repo}}/check-runs/{check_id}/annotations",
+                                                  timeout=5)
+                            details.extend(" ".join(row["message"].split())[:300] for row in annotations[:4]
+                                           if row.get("message"))
+                        except (Refused, subprocess.TimeoutExpired, ValueError):
+                            pass
+                        if number == attempts and any(re.search(
+                            r"runner.*lost communication|runner.*lost connection|exceeded.*(?:maximum|time limit)|"
+                            r"cancel(?:led|ed).*time(?:d?\s*out| limit)", note, re.I) for note in details
+                        ):
+                            infra.setdefault(run_id, set()).add(name)
+                        if number == attempts and conclusion == "timed_out":
+                            infra.setdefault(run_id, set()).add(name)
+                        try:
+                            log = gh("run", "view", run_id, "--job", str(jid), "--log-failed", timeout=5)
+                            failures = [line.split("\t")[-1].strip()[:240] for line in log.splitlines()
+                                        if re.search(r"\bFAIL\s+", line)]
+                            details.extend(list(dict.fromkeys(failures))[:6])
+                        except (Refused, subprocess.TimeoutExpired):
+                            details.append("Failed test log unavailable.")
+                    rows.append(summary + ("\n" + "\n".join(f"  - {detail}" for detail in details) if details else ""))
+        except (Refused, subprocess.TimeoutExpired, ValueError):
+            rows.append(f"- Run {run_id}: attempt details unavailable.")
+    return rows, infra
+
+
+def ci_attempt_text(job, ci):
+    record = (job.get("ci_reruns") or {}).get(ci["head"]) or {}
+    runs = set(record.get("runs") or []) | failed_actions_runs(ci)
+    names = set(record.get("failed") or {}) | set(ci["failing"])
+    if not runs:
+        return ""
+    rows, _ = actions_attempts(runs, names)
+    return "\n## Actions attempts\n" + "\n".join(rows) + "\n" if rows else ""
+
+
+def rerun_failed(job, ci, *, persist=None):
+    """Request a retry, persist its receipt, and spend extra retries only on runner failures."""
+    records = job.get("ci_reruns") or {}
+    previous = records.get(ci["head"]) or {}
+    issued = set(previous.get("runs") or [])
+    eligible = failed_actions_runs(ci) if not issued else set()
+    infra_count = previous.get("infra_count", 0)
+    if issued and infra_count < CONFIG.get("ci_infra_reruns", 1):
+        _, infra = actions_attempts(failed_actions_runs(ci) & issued, set(ci["failing"]))
+        for run_id, infrastructure_checks in infra.items():
+            failed = {name for name in ci["failing"] if ci["runs"].get(name) == run_id}
+            if failed <= infrastructure_checks and any(
+                ci["ended"].get(name) != previous["failed"].get(name) for name in failed
+            ):
+                eligible.add(run_id)
     done = []
-    for run_id in sorted(failed_actions_runs(ci)):
+    for run_id in sorted(eligible):
         result = run(["gh", "run", "rerun", run_id, "--failed"], check=False)
         if result.returncode == 0:
             done.append(run_id)
@@ -1391,12 +1508,25 @@ def rerun_failed(job, ci):
                   file=sys.stderr)
     if not done:
         return None
-    record = {"at": now(), "runs": done,
-              "failed": {n: ci["ended"].get(n, "") for n in ci["failing"] if ci["runs"].get(n) in done}}
+    record = {"at": now(), "runs": sorted(issued | set(done)),
+              "infra_count": infra_count + bool(issued.intersection(done)),
+              "failed": dict(previous.get("failed") or {})}
+    record["failed"].update({n: ci["ended"].get(n, "") for n in ci["failing"] if ci["runs"].get(n) in done})
     job.setdefault("ci_reruns", {})[ci["head"]] = record
-    save(job)
+    (persist or save)(job)
     return record
 
+
+def cmd_ci_rerun(job):
+    require(GITHUB and job.get("pr"), "CI reruns require a GitHub pull request")
+    require(not merge_waiting(job), "the factory is already waiting for this job's CI")
+    ci = ci_checks(job)
+    require(ci["verdict"] == "FAIL" and not ci["pending_runs"] & failed_actions_runs(ci),
+            "there is no completed failing Actions run to rerun")
+    if rerun_failed(job, ci):
+        print(f"{job['id']}: requested and recorded a rerun on {ci['head'][:7]}")
+    else:
+        die(f"{job['id']}: the failed checks have no available factory rerun")
 
 def passed_on_rerun(job, ci):
     """The checks that failed on this head, were rerun and passed: flaky."""
@@ -1410,8 +1540,7 @@ def approve_ci_rerun(job):
     ci = ci_checks(job)
     head = ci["head"]
     runs = failed_actions_runs(ci)
-    previous = (job.get("ci_reruns") or {}).get(head) or {}
-    if ci["verdict"] != "FAIL" or head != job.get("review_head") or not runs or previous.get("runs"):
+    if ci["verdict"] != "FAIL" or head != job.get("review_head") or not runs:
         return ci
     job["ci_wait"] = {"pid": os.getpid(), "start": proc_start(os.getpid()), "since": now(),
                       "head": head, "command": "advance"}
@@ -1421,13 +1550,16 @@ def approve_ci_rerun(job):
               flush=True)
         with unlocked(job):
             ci = wait_for_ci(job, head, wait_for_failed_runs=True)
-    if ci["verdict"] == "FAIL" and job["stage"] == "review" and ci["head"] == job.get("review_head") == head:
-        rerun = rerun_failed(job, ci)
-        if rerun:
-            print(f"{job['id']}: CI failed on PR #{job['pr']} ({', '.join(ci['failing'])}); rerunning once and "
-                  f"waiting, up to {CONFIG.get('ci_wait_minutes', 30)} min", flush=True)
-            with unlocked(job):
-                ci = wait_for_ci(job, head, rerun)
+    total = ci.get("waited", 0)
+    while ci["verdict"] == "FAIL" and job["stage"] == "review" and ci["head"] == job.get("review_head") == head:
+        if not (rerun := rerun_failed(job, ci)):
+            break
+        print(f"{job['id']}: CI failed on PR #{job['pr']} ({', '.join(ci['failing'])}); rerunning once and "
+              f"waiting, up to {CONFIG.get('ci_wait_minutes', 30)} min", flush=True)
+        with unlocked(job):
+            ci = wait_for_ci(job, head, rerun, wait_for_failed_runs=True)
+        total += ci["waited"]
+    ci["waited"] = total
     job.pop("ci_wait", None)
     save(job)
     return ci
@@ -1468,7 +1600,7 @@ def record_ci(job, head, ci):
     note += f"\n- Passed on rerun: {', '.join(flaky)}." if flaky else ""
     (round_dir(job) / "merge-ci.md").write_text(
         f"CI: {state}\nCOMMIT: {head}\n\n## Summary\n- {note}\n- Waited {int(ci['waited'])}s before merging.\n\n"
-        f"## Checks on PR #{job['pr']}\n" + ("\n".join(ci["rows"]) or "No checks reported.") + "\n")
+        f"## Checks on PR #{job['pr']}\n" + ("\n".join(ci["rows"]) or "No checks reported.") + "\n" + ci_attempt_text(job, dict(ci, head=head)))
 
 
 def pr_state(job):
@@ -2220,6 +2352,7 @@ def observe_transition(job, target=None, *, reading=None, review_ci=None):
                 return facts(problem=f"slices {', '.join(open_slices)} aren't merged yet: "
                                      f"see `factory/bin/job slices {job['id']}`")
             try:
+                require_browser_screenshots(job, path)
                 answers = observe_builder_answers(job, path)
                 dirty = bool(git(job, "status", "--porcelain").stdout.strip())
                 if dirty:
@@ -2394,6 +2527,37 @@ def reopen_intake(job):
 
 def set_slices(job, slices):
     job["slices"] = slices
+
+
+BROWSER_CHECK = re.compile(
+    r"\bbrowser(?:\s*:|[ -]+(?:check(?:ed)?|evidence|QA|setup)\b)"
+    r"|\b(?:checked|validated|verified|confirmed|observed|tested).{0,35}"
+    r"\b(?:in|with|using) (?:a |the )?(?:browser|agent-browser|Chrome|Chromium|Firefox|WebKit)\b",
+    re.I,
+)
+BROWSER_SKIPPED = re.compile(
+    r"\b(?:not|never) (?:seen|checked|verified|tested) in (?:a |the )?browser"
+    r"|\b(?:no|skipped) browser (?:QA|check|evidence)", re.I,
+)
+SCREENSHOT_REF = re.compile(
+    r"`([^`\n]+\.(?:png|jpe?g|webp|gif))`|((?:[\w./-]+/)?[\w.-]+\.(?:png|jpe?g|webp|gif))(?![\w.])", re.I,
+)
+
+
+def require_browser_screenshots(job, path):
+    folder = path.parent.resolve()
+    round_folder = round_dir(job).resolve()
+    for number, criterion in enumerate(report_job.acceptance_criteria(path.read_text()), 1):
+        if not BROWSER_CHECK.search(criterion) or BROWSER_SKIPPED.search(criterion):
+            continue
+        candidates = [
+            (base / (quoted or bare)).resolve()
+            for quoted, bare in SCREENSHOT_REF.findall(criterion)
+            for base in (folder, round_folder, round_folder / "screenshots", REPO)
+        ]
+        require(any(candidate.is_relative_to(folder) and candidate.is_file() for candidate in candidates),
+                f"build.md acceptance criterion {number} was checked in a browser but cites no existing screenshot "
+                "in the job folder")
 
 
 def observe_builder_answers(job, path):
@@ -2634,7 +2798,7 @@ def finish_transition(job, stage, reason):
     if after:
         pause(job, after, stage)
         stage = "paused"
-        reason = f"paused after {after}: {reason}"
+        reason = f"paused after {after}: {spec_pause_reason(job) if after == 'spec' else reason}"
     elif stage == "build" and old in {"spec", "gate", "review", "approve", "needs-human", "merging"}:
         sync_with_base(job)  # a paused job syncs when it resumes
     if stage == "build" and old in {"spec", "paused"}:
@@ -3428,9 +3592,75 @@ def new_dependencies(job):
     return spec_bullets(job, "New dependencies")
 
 
+SAFE_DEFAULT = re.compile(r"(?:\*\*)?\bDefault builds\s*:\s*(?:\*\*)?yes\b(?:\*\*)?[.;]?", re.I)
+
+
+def human_questions(job):
+    """Return spec questions in their original order with their default-build marker."""
+    path = job_dir(job["id"]) / "spec.md"
+    body = section(path, "Needs a human") if path.is_file() else ""
+    items = re.split(r"^[-*] +", body or "", flags=re.M)[1:]
+    return [(" ".join(SAFE_DEFAULT.sub("", item).split()), bool(SAFE_DEFAULT.search(item))) for item in items]
+
+
 def needs_a_human(job):
-    """What only a human can check or do before this job ships (spec.md `## Needs a human`)."""
-    return spec_bullets(job, "Needs a human")
+    return [text for text, _ in human_questions(job)]
+
+
+def default_questions(job):
+    return {str(number): text for number, (text, safe) in enumerate(human_questions(job), 1) if safe}
+
+
+def human_questions_prompt(job, items):
+    heading = f"### Factory: questions for a human while {job['id']} builds"
+    return heading + "\n\n" + "\n".join(f"{i}. {item}" for i, item in enumerate(items, 1))
+
+
+def open_default_questions(job, *, record=False):
+    questions = default_questions(job)
+    if not questions:
+        return ""
+    items = needs_a_human(job)
+    asked = job.get("human_asked") or {}
+    replies = {}
+    pattern = re.compile(r"^\s*(?:[-*]\s+)?(?:Q)?([1-9]\d*)[.:)]\s*(yes|no)\b", re.I)
+    for accepted in job.get("accepted") or []:
+        if accepted["after"] != "spec" or accepted.get("questions") != items:
+            continue
+        for line in accepted.get("answers", []):
+            if match := pattern.match(line):
+                replies[match[1]] = (match[2].lower(), accepted["by"])
+    issue = fetch_issue(job["issue"])
+    if asked.get("items") == items:
+        prompt = human_questions_prompt(job, items)
+        asked_here = GITHUB  # local comments have no timestamp; use the question block as the boundary
+        for comment in issue["comments"]:
+            body = comment["body"]
+            if body.startswith(MARKER):
+                if not GITHUB and body.removeprefix(MARKER).lstrip().startswith(prompt + "\n"):
+                    asked_here = True
+                continue
+            if not asked_here or not trusted(issue, comment):
+                continue
+            if GITHUB and comment["createdAt"] < asked["at"]:
+                continue
+            for line in answer_lines(comment["body"]):
+                if match := pattern.match(line):
+                    replies[match[1]] = (match[2].lower(), comment["author"]["login"])
+    f = job_dir(job["id"]) / "accepted.md"
+    history = f.read_text().splitlines() if f.exists() else []
+    unresolved = []
+    for number, text in questions.items():
+        answer, author = replies.get(number, ("", ""))
+        if record and answer:
+            entry = f"- @{author} answered spec question {number}: {answer} for {text}"
+            previous = next((line for line in reversed(history) if line.endswith(f" for {text}")
+                             and f"answered spec question {number}:" in line), "")
+            if previous != entry:
+                append_acceptance(job, entry + "\n")
+        if answer != "yes":
+            unresolved.append(f"{number}. {text}" + (" (default declined)" if answer else " (unanswered)"))
+    return "Safe-default questions need your approval:\n\n" + "\n".join(unresolved) if unresolved else ""
 
 
 def ask_human_early(job):
@@ -3439,17 +3669,16 @@ def ask_human_early(job):
     while the builder works instead of after the approver stops. Not when a human
     already resumed a hold after the spec (accepted.md has their answers), nor
     twice for the same items. The approver reads the replies in issue.md."""
-    items = needs_a_human(job) if GITHUB else []  # locally the session asks the user itself
+    items = needs_a_human(job)
     if not items or items == (job.get("human_asked") or {}).get("items"):
         return
-    if any(a.get("after") == "spec" for a in job.get("accepted") or []):
+    if not default_questions(job) and any(a.get("after") == "spec" for a in job.get("accepted") or []):
         return
-    TICKETS.comment(job["issue"],
-            f"### Factory: questions for a human while {job['id']} builds\n\n"
-            + "\n".join(f"{i}. {t}" for i, t in enumerate(items, 1))
+    at = now()
+    TICKETS.comment(job["issue"], human_questions_prompt(job, items)
             + "\n\nReply here, numbered like the list. The build goes on meanwhile; an item still open "
               "when the job is ready to merge stops it for you then.")
-    job["human_asked"] = {"at": now(), "items": items}
+    job["human_asked"] = {"at": at, "items": items}
     notify(f"Factory: {job['id']} (#{job['issue']}) has {len(items)} question(s) for you",
            f"{items[0]}" + (f" (+{len(items) - 1} more)" if len(items) > 1 else "")
            + "\nAnswer on the issue; the build goes on meanwhile.", "default", link_of(job), ["question"])
@@ -3464,6 +3693,17 @@ def deviation_key(text):
     return " ".join(text.split())
 
 
+def answer_lines(text):
+    fence = ""
+    for line in text.splitlines():
+        marker = line.lstrip()[:3]
+        if marker in {"```", "~~~"} and (not fence or marker == fence):
+            fence = "" if fence else marker
+            continue
+        if not fence:
+            yield line
+
+
 def record_deviation_answers(job, issue, items=()):
     questions = job.get("deviation_questions") or {}
     texts = {deviation_key(item): item for item in items}
@@ -3473,14 +3713,7 @@ def record_deviation_answers(job, issue, items=()):
         if comment["body"].startswith(MARKER) or not trusted(issue, comment):
             continue
         at, author = comment["createdAt"], comment["author"]["login"]
-        fence = ""
-        for line in comment["body"].splitlines():
-            marker = line.lstrip()[:3]
-            if marker in {"```", "~~~"} and (not fence or marker == fence):
-                fence = "" if fence else marker
-                continue
-            if fence:
-                continue
+        for line in answer_lines(comment["body"]):
             line = re.sub(r"^\s*[-*+]\s+", "", line.strip())
             if match := DEVIATION_REPLY.match(line):
                 number, answer = match.groups()
@@ -3564,11 +3797,32 @@ def hold_point(job, old, stage):
             holds.add("spec")
     if old == "intake" and stage == "spec" and "intake" in holds:
         return "intake"
-    if old == "spec" and stage == "build" and "spec" in holds:
+    unmarked = any(not safe for _, safe in human_questions(job)) if old == "spec" and stage == "build" else False
+    security = "security" in ((job.get("intake") or {}).get("surfaces") or [])
+    if old == "spec" and stage == "build" and ("spec" in holds or unmarked or (security and needs_a_human(job))):
         return "spec"
     if old == "spec" and stage == "build" and new_dependencies(job):
         return "dependencies"  # a human approves new dependencies before anything is built
     return None
+
+
+def spec_pause_reason(job):
+    hold = CONFIG.get("hold", {})
+    risk = (job.get("intake") or {}).get("risk")
+    items = needs_a_human(job)
+    causes = []
+    if risk in hold.get("after_spec_risk", []) and (items or not hold.get("only_when_needed", True)):
+        causes.append(f"{risk} risk hold (hold.after_spec_risk)")
+    if "spec" in (job.get("holds") or []):
+        causes.append("ticket requests a spec hold")
+    titles = [f"{i}. {item.split(':', 1)[0].strip()[:55]}" for i, item in enumerate(items, 1)]
+    for i, title in enumerate(titles):
+        more = f"; and {len(titles) - i - 1} more questions" if i + 1 < len(titles) else ""
+        if len("; ".join([*causes, title]) + more) > 175:
+            causes.append(f"{'and ' if i else ''}{len(titles) - i} more questions")
+            break
+        causes.append(title)
+    return "; ".join(causes) or "operator review"
 
 
 def pause(job, after, resume):
@@ -3633,15 +3887,20 @@ def record_acceptance(job, after, edited, note):
     what = {"intake": "intake.md", "spec": "spec.md", "dependencies": "the new dependencies in spec.md",
             "budget": "more budget"}.get(after, after)
     lines = [l.strip() for l in note.strip().splitlines() if l.strip()]
-    line = lines[0] if lines else f"accepted {what}" + (" with their edits" if edited else " as written")
+    items = needs_a_human(job) if after == "spec" else []
+    first_is_answer = bool(items and lines and re.match(r"^(?:- |\d+[.):]\s*)", lines[0]))
+    default = f"accepted {what}" + (" with their edits" if edited else " as written")
+    line = lines[0] if lines and not first_is_answer else default
+    answers = [l.removeprefix("- ") for l in (lines if first_is_answer else lines[1:])]
     reason = {"spec": "held after spec", "intake": "held after intake",
               "dependencies": "new dependencies", "budget": "over budget"}.get(after, after)
     risk = (job.get("intake") or {}).get("risk")
     entry = (f"- {now()} @{operator()} resumed after {after} ({reason}, risk {risk}): {line}\n"
-             + "".join(f"  - {l.removeprefix('- ')}\n" for l in lines[1:]))
+             + "".join(f"  - {answer}\n" for answer in answers))
     append_acceptance(job, entry)
     job.setdefault("accepted", []).append({"after": after, "note": line, "at": now(), "by": operator()}
-                                          | ({"answers": [l.removeprefix("- ") for l in lines[1:]]} if lines[1:] else {}))
+                                          | ({"answers": answers} if answers else {})
+                                          | ({"questions": items} if items else {}))
 
 
 def cmd_resume(job, note=""):
@@ -3677,6 +3936,8 @@ def cmd_resume(job, note=""):
     job.pop("paused")
     if job["stage"] == "build":  # it may have waited for hours: build on the current base
         sync_with_base(job)
+        if default_questions(job):
+            ask_human_early(job)
     record_transition(job, f"human resume after {p['after']}")
     save(job)
     resumed = f"{job['id']}: resumed at {job['stage']}" + (f" with your edited {f.name}" if edited else "")
@@ -3874,6 +4135,69 @@ def write_pr_comments(branch, number, comments, triage):
     return path
 
 
+def feature_pr_body(branch, previous=None):
+    blocks = []
+    for job in peer_jobs():
+        if job["stage"] != "merged" or jbase(job) != branch:
+            continue
+        folder = job_dir(job["id"])
+        items = []
+        intake = folder / "intake.md"
+        if intake.is_file():
+            scope = section(intake, "Scope") or ""
+            match = re.search(r"(?im)^[ \t]*(?:[-*] +)?(?:\*\*)?Operator prerequisites:(?:\*\*)?[ \t]*(.*)", scope)
+            if match:
+                details = [match[1].strip()]
+                for line in scope[match.end():].splitlines()[1:]:
+                    if not line.startswith(("  ", "- ")):
+                        break
+                    details.append(line.strip())
+                if text := "\n".join(filter(None, details)):
+                    items.append("#### Operator prerequisites\n\n" + text)
+        decision = folder / "decision.md"
+        if decision.is_file():
+            for heading in ("For the human", "Notes for later"):
+                if text := section(decision, heading):
+                    items.append(f"#### {heading}\n\n{text.strip()}")
+        if items:
+            blocks.append(f"### {job['id']} (#{job['issue']})\n\n" + "\n\n".join(items))
+    body = f"Every factory ticket for {branch} is done." if previous is None else previous
+    start, end = "<!-- factory:release-notes -->", "<!-- /factory:release-notes -->"
+    notes = "\n".join((start, "", "\n\n".join(blocks), "", end)) if blocks else ""
+    if embedded := re.search(re.escape(start) + r".*?" + re.escape(end), body, re.S):
+        return body[:embedded.start()] + notes + body[embedded.end():]
+    if notes:
+        return "\n\n".join(filter(None, (body.rstrip(), notes))) + "\n"
+    return body
+
+
+def finish_ci(state, state_file, number, tip, stop):
+    if state.get("ci_pass") == tip:
+        return
+    context = {"id": state_file.stem, "pr": number, "ci_reruns": state.setdefault("ci_reruns", {})}
+
+    def persist(_):
+        state_file.write_text(json.dumps(state, indent=2))
+
+    minutes = CONFIG.get("merge_ci_wait_minutes")
+    if minutes is None:
+        minutes = CONFIG.get("ci_wait_minutes", 30)
+    ci = wait_for_ci(context, tip, context["ci_reruns"].get(tip), checks=lambda: ci_checks(context),
+                     wait_minutes=minutes, wait_for_failed_runs=True)
+    if ci["verdict"] == "FAIL" and not context["ci_reruns"].get(tip):
+        rerun = rerun_failed(context, ci, persist=persist)
+        if rerun:
+            ci = wait_for_ci(context, tip, rerun, checks=lambda: ci_checks(context),
+                             wait_minutes=minutes)
+    if ci["verdict"] == "FAIL":
+        stop("CI", f"PR #{number} failed CI: {', '.join(ci['failing'])}.")
+    if ci["verdict"] == "TIMEOUT" or ci["head"] != tip:
+        stop("CI PENDING", f"PR #{number} is still waiting for checks on {tip[:7]}.")
+    if ci["verdict"] == "PASS":
+        state["ci_pass"] = tip
+        persist(context)
+
+
 def cmd_finish(branch, pr_only=False):
     """Merge a finished feature branch into base_branch: sync, full checks, merge.
     With pr_only (`--pr`) the same steps, then the pull request stays open for a
@@ -3961,10 +4285,14 @@ def cmd_finish(branch, pr_only=False):
                      "\n\n" + (section(review, "Findings") or ""))
         if GITHUB:
             run(["git", "push", "origin", branch], cwd=where)
-            prs = gh_json("pr", "list", "--head", branch, "--base", BASE, "--state", "open", "--json", "number")
+            prs = gh_json("pr", "list", "--head", branch, "--base", BASE, "--state", "open", "--json", "number,body")
+            previous = (prs[0].get("body") or "") if prs else None
+            body = feature_pr_body(branch, previous)
             number = prs[0]["number"] if prs else gh("pr", "create", "--base", BASE, "--head", branch,
                                                       "--title", f"chore(factory): merge {branch}", "--body",
-                                                      f"Every factory ticket for {branch} is done.").strip().rsplit("/", 1)[-1]
+                                                      body).strip().rsplit("/", 1)[-1]
+            if prs and body != previous:
+                gh("pr", "edit", str(number), "--body", body)
             triaged = ""
             if prs:  # a re-run: reviewers had time to comment on the open PR
                 comments = pr_comments(number)
@@ -3999,6 +4327,7 @@ def cmd_finish(branch, pr_only=False):
                 print(f"{branch}: pull request {url} is open{triaged}; merge it on GitHub. When reviewers have "
                       f"commented, run `job finish {branch} --pr` again to triage their comments")
                 return
+            finish_ci(state, state_file, number, tip, stop)
             gh("pr", "merge", str(number), f"--{CONFIG['merge_method']}")
         else:
             merge_locally(branch, BASE, f"chore(factory): merge {branch} into {BASE}", f"finish-{slug}")
@@ -4854,6 +5183,9 @@ def merge_job(job):
     def finish_failure(outcome, why):
         return finish_merge_failure(job, lifecycle.Facts(merge_outcome=outcome, merge_reason=why))
 
+    if why := open_default_questions(job, record=True):
+        return finish_merge_failure(job, lifecycle.Facts(merge_outcome="escalate", merge_reason=why))
+
     # The base can move between our sync and the merge (another PR landed):
     # GitHub then says "Base branch was modified". Sync, gate and merge again;
     # only a real conflict or a failing gate goes back to the builder.
@@ -4878,6 +5210,9 @@ def merge_job(job):
             wait.seek(0)
             if recorded := wait.read():
                 add_heavy_wait(job, "gate", *json.loads(recorded))
+        if gate.returncode == 4:
+            print(gate.stdout.strip())
+            return
         if gate.returncode != 0:
             return finish_failure("recoverable", f"The gate failed after syncing with {jbase(job)}. "
                                   f"See round-{job['round']}/merge-checks.md and merge-checks.log.\n\n{gate.stdout.strip()}")
@@ -4892,6 +5227,8 @@ def merge_job(job):
                     return print(f"{job['id']}: {blocked[1]}")
                 if blocked:
                     return finish_failure(blocked[0], blocked[1])
+                if why := open_default_questions(job, record=True):
+                    return finish_failure("escalate", why)
                 gh("pr", "merge", str(job["pr"]), f"--{CONFIG['merge_method']}")
             else:
                 diff = merge_locally(job["branch"], jbase(job),
@@ -4974,11 +5311,13 @@ def merge_ci(job):
         ci = wait_for_ci(job, head, grace=grace, wait_minutes=minutes, wait_for_failed_runs=True)
     if grace is not None and ci["verdict"] == "NONE":
         ci["no_ci"] = True
-    rerun = rerun_failed(job, ci) if ci["verdict"] == "FAIL" and job["stage"] == "merging" else None
-    if rerun:  # a flaky check shouldn't cost a builder round: FAIL only when it fails twice
+    total = ci["waited"]
+    while ci["verdict"] == "FAIL" and job["stage"] == "merging" and (rerun := rerun_failed(job, ci)):  # a flaky check shouldn't cost a builder round: FAIL only when it fails twice
         print(f"{job['id']}: CI failed ({', '.join(ci['failing'])}); rerunning once and waiting", flush=True)
         with unlocked(job):
-            ci = wait_for_ci(job, head, rerun, wait_minutes=minutes)
+            ci = wait_for_ci(job, head, rerun, wait_minutes=minutes, wait_for_failed_runs=True)
+        total += ci["waited"]
+    ci["waited"] = total
     job.pop("ci_wait", None)
     if job["stage"] != "merging":  # moved on while we waited: a human merged the PR, say
         save(job)
@@ -5090,6 +5429,120 @@ def commit_url(job, sha):
     """The commit's page on GitHub, from the PR's URL; else the job's link."""
     url = job.get("pr_url") or ""
     return re.sub(r"/pull/\d+$", f"/commit/{sha}", url) if re.search(r"^https?://.*/pull/\d+$", url) else link_of(job)
+
+
+def bisect_bounds(base):
+    runs = gh_json("run", "list", "--branch", base, "--event", "push", "--limit", "100", "--json",
+                   "headSha,workflowName,status,conclusion,createdAt", timeout=15)
+    recent = sorted(runs, key=lambda row: row["createdAt"], reverse=True)
+    latest = {}
+    for row in recent:
+        if row["status"] == "completed":
+            latest.setdefault(row["workflowName"], row)
+    red = next((row for row in latest.values() if row["conclusion"] in {"failure", "timed_out"}), None)
+    if not red:
+        raise Refused(f"{base} has no recent failed push workflow to bisect")
+    workflow = red["workflowName"]
+    bad = red["headSha"]
+    for row in recent:
+        if row["workflowName"] != workflow or row["conclusion"] != "success" or row["createdAt"] >= red["createdAt"]:
+            continue
+        good = row["headSha"]
+        if good != bad and run(["git", "merge-base", "--is-ancestor", good, bad], check=False).returncode == 0:
+            later_failures = [candidate for candidate in recent if candidate["workflowName"] == workflow
+                              and candidate["conclusion"] in {"failure", "timed_out"}
+                              and row["createdAt"] < candidate["createdAt"] <= red["createdAt"]]
+            for first in reversed(later_failures):
+                tip = first["headSha"]
+                if tip != good and all(run(["git", "merge-base", "--is-ancestor", older, newer],
+                                           check=False).returncode == 0 for older, newer in ((good, tip), (tip, bad))):
+                    return good, tip
+    raise Refused(f"no passing ancestor push found for {workflow} on {base}")
+
+
+def bisect_checks(good, bad, minutes):
+    chain = run(["git", "rev-list", "--first-parent", "--reverse", f"{good}..{bad}"]).stdout.splitlines()
+    if not chain or run(["git", "rev-parse", f"{chain[0]}^"]).stdout.strip() != good:
+        raise Refused("the green commit is not on the red commit's first-parent history")
+    if len(chain) == 1:
+        return chain[0]
+    if minutes <= 0:
+        raise Refused("bisect_minutes disables local bisection")
+    deadline = time.monotonic() + minutes * 60
+
+    def execute(command, cwd):
+        remaining = max(0, deadline - time.monotonic())
+        if not remaining:
+            raise Refused("local bisection reached bisect_minutes")
+        with subprocess.Popen(command, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              text=True, start_new_session=True) as process:
+            try:
+                output, errors = process.communicate(timeout=remaining)
+            except subprocess.TimeoutExpired:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGKILL)
+                process.communicate()
+                raise Refused("local bisection reached bisect_minutes") from None
+        return subprocess.CompletedProcess(command, process.returncode, output, errors)
+
+    with tempfile.TemporaryDirectory(prefix="factory-bisect-") as tmp:
+        where = Path(tmp) / "worktree"
+        try:
+            if execute(["git", "worktree", "add", "--detach", str(where), bad], REPO).returncode:
+                raise Refused("couldn't create the temporary bisect worktree")
+            script = where / "factory" / "checks.sh"
+            checks = ["env", "-u", "FACTORY_BASE_REF", "FACTORY_GATE=full", "bash", "factory/checks.sh"]
+            if not script.is_file() or execute(checks, where).returncode != 1:
+                raise Refused("factory/checks.sh does not reproduce the red push locally with exit 1")
+            if execute(["git", "switch", "--detach", good], where).returncode:
+                raise Refused("couldn't check out the last green push in the temporary worktree")
+            if not script.is_file() or execute(checks, where).returncode != 0:
+                raise Refused("factory/checks.sh does not pass on the last green push locally")
+            if execute(["git", "bisect", "start", "--first-parent", bad, good], where).returncode:
+                raise Refused("couldn't start a first-parent bisection")
+            wrapper = Path(tmp) / "check"
+            wrapper.write_text("#!/usr/bin/env bash\n[[ -f factory/checks.sh ]] || exit 125\n"
+                               "unset FACTORY_BASE_REF\nexport FACTORY_GATE=full\n"
+                               "bash factory/checks.sh\ncode=$?\ncase $code in 0|1) exit $code;; *) exit 125;; esac\n")
+            wrapper.chmod(0o700)
+            result = execute(["git", "bisect", "run", str(wrapper)], where)
+            culprit = re.search(r"(?m)^([a-f0-9]{40,64}) is the first bad commit\b", result.stdout)
+            if result.returncode or not culprit:
+                raise Refused("local checks could not identify one first bad commit")
+            return culprit[1]
+        finally:
+            run(["git", "worktree", "remove", "--force", str(where)], check=False)
+
+
+def cmd_bisect(base):
+    require(GITHUB, "bisect reads GitHub push runs")
+    fetch_base(base)
+    good, bad = bisect_bounds(base)
+    try:
+        culprit = bisect_checks(good, bad, float(CONFIG.get("bisect_minutes", 30)))
+    except Refused as error:
+        print(f"{base}: skipped bisect: {error}")
+        return
+    jobs = [job for job in peer_jobs() if job["stage"] == "merged" and jbase(job) == base and job.get("pr")]
+    job = next((job for job in jobs if (job.get("main_ci") or {}).get("commit") == culprit), None)
+    if job is None:
+        try:
+            prs = gh_json("api", f"repos/{{owner}}/{{repo}}/commits/{culprit}/pulls", timeout=10)
+        except (Refused, subprocess.TimeoutExpired):
+            prs = []
+        numbers = {pr["number"] for pr in prs if pr.get("merge_commit_sha") == culprit}
+        job = next((job for job in jobs if job["pr"] in numbers), None)
+    finding = f"{base}: first bad commit {culprit}"
+    if job:
+        job = load(job["id"])
+        finding += f" came from {job['id']} (PR #{job['pr']})"
+        entry = job["history"][-1]
+        entry.setdefault("bisect", {"good": good, "bad": bad, "commit": culprit, "at": now()})
+        save(job)
+    else:
+        finding += " (no matching factory job)"
+    print(finding)
+    notify("Factory: base branch bisect", finding)
 
 
 def cmd_main_ci(job):
@@ -5488,12 +5941,16 @@ def job_header(job, role):
         invocation = shlex.quote(str(BIN / "heavy"))
         heavy_note = (f" For heavy commands use `FACTORY_JOB={shlex.quote(job['id'])} "
                       f"FACTORY_ROLE={shlex.quote(role)} {invocation} <command>`.")
+    skills_note = ""
+    if role.startswith("builder") or role == "reviewer-code":
+        if skills := project_skills.prompt(REPO, CONFIG, role):
+            skills_note = " " + skills
     return (f"Job: {job['id']}. Job folder: {job_dir(job['id'])}/. Main checkout: {REPO}. "
             f"Worktree: {where}. Branch: {branch}. Base: {jref(job)} (merges into {jbase(job)}). "
             f"Tracker: {job.get('tracker', TRACKER)}. Issue: {job['issue']}."
             + (f" Pre-review: {pre_review(job)}." if role == "builder" and pre_review(job) else "")
             + heavy_note
-            + integration_note(job, role))
+            + integration_note(job, role) + skills_note)
 
 
 def protected_note():
@@ -5657,18 +6114,60 @@ def overlap_start_lock():
         yield
 
 
+def merge_after(job):
+    spec = job_dir(job["id"]) / "spec.md"
+    if not spec.is_file():
+        return set()
+    text = spec.read_text()
+    explicit = re.findall(r"(?i)\bmerge(?: this job)?\s+after\s+#([1-9]\d*)\b", text)
+    shorthand = re.findall(r"(?im)^[ \t]*(?:[-*] +)?after\s+#([1-9]\d*)\b", text)
+    return set(explicit + shorthand)
+
+
+def overlap_ignored(path):
+    return any(fnmatch.fnmatchcase(path, pattern) or (
+        pattern.startswith("**/") and fnmatch.fnmatchcase(path, pattern[3:]))
+        for pattern in CONFIG.get("overlap_ignore") or [])
+
+
 def overlap(job, slice_=None):
-    """Return the peer and path blocking a build that has yet to change files."""
+    """Return the peer and all paths blocking a builder, or an explicit predecessor."""
     if not CONFIG.get("overlap_wait", True) or not Path(job["worktree"]).exists():
         return None
-    mine = slice_["owns"] if slice_ else spec_paths(job)
+    peers = [other for other in peer_jobs() if other["stage"] not in TERMINAL]
+    by_issue = {str(other["issue"]): other for other in peers}
+    graph = {str(other["issue"]): merge_after(other) & by_issue.keys() for other in peers}
+
+    def predecessors(issue):
+        seen, pending = set(), list(graph.get(issue, ()))
+        while pending:
+            peer = pending.pop()
+            if peer not in seen:
+                seen.add(peer)
+                pending.extend(graph[peer])
+        return seen
+
+    issue = str(job["issue"])
+    before = predecessors(issue)
+    after = {peer for peer in graph if issue in predecessors(peer)}
+    if cycle := before & after:
+        print(f"{job['id']}: circular merge-after order; use job creation order", file=sys.stderr)
+        before -= cycle
+        after -= cycle
+        # The earliest job in the cycle goes first, regardless of resume order.
+        before.update(peer for peer in cycle if by_issue[peer]["id"] < job["id"])
+        after.update(peer for peer in cycle if by_issue[peer]["id"] > job["id"])
+    if before:
+        return min(by_issue[peer]["id"] for peer in before), ()
+
+    mine = [p for p in (slice_["owns"] if slice_ else spec_paths(job)) if not overlap_ignored(p)]
     where = slice_worktree(job, slice_["n"]) if slice_ else job["worktree"]
     base = (slice_.get("fork") if slice_ else None) or jref(job)
-    if not mine or (Path(where).exists() and changed_files(where, base)):
+    if not mine or (Path(where).exists() and any(not overlap_ignored(p) for p in changed_files(where, base))):
         return None
     split_underway = slice_ and any(s["state"] != "pending" for s in job["slices"])
-    for other in peer_jobs():
-        if other["id"] == job["id"] or other["stage"] not in OVERLAP_STAGES:
+    for other in peers:
+        if other["id"] == job["id"] or str(other["issue"]) in after or other["stage"] not in OVERLAP_STAGES:
             continue
         slices = unfinished_slices(other)
         # Once the peer has no active slice, break a possible wait between
@@ -5685,9 +6184,10 @@ def overlap(job, slice_=None):
             place = slice_worktree(other, s["n"])
             changed = changed_files(place, s.get("fork") or jref(other)) if Path(place).exists() else set()
             paths.update(changed or (s["owns"] if s["state"] == "running" else []))
-        for path in sorted(paths):
-            if any(owns_overlap(path, p) for p in mine):
-                return other["id"], path
+        matches = tuple(path for path in sorted(paths) if not overlap_ignored(path)
+                        and any(owns_overlap(path, p) for p in mine))
+        if matches:
+            return other["id"], matches
     return None
 
 
@@ -5704,13 +6204,14 @@ def close_overlap_waits(job):
 
 def record_overlap_wait(job, role, hit):
     active = next((wait for wait in overlap_waits(job) if wait["role"] == role and "ended" not in wait), None)
-    if active and hit == (active["blocker"], active["path"]):
+    if active and hit == (active["blocker"], tuple(active.get("paths", [active["path"]]))):
         return
     if active:
         active["ended"] = time.time()
     if hit:
         job["history"][-1].setdefault("overlap_waits", []).append(
-            {"role": role, "started": time.time(), "blocker": hit[0], "path": hit[1]})
+            {"role": role, "started": time.time(), "blocker": hit[0],
+             "path": hit[1][0] if hit[1] else "", "paths": list(hit[1])})
     if active or hit:
         save(job)
 
@@ -5720,7 +6221,10 @@ def overlap_wait(job, slice_=None):
     hit = overlap(job, slice_)
     role = f"builder-s{slice_['n']}" if slice_ else "builder"
     record_overlap_wait(job, role, hit)
-    return f"overlaps {hit[0]} ({hit[1]})" if hit else None
+    if hit:
+        blocker, paths = hit
+        return f"overlaps {blocker} ({', '.join(paths)})" if paths else f"merge after {blocker}"
+    return None
 
 
 def resume_after_ci(job, previous, head, from_merge):
@@ -5862,6 +6366,9 @@ def start_worker(job, role, extra):
         if conflict := base_preflight(job):
             return finish_merge_failure(job, conflict)
         refresh_deviation_answers(job)
+        why = open_default_questions(job, record=True)
+        if why:
+            lines.append(why + ". Escalate if these items are still unresolved.")
         archive_decision(job)
         lines.append(f"PR: {'#' + str(job['pr']) if job['pr'] else 'none'}. Final round: {job['round']}.")
     if role in {"intake", "spec"} and CONFIG.get("protected_paths"):
@@ -6203,6 +6710,13 @@ def next_gate(job, since):
     rd = round_dir(job)
     if jobfiles.round_gate_running(rd):
         return [("wait", "round gate is running")]
+    checks = rd / "checks.md"
+    try:
+        if first_line(checks) == "GATE: STALE CHECKS":
+            reason = first_text_line(section(checks, "Summary"))
+            return [("tell", f"GATE: STALE CHECKS. {reason} Once fixed, run factory/bin/gate {job['id']} --background.")]
+    except (OSError, UnicodeDecodeError):
+        pass  # the lifecycle reports unreadable checks as an invalid verdict
     return [decision_step(job, transition_decision(job))]
 
 
@@ -6325,6 +6839,7 @@ def cmd_next(args):
     if args:
         job = resolve(args[0])
         warn_dirty_protected_paths(jbase(job))
+        warn_stale_checks(jbase(job))
         for verb, what in steps_and_comments(job):
             print(f"{job['id']}: {verb}: {what}")
         if name := job.get("structure_review"):
@@ -6336,6 +6851,8 @@ def cmd_next(args):
     warn_dirty_protected_paths(BASE)
     every = all_jobs()
     jobs = [j for j in every if j["stage"] not in TERMINAL]
+    for base in sorted({BASE, *(jbase(j) for j in jobs)}):
+        warn_stale_checks(base)
     for j in jobs:
         print(f"{j['id']}: " + "; ".join(f"{verb}: {what}" for verb, what in steps_and_comments(j)))
     for j, alert in main_ci_alerts(every):
@@ -6345,6 +6862,97 @@ def cmd_next(args):
         print(f"structure: tell: {first_line(report)} ({report.relative_to(REPO)})")
     if not jobs:
         print(f"no job in flight; `{JOB} queue` lists new work")
+
+
+def stall_step(job, now_s):
+    stage = job["stage"]
+    if stage not in {"intake", "spec", "build", "gate", "review", "approve", "merging"}:
+        return None
+    d, rd = job_dir(job["id"]), round_dir(job)
+    if merge_waiting(job) or (stage == "gate" and jobfiles.round_gate_running(rd)):
+        return None
+    history = job["history"][-1]
+    touched = entered(job)
+    for command in history.get("runs", []):
+        pid = command["id"].partition("-")[0]
+        if "ended" not in command and pid.isdecimal() and pid_alive(int(pid), command.get("pid_start")):
+            return None
+        touched = max(touched, entry_time({"at": command.get("ended") or command["started"]}))
+    files = {"intake": [d / "intake.md"], "spec": [d / "spec.md"], "build": [d / "build.md"],
+             "gate": [rd / "checks.md"], "approve": [d / "decision.md"],
+             "review": list(rd.glob("review-*.md")), "merging": [rd / "merge-checks.md"]}
+    has_report = False
+    for path in files[stage]:
+        if path.is_file():
+            modified = path.stat().st_mtime
+            has_report |= modified >= entered(job)
+            touched = max(touched, modified)
+    for worker in (job.get("workers") or {}).values():
+        if worker["at"] >= entered(job):
+            state = dispatch_state(live_dispatch(job, worker["dispatch"]))
+            if state == "running" or (state is None and not has_report):
+                return None
+            touched = max(touched, worker["at"])
+    if now_s - touched < float(CONFIG.get("stall_minutes", 20)) * 60:
+        return None
+    if stage == "build" and overlap(job):
+        return None
+    status = None
+    if stage in {"gate", "approve"}:
+        try:
+            status = first_line(files[stage][0])
+        except (OSError, UnicodeDecodeError):
+            pass
+    if stage == "gate" and status == "GATE: STALE CHECKS":
+        return None
+    if stage == "approve" and status == "ESCALATE":
+        return "decision waiting to be collected"
+    if stage == "approve" and status == "APPROVE":
+        return "approved, merge has not started"
+    if stage == "gate" and (rd / "checks.md").is_file():
+        return "gate result waiting to be collected"
+    return f"{stage} has no running step"
+
+
+def cmd_stalled(now_s=None):
+    minutes = float(CONFIG.get("stall_minutes", 20))
+    if minutes <= 0 or not JOBS.is_dir():
+        return
+    now_s = time.time() if now_s is None else now_s
+    hour = time.localtime(now_s).tm_hour
+    quiet = CONFIG.get("stall_quiet_hours", "22-7")
+    start, end = map(int, quiet.split("-")) if quiet else (0, 0)
+    quiet_now = start <= hour < end if start <= end else hour >= start or hour < end
+    stalled, morning = [], []
+    for peer in peer_jobs():
+        previous = ((peer.get("history") or [{}])[-1].get("stall_notice") or {})
+        if previous.get("sent") or not stall_step(peer, now_s):
+            continue
+        if not take_lock(peer["id"], wait=False):
+            continue
+        job = jobfiles.load_job(JOBS, peer["id"])
+        history = job["history"][-1]
+        note = history.get("stall_notice") or {}
+        if history["at"] != peer["history"][-1]["at"] or note.get("sent"):
+            continue
+        reason = stall_step(job, now_s)
+        if not reason:
+            continue
+        if quiet_now:
+            if not note:
+                history["stall_notice"] = {"quiet_since": now(), "reason": reason}
+                save(job)
+            continue
+        line = f"{job['id']}: {reason}"
+        history["stall_notice"] = {**note, "sent": now(), "reason": reason}
+        save(job)
+        (morning if note else stalled).append(line)
+    if morning:
+        notify("Factory: jobs still stalled after quiet hours", "\n".join(morning))
+        print("\n".join(morning))
+    for line in stalled:
+        notify("Factory: job stalled", line)
+        print(line)
 
 
 def elapsed(job):
@@ -6405,6 +7013,8 @@ def main(argv):
             cmd_queue(args)
         elif cmd == "claim":
             cmd_claim(list(args))
+        elif cmd == "stalled" and not args:
+            cmd_stalled()
         elif cmd == "next" and len(args) <= 1:
             cmd_next(args)
         elif cmd == "tracker" and not args:
@@ -6456,6 +7066,10 @@ def main(argv):
                       "start a new builder worker")
         elif cmd == "merge" and len(args) == 1:
             cmd_merge(resolve(args[0]))
+        elif cmd == "ci-rerun" and len(args) == 1:
+            cmd_ci_rerun(resolve(args[0]))
+        elif cmd == "bisect" and len(args) <= 1:
+            cmd_bisect(args[0] if args else BASE)
         elif cmd == "main-ci" and len(args) == 1:
             cmd_main_ci(resolve(args[0]))
         elif cmd == "slices" and len(args) == 1:

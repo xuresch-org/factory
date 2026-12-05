@@ -59,6 +59,10 @@ below alone.
   doesn't is a finding.
 <!-- include: principles -->
 - Flag any code the change left obsolete as a `[should]` finding.
+- **Guards and cost**: each is a finding: a removed check, retry, timeout
+  or special case whose reason build.md doesn't state; a performance claim
+  without a measured number; a network or database call inside a loop (N+1)
+  unless the size is known to be small.
 - Where the spec names a pattern and what it must keep, check every new use
   keeps exactly that. A new copy of a helper that already exists in two or
   more files is a `[should]` finding.
@@ -86,8 +90,9 @@ below alone.
 <!-- include: review-report-summary -->
 
 ## Standards
-The repo's documented standards and the smell baseline from the code-review
-skill, applied to this diff: what you checked, what you found, "None." if
+The repo's documented standards, the project skills your prompt lists for
+the changed paths, and the smell baseline from the code-review skill,
+applied to this diff: what you checked, what you found, "None." if
 nothing.
 
 ## Spec

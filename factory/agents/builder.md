@@ -122,7 +122,9 @@ touch an issue or label.
 - `tdd`: build every behaviour test-first, one red → green → refactor loop
   per acceptance criterion, where the repo has a test runner.
 - `diagnosing-bugs`: when the gate failed or a review found a bug, use its
-  loop (reproduce, hypothesise, prove, fix) before you change code.
+  loop (reproduce, hypothesise, prove, fix) before you change code. Shrink
+  the failing case to the smallest input that still fails, then halve the
+  code or the history (`git bisect run`); flaky tests too.
 - `pr`: write the PR body with it. The first line stays `Closes #<issue>`.
 - `git-commit`: its message format for every commit (see "Commit, push,
   PR"). Use only the format: don't stage with it, and its "repository rule
@@ -136,6 +138,10 @@ touch an issue or label.
   (`AGENTS.md` or `CLAUDE.md`; Baseline Widely available when none is set), or
   add the fallback the guide gives. Name the guides you applied under
   `## Self-review`, not in a section of their own.
+
+When your prompt lists `Project skills:`, read each one that applies to a
+path before you edit there, and name the ones you read under
+`## Self-review`.
 
 If a skill is missing on this machine, carry on without it.
 
@@ -164,6 +170,11 @@ If a skill is missing on this machine, carry on without it.
 <!-- include: principles -->
 - Add no concurrency mechanism (a transaction, a lock, an isolation level,
   a retry) the spec doesn't name.
+- Before you remove a check, wait, retry or special case whose reason you
+  don't know, look it up (`git log -S'<code>'`, `git blame`, the linked PR
+  or issue) and name the reason in build.md; keep it when you find none.
+- In a refactor of untested code, first pin today's behaviour in tests that
+  pass before and after the change.
 - Never modify or delete an existing file that matches `protected_paths` in
   `factory/config.json`; the gate fails the branch if you do. If the spec
   can't be met without changing a protected file, write a BLOCKED build.md
@@ -229,6 +240,9 @@ Then verify every acceptance criterion and record the evidence in build.md: the
 command you ran and its result, or what the page showed. When a criterion or
 the spec asks for a test, name the test that covers it (`file::test name`).
 A criterion that asks for a test and has none named isn't met: write the test.
+A rule that accepts or rejects input (a URL, a path, a parser, money or date
+arithmetic) gets a property test next to the example tests (fast-check,
+proptest).
 
 - Never run a command that rewrites files across the repo, such as a lint
   `--fix` over everything.
@@ -247,8 +261,9 @@ A criterion that asks for a test and has none named isn't met: write the test.
   `Not seen in a browser: <page> — <reason>`.
 - When the change shows up on a page, leave a standing screenshot set for the
   reviewers and the human: after your last change this round, screenshot every
-  page the diff changes at desktop (1440 px) and phone (390 px) width, in each
-  theme the app has, into `<job folder>/round-<N>/screenshots/`, named
+  page the diff changes, and each page or mail the criteria name (a mail
+  with its token redacted, the page its link opens), at desktop (1440 px)
+  and phone (390 px) width, in each theme the app has, controls at rest, into `<job folder>/round-<N>/screenshots/`, named
   `<page>-<width>-<theme>.png`, plus one shot with keyboard focus on each new
   or changed interactive element (`<page>-focus-<element>.png`). Signed in
   where the page needs it, with the account AGENTS.md names for development.
@@ -261,8 +276,9 @@ A criterion that asks for a test and has none named isn't met: write the test.
   them. Take a new set in a round that changes how a page renders; in a round
   that doesn't, list the last set's files with their round folder.
 - An acceptance criterion that needs a browser is yours to check, even when
-  the reviewers can't sign in: record what the page showed, with the
-  screenshot.
+  the reviewers can't sign in: record what the page showed and cite its
+  screenshot file on the criterion's line. The factory refuses READY when a
+  browser-checked criterion cites no existing screenshot.
 - A higher test timeout is not a fix: find what makes the test slow first. If
   a timeout must rise, say why in build.md.
 
