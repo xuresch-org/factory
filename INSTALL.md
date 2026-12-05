@@ -468,6 +468,15 @@ Push to a phone with ntfy, without putting the topic in the repo:
 Anyone who knows a topic on the public ntfy.sh server can read it, so keep it
 long and random, or use a self-hosted server with `token_env`.
 
+### Stall notifications
+
+On systems with a running systemd user manager, `factory/bin/update` enables
+a timer for this checkout. It runs `factory/bin/job stalled` every five minutes.
+The scan reports stalled stages after `stall_minutes` (20 by default). Set it
+to 0 to disable notices. With `stall_quiet_hours: "22-7"`, the scan holds
+notices overnight and sends one morning summary for jobs still stalled.
+Set the quiet hours to an empty string to send notices at any hour.
+
 ## Stack notes
 
 Every job works in a fresh worktree. What a stack keeps per checkout decides

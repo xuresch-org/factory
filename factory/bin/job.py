@@ -37,6 +37,7 @@ Usage:
                                  conflict, a failing gate or CI goes back to build; CI still pending
                                  at the timeout, to a human
   job ci-rerun <job>             request and record a retry of the PR's failed Actions runs
+  job stalled                  report stalled jobs without starting their next steps
   job main-ci <job>              after a merge on GitHub (job merge starts it in the background): wait
                                  for the CI on the base branch at the merge commit, rerun a failing
                                  Actions run once, write round-N/main-ci.md and job.json main_ci; on
@@ -703,7 +704,7 @@ def busy(job):
     return busy_note(_busy[job["id"]]) if job["id"] in _busy else None
 
 
-def take_lock(job_id):
+def take_lock(job_id, *, wait=True):
     """Hold <job>'s lock until this process exits. Tries for LOCK_WAIT_SECONDS;
     then a nonblocking command gives up (False). Other commands name the
     lock holder and wait."""
@@ -715,6 +716,9 @@ def take_lock(job_id):
             break
         except BlockingIOError:
             pass
+        if not wait:
+            f.close()
+            return False
         if time.monotonic() < deadline:
             time.sleep(0.1)
             continue
@@ -772,7 +776,8 @@ def record_run(job, command, run_id, exit_code=None):
     """Keep process timings on the stage where they began, even if it moved on."""
     history = job["history"]
     if exit_code is None:
-        history[-1].setdefault("runs", []).append({"command": command, "id": run_id, "started": now()})
+        history[-1].setdefault("runs", []).append({"command": command, "id": run_id, "started": now(),
+                                                   "pid_start": proc_start(int(run_id.partition("-")[0]))})
     else:
         run_info = next((item for entry in reversed(history) for item in entry.get("runs", ())
                          if item["id"] == run_id and item["command"] == command), None)
@@ -6738,6 +6743,97 @@ def cmd_next(args):
         print(f"no job in flight; `{JOB} queue` lists new work")
 
 
+def stall_step(job, now_s):
+    stage = job["stage"]
+    if stage not in {"intake", "spec", "build", "gate", "review", "approve", "merging"}:
+        return None
+    d, rd = job_dir(job["id"]), round_dir(job)
+    if merge_waiting(job) or (stage == "gate" and jobfiles.round_gate_running(rd)):
+        return None
+    history = job["history"][-1]
+    touched = entered(job)
+    for command in history.get("runs", []):
+        pid = command["id"].partition("-")[0]
+        if "ended" not in command and pid.isdecimal() and pid_alive(int(pid), command.get("pid_start")):
+            return None
+        touched = max(touched, entry_time({"at": command.get("ended") or command["started"]}))
+    files = {"intake": [d / "intake.md"], "spec": [d / "spec.md"], "build": [d / "build.md"],
+             "gate": [rd / "checks.md"], "approve": [d / "decision.md"],
+             "review": list(rd.glob("review-*.md")), "merging": [rd / "merge-checks.md"]}
+    has_report = False
+    for path in files[stage]:
+        if path.is_file():
+            modified = path.stat().st_mtime
+            has_report |= modified >= entered(job)
+            touched = max(touched, modified)
+    for worker in (job.get("workers") or {}).values():
+        if worker["at"] >= entered(job):
+            state = dispatch_state(live_dispatch(job, worker["dispatch"]))
+            if state == "running" or (state is None and not has_report):
+                return None
+            touched = max(touched, worker["at"])
+    if now_s - touched < float(CONFIG.get("stall_minutes", 20)) * 60:
+        return None
+    if stage == "build" and overlap(job):
+        return None
+    status = None
+    if stage in {"gate", "approve"}:
+        try:
+            status = first_line(files[stage][0])
+        except (OSError, UnicodeDecodeError):
+            pass
+    if stage == "gate" and status == "GATE: STALE CHECKS":
+        return None
+    if stage == "approve" and status == "ESCALATE":
+        return "decision waiting to be collected"
+    if stage == "approve" and status == "APPROVE":
+        return "approved, merge has not started"
+    if stage == "gate" and (rd / "checks.md").is_file():
+        return "gate result waiting to be collected"
+    return f"{stage} has no running step"
+
+
+def cmd_stalled(now_s=None):
+    minutes = float(CONFIG.get("stall_minutes", 20))
+    if minutes <= 0 or not JOBS.is_dir():
+        return
+    now_s = time.time() if now_s is None else now_s
+    hour = time.localtime(now_s).tm_hour
+    quiet = CONFIG.get("stall_quiet_hours", "22-7")
+    start, end = map(int, quiet.split("-")) if quiet else (0, 0)
+    quiet_now = start <= hour < end if start <= end else hour >= start or hour < end
+    stalled, morning = [], []
+    for peer in peer_jobs():
+        previous = ((peer.get("history") or [{}])[-1].get("stall_notice") or {})
+        if previous.get("sent") or not stall_step(peer, now_s):
+            continue
+        if not take_lock(peer["id"], wait=False):
+            continue
+        job = jobfiles.load_job(JOBS, peer["id"])
+        history = job["history"][-1]
+        note = history.get("stall_notice") or {}
+        if history["at"] != peer["history"][-1]["at"] or note.get("sent"):
+            continue
+        reason = stall_step(job, now_s)
+        if not reason:
+            continue
+        if quiet_now:
+            if not note:
+                history["stall_notice"] = {"quiet_since": now(), "reason": reason}
+                save(job)
+            continue
+        line = f"{job['id']}: {reason}"
+        history["stall_notice"] = {**note, "sent": now(), "reason": reason}
+        save(job)
+        (morning if note else stalled).append(line)
+    if morning:
+        notify("Factory: jobs still stalled after quiet hours", "\n".join(morning))
+        print("\n".join(morning))
+    for line in stalled:
+        notify("Factory: job stalled", line)
+        print(line)
+
+
 def elapsed(job):
     start = datetime.fromisoformat(job["started"].replace("Z", "+00:00"))
     end = datetime.fromisoformat(job["ended"].replace("Z", "+00:00")) if job["ended"] else datetime.now(timezone.utc)
@@ -6796,6 +6892,8 @@ def main(argv):
             cmd_queue(args)
         elif cmd == "claim":
             cmd_claim(list(args))
+        elif cmd == "stalled" and not args:
+            cmd_stalled()
         elif cmd == "next" and len(args) <= 1:
             cmd_next(args)
         elif cmd == "tracker" and not args:

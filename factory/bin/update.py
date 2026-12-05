@@ -31,6 +31,7 @@ Changes made to factory/bin, the skill or the tests in this installation are
 overwritten: port them to the template first.
 """
 
+import hashlib
 import json
 import os
 import re
@@ -175,6 +176,39 @@ def dirty():
     return [l[3:] for l in out.splitlines() if "__pycache__" not in l]
 
 
+def install_stall_timer():
+    if not shutil.which("systemctl"):
+        return
+    unit = "factory-stall-" + hashlib.sha256(os.fsencode(REPO)).hexdigest()[:12]
+    folder = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "systemd" / "user"
+
+    def unit_value(value):
+        return '"' + str(value).replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%") + '"'
+
+    orca = shutil.which(os.environ.get("ORCA_CLI_COMMAND") or "orca-ide")
+    service = ("[Unit]\nDescription=Factory stall scan\n\n[Service]\nType=oneshot\n"
+               f"ExecStart={unit_value(REPO / 'factory/bin/job')} stalled\n")
+    if orca:
+        service += f"Environment={unit_value('ORCA_CLI_COMMAND=' + orca)}\n"
+    files = {
+        f"{unit}.service": service,
+        f"{unit}.timer": ("[Unit]\nDescription=Check for stalled factory jobs\n\n[Timer]\n"
+                         "OnStartupSec=5min\nOnUnitActiveSec=5min\n\n[Install]\nWantedBy=timers.target\n"),
+    }
+    try:
+        # A missing user bus is normal in CI, remote shells and fresh installs.
+        if subprocess.run(["systemctl", "--user", "show-environment"], capture_output=True, timeout=5).returncode:
+            return
+        folder.mkdir(parents=True, exist_ok=True)
+        for name, content in files.items():
+            (folder / name).write_text(content)
+        subprocess.run(["systemctl", "--user", "daemon-reload"], check=True, capture_output=True, timeout=10)
+        subprocess.run(["systemctl", "--user", "enable", "--now", f"{unit}.timer"],
+                       check=True, capture_output=True, timeout=10)
+    except (OSError, subprocess.SubprocessError) as error:
+        print(f"update: couldn't install the stall timer: {error}", file=sys.stderr)
+
+
 def main(argv):
     dry = "--dry-run" in argv
     force = "--force" in argv
@@ -284,6 +318,8 @@ def main(argv):
         print(f"  {c}")
     for n in notes:
         print(f"  note: {n}")
+    if not dry and mine.get("stall_minutes", 20):
+        install_stall_timer()
     if changes and not dry:
         print("Review with `git diff`, run factory/tests/run.sh, and commit.")
 

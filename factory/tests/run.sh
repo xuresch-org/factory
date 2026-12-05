@@ -24,6 +24,10 @@ FAILED=()
 new_repo() {  # new_repo <name>: cd into a fresh repo with the factory installed
   local dir="$TMP_ROOT/$1"
   rm -rf "$dir" && mkdir -p "$dir/bin" "$dir/repo"
+  # Repository tests never enable timers in the developer's user session.
+  printf '#!/usr/bin/env bash\nexit 1\n' > "$dir/bin/systemctl"
+  chmod +x "$dir/bin/systemctl"
+  export PATH="$dir/bin:$PATH"
   cat > "$dir/bin/orca" <<'EOF'
 #!/usr/bin/env bash
 log="$(dirname "$0")/calls.log"; n=$(( $(wc -l < "$log" 2>/dev/null || echo 0) + 1 ))
@@ -6360,6 +6364,70 @@ import job
 assert job.open_default_questions(job.load(sys.argv[1]), record=True) == ""
 PYTHON
   check "records the local answer after the question" "$(cat "$d/accepted.md")" "answered spec question 1: yes"
+}
+
+t_stall_watchdog_quiet_summary() {
+  new_repo stalled; ticket 01 One; ticket 02 Two; commit_all
+  local id other
+  id=$(to_build 01 low none) && other=$(to_build 02 low none) || return 1
+  PYTHONDONTWRITEBYTECODE=1 python3 - "$id" "$other" <<'PY'
+import os, sys, time
+from datetime import datetime
+from unittest.mock import patch
+sys.path.insert(0, "factory/bin")
+import job
+night = datetime(2026, 12, 4, 23).timestamp()
+morning = datetime(2026, 12, 5, 7).timestamp()
+for ident in sys.argv[1:]:
+    j = job.jobfiles.load_job(job.JOBS, ident)
+    j["history"][-1].update(at="2026-12-04T20:00:00Z", t=night - 3600)
+    j["stage"] = j["history"][-1]["stage"] = "gate"
+    checks = job.round_dir(j) / "checks.md"
+    checks.parent.mkdir(exist_ok=True)
+    checks.write_text("GATE: PASS\n")
+    os.utime(checks, (night - 2000, night - 2000))
+    job.save(j)
+def scan(when):
+    try:
+        job.cmd_stalled(when)
+    finally:
+        for lock in job._locks.values():
+            lock.close()
+        job._locks.clear()
+
+with patch.object(job, "notify") as notify:
+    scan(night)
+    notify.assert_not_called()
+    scan(morning)
+    assert notify.call_count == 1
+    assert "after quiet hours" in notify.call_args.args[0]
+    assert all(ident in notify.call_args.args[1] for ident in sys.argv[1:])
+    scan(morning + 300)
+    assert notify.call_count == 1
+for ident in sys.argv[1:]:
+    j = job.jobfiles.load_job(job.JOBS, ident)
+    assert j["history"][-1]["stall_notice"]["sent"]
+    assert j["stage"] == "gate"
+PY
+}
+
+t_update_installs_stall_timer() {
+  new_repo stall-install; commit_all
+  local fake="$TMP_ROOT/stall-install/bin"
+  export FACTORY_TIMER_LOG="$TMP_ROOT/stall-install/systemctl.log"
+  export XDG_CONFIG_HOME="$TMP_ROOT/stall-install/config"
+  printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$*" >> "$FACTORY_TIMER_LOG"\n' > "$fake/systemctl"
+  chmod +x "$fake/systemctl"
+  factory/bin/update "$FACTORY_SRC/.." --force >/dev/null || return 1
+  local unit timer service
+  for timer in "$XDG_CONFIG_HOME/systemd/user/"*.timer; do
+    unit=${timer##*/}
+    service=${timer%.timer}.service
+    check "timer runs every five minutes" "$(cat "$timer")" "OnUnitActiveSec=5min" &&
+    check "service scans this checkout" "$(cat "$service")" "$PWD/factory/bin/job\" stalled" &&
+    check "service locates Orca without the shell PATH" "$(cat "$service")" "ORCA_CLI_COMMAND=$ORCA_CLI_COMMAND" &&
+    check "enabled user timer" "$(cat "$FACTORY_TIMER_LOG")" "--user enable --now $unit" || return 1
+  done
 }
 
 # ---- runner ----------------------------------------------------------------
