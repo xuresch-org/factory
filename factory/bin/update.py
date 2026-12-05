@@ -42,6 +42,9 @@ import tempfile
 from datetime import date
 from pathlib import Path
 
+sys.dont_write_bytecode = True
+import project_skills
+
 UPDATE = Path(__file__).resolve()
 REPO = UPDATE.parents[2]
 FACTORY = REPO / "factory"
@@ -318,6 +321,8 @@ def main(argv):
         print(f"  {c}")
     for n in notes:
         print(f"  note: {n}")
+    for warning in project_skills.warnings(REPO, mine):
+        print(f"update: warning: {warning}", file=sys.stderr)
     if not dry and mine.get("stall_minutes", 20):
         install_stall_timer()
     if changes and not dry:

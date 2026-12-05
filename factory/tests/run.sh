@@ -6430,6 +6430,28 @@ t_update_installs_stall_timer() {
   done
 }
 
+t_builder_project_skills_and_update_warning() {
+  new_repo project-skills; ticket 01 One
+  set_config skills '["missing-factory-test-skill",{"name":"factory-test-framework","paths":["app/routes/**"]}]'
+  mkdir -p .agents/skills/factory-test-framework
+  printf 'Read the framework guide.\n' > .agents/skills/factory-test-framework/SKILL.md
+  local fake="$TMP_ROOT/project-skills/bin"
+  printf '#!/usr/bin/env bash\necho "↑ factory-test-framework has an update"\nexit 1\n' > "$fake/npx"
+  chmod +x "$fake/npx"
+  export PATH="$fake:$PATH"
+  commit_all
+  local id
+  id=$(to_build 01 low none) || return 1
+  J start "$id" builder >/dev/null &&
+  check "prompt scopes the configured skill" "$(cat "$SPECS")" "applies to app/routes/**" &&
+  check "prompt links local skill" "$(cat "$SPECS")" ".agents/skills/factory-test-framework/SKILL.md" &&
+  check "prompt names the read rule" "$(cat "$SPECS")" "List the skills read in build.md" || return 1
+  local out
+  out=$(factory/bin/update "$FACTORY_SRC/.." --dry-run 2>&1) &&
+  check "updater warns about missing skills" "$out" "skill missing-factory-test-skill is missing" &&
+  check "updater warns about old skills" "$out" "skill factory-test-framework has an available update"
+}
+
 # ---- runner ----------------------------------------------------------------
 
 selected=("$@")

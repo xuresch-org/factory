@@ -477,6 +477,24 @@ to 0 to disable notices. With `stall_quiet_hours: "22-7"`, the scan holds
 notices overnight and sends one morning summary for jobs still stalled.
 Set the quiet hours to an empty string to send notices at any hour.
 
+## Project skills
+
+Set `skills` in `factory/config.json` to the skills this installation uses.
+A name applies to the whole job. To scope a skill, use
+`{"name": "tanstack-router", "paths": ["apps/web/src/routes/**"]}`.
+Install each skill in the project's `.agents/skills` or in `~/.agents/skills`.
+The updater warns about missing skills and checks for available updates when
+the skills CLI can respond promptly.
+
+- TanStack with Better Auth and React can start with
+  `tanstack-start-best-practices`, `tanstack-router`, `tanstack-query`,
+  `tanstack-form`, `better-auth-best-practices`,
+  `vercel-react-best-practices` and `typescript-best-practices`.
+- Astro projects can start with `typescript-best-practices` for TypeScript
+  and `modern-web-guidance` for browser code.
+- Rust projects can start with an empty list and add Rust or framework
+  skills when the team has installed and reviewed them.
+
 ## Stack notes
 
 Every job works in a fresh worktree. What a stack keeps per checkout decides

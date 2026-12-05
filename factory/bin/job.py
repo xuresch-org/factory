@@ -129,6 +129,7 @@ import heavy  # noqa: E402
 import session_usage  # noqa: E402  (factory/bin/session_usage.py)
 import jobfiles  # noqa: E402  (factory/bin/jobfiles.py: how a job folder reads)
 import report_job  # noqa: E402
+import project_skills  # noqa: E402
 import lifecycle  # noqa: E402
 from jobfiles import first_line, header, section  # noqa: E402
 from lifecycle import REJECTABLE, TERMINAL, WAITING  # noqa: E402
@@ -5824,12 +5825,16 @@ def job_header(job, role):
         invocation = shlex.quote(str(BIN / "heavy"))
         heavy_note = (f" For heavy commands use `FACTORY_JOB={shlex.quote(job['id'])} "
                       f"FACTORY_ROLE={shlex.quote(role)} {invocation} <command>`.")
+    skills_note = ""
+    if role.startswith("builder") or role == "reviewer-code":
+        if skills := project_skills.prompt(REPO, CONFIG, role):
+            skills_note = " " + skills
     return (f"Job: {job['id']}. Job folder: {job_dir(job['id'])}/. Main checkout: {REPO}. "
             f"Worktree: {where}. Branch: {branch}. Base: {jref(job)} (merges into {jbase(job)}). "
             f"Tracker: {job.get('tracker', TRACKER)}. Issue: {job['issue']}."
             + (f" Pre-review: {pre_review(job)}." if role == "builder" and pre_review(job) else "")
             + heavy_note
-            + integration_note(job, role))
+            + integration_note(job, role) + skills_note)
 
 
 def protected_note():
