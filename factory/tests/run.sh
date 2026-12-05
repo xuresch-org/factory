@@ -4326,7 +4326,7 @@ t_gh_needs_a_human_asked_early() {
   new_gh_repo ghaskearly; gh_issue 1 One
   local id; id=$(J create 1) || return 1
   intake "$id" low none; factory/bin/route "$id" >/dev/null && J advance "$id" spec >/dev/null || return 1
-  printf '# feat: t\n\n## Needs a human\n- Is the flag on in production? hetzner values. Default: off; if on, nothing changes.\n' \
+  printf '# feat: t\n\n## Needs a human\n- Is the flag on in production? hetzner values. Default: off; if on, nothing changes. Default builds: yes\n' \
     > "factory/jobs/$id/spec.md"
   J advance "$id" build >/dev/null || return 1
   check "posted when the build starts" "$(grep -A1 '^issue comment 1' "$GH_LOG" | tail -1)" "### Factory: questions for a human while $id builds" &&
@@ -6286,6 +6286,80 @@ assert evidence("b.test.ts", "other check") == "case failed in the gate log"
 assert evidence("c.test.ts", "named check") == "seen in the gate log (file passed)"
 assert evidence("d.test.ts", "named check") == "seen in the gate log (case passed)"
 PYTEST
+}
+
+t_safe_defaults_build_but_wait_to_merge() {
+  new_gh_repo safe-default; gh_issue 1 One; gh_issue 2 Two
+  local id blocked d
+  id=$(J create 1) || return 1
+  intake "$id" low none
+  factory/bin/route "$id" >/dev/null && J advance "$id" spec >/dev/null || return 1
+  d="factory/jobs/$id"
+  printf '# Spec\n\n## Needs a human\n- Keep the flag off?\n  Default builds: yes\n' > "$d/spec.md"
+  check "marked question does not hold" "$(J advance "$id" build)" "build (round 1)" &&
+  check "posted with its number" "$(cat "$GH_LOG")" "1. Keep the flag off?" || return 1
+  build_commit "$id" y.txt yes &&
+  git -C ".worktrees/$id" push -q -u origin "factory/$id" &&
+  gh pr create --draft --base master --head "factory/$id" --title "feat: t" --body b >/dev/null || return 1
+  ready "$id"
+  to_review "$id" || return 1
+  review "$id" 1 code PASS
+  J advance "$id" approve >/dev/null || return 1
+  printf 'APPROVE\n\n## Why\nWorks.\n' > "$d/decision.md"
+  # The same question number from an earlier spec cannot cover the new wording.
+  python3 - "$d/job.json" <<'PYTHON'
+import json, sys
+from pathlib import Path
+path = Path(sys.argv[1])
+state = json.loads(path.read_text())
+state["accepted"] = [{"after": "spec", "by": "op", "at": "2026-12-05T00:00:00Z",
+                      "note": "Accepted prior spec", "questions": ["Use another default?"],
+                      "answers": ["1: yes"]}]
+path.write_text(json.dumps(state))
+PYTHON
+  check "missing answer escalates" "$(J merge "$id")" "needs-human: Safe-default questions need your approval" &&
+  [[ $(grep -c '^pr merge' "$GH_LOG") == 0 ]] || return 1
+  python3 - "$GH/issue-1.json" <<'PYTHON'
+import json, sys
+from datetime import datetime, timezone
+from pathlib import Path
+path = Path(sys.argv[1])
+issue = json.loads(path.read_text())
+issue["comments"].append({"author": {"login": "op"}, "body": "1: yes",
+                          "createdAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")})
+path.write_text(json.dumps(issue))
+PYTHON
+  check "answer permits merge" "$(J approve "$id")" "merged PR #" &&
+  check "accepted records the answer" "$(cat "$d/accepted.md")" "answered spec question 1: yes" || return 1
+
+  blocked=$(J create 2) || return 1
+  intake "$blocked" low none
+  factory/bin/route "$blocked" >/dev/null && J advance "$blocked" spec >/dev/null || return 1
+  printf '# Spec\n\n## Needs a human\n- Flag? Default builds: yes\n- Unmarked question?\n' > "factory/jobs/$blocked/spec.md"
+  check "unmarked question still pauses" "$(J advance "$blocked" build)" "paused" || return 1
+
+  new_repo safe-default-local; ticket 01 One; commit_all
+  id=$(J create f/01) || return 1
+  d="factory/jobs/$id"
+  printf '1: yes\n' | J reply f/01 >/dev/null || return 1
+  printf '# Spec\n\n## Needs a human\n- Keep the flag off? Default builds: yes\n' > "$d/spec.md"
+  PYTHONDONTWRITEBYTECODE=1 python3 - "$id" <<'PYTHON'
+import sys
+sys.path.insert(0, "factory/bin")
+import job
+data = job.load(sys.argv[1])
+job.ask_human_early(data)
+job.save(data)
+assert "(unanswered)" in job.open_default_questions(data)
+PYTHON
+  [[ $? == 0 ]] && printf '1: yes\n' | J reply f/01 >/dev/null || return 1
+  PYTHONDONTWRITEBYTECODE=1 python3 - "$id" <<'PYTHON'
+import sys
+sys.path.insert(0, "factory/bin")
+import job
+assert job.open_default_questions(job.load(sys.argv[1]), record=True) == ""
+PYTHON
+  check "records the local answer after the question" "$(cat "$d/accepted.md")" "answered spec question 1: yes"
 }
 
 # ---- runner ----------------------------------------------------------------

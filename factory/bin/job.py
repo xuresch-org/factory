@@ -3584,9 +3584,75 @@ def new_dependencies(job):
     return spec_bullets(job, "New dependencies")
 
 
+SAFE_DEFAULT = re.compile(r"(?:\*\*)?\bDefault builds\s*:\s*(?:\*\*)?yes\b(?:\*\*)?[.;]?", re.I)
+
+
+def human_questions(job):
+    """Return spec questions in their original order with their default-build marker."""
+    path = job_dir(job["id"]) / "spec.md"
+    body = section(path, "Needs a human") if path.is_file() else ""
+    items = re.split(r"^[-*] +", body or "", flags=re.M)[1:]
+    return [(" ".join(SAFE_DEFAULT.sub("", item).split()), bool(SAFE_DEFAULT.search(item))) for item in items]
+
+
 def needs_a_human(job):
-    """What only a human can check or do before this job ships (spec.md `## Needs a human`)."""
-    return spec_bullets(job, "Needs a human")
+    return [text for text, _ in human_questions(job)]
+
+
+def default_questions(job):
+    return {str(number): text for number, (text, safe) in enumerate(human_questions(job), 1) if safe}
+
+
+def human_questions_prompt(job, items):
+    heading = f"### Factory: questions for a human while {job['id']} builds"
+    return heading + "\n\n" + "\n".join(f"{i}. {item}" for i, item in enumerate(items, 1))
+
+
+def open_default_questions(job, *, record=False):
+    questions = default_questions(job)
+    if not questions:
+        return ""
+    items = needs_a_human(job)
+    asked = job.get("human_asked") or {}
+    replies = {}
+    pattern = re.compile(r"^\s*(?:[-*]\s+)?(?:Q)?([1-9]\d*)[.:)]\s*(yes|no)\b", re.I)
+    for accepted in job.get("accepted") or []:
+        if accepted["after"] != "spec" or accepted.get("questions") != items:
+            continue
+        for line in accepted.get("answers", []):
+            if match := pattern.match(line):
+                replies[match[1]] = (match[2].lower(), accepted["by"])
+    issue = fetch_issue(job["issue"])
+    if asked.get("items") == items:
+        prompt = human_questions_prompt(job, items)
+        asked_here = GITHUB  # local comments have no timestamp; use the question block as the boundary
+        for comment in issue["comments"]:
+            body = comment["body"]
+            if body.startswith(MARKER):
+                if not GITHUB and body.removeprefix(MARKER).lstrip().startswith(prompt + "\n"):
+                    asked_here = True
+                continue
+            if not asked_here or not trusted(issue, comment):
+                continue
+            if GITHUB and comment["createdAt"] < asked["at"]:
+                continue
+            for line in answer_lines(comment["body"]):
+                if match := pattern.match(line):
+                    replies[match[1]] = (match[2].lower(), comment["author"]["login"])
+    f = job_dir(job["id"]) / "accepted.md"
+    history = f.read_text().splitlines() if f.exists() else []
+    unresolved = []
+    for number, text in questions.items():
+        answer, author = replies.get(number, ("", ""))
+        if record and answer:
+            entry = f"- @{author} answered spec question {number}: {answer} for {text}"
+            previous = next((line for line in reversed(history) if line.endswith(f" for {text}")
+                             and f"answered spec question {number}:" in line), "")
+            if previous != entry:
+                append_acceptance(job, entry + "\n")
+        if answer != "yes":
+            unresolved.append(f"{number}. {text}" + (" (default declined)" if answer else " (unanswered)"))
+    return "Safe-default questions need your approval:\n\n" + "\n".join(unresolved) if unresolved else ""
 
 
 def ask_human_early(job):
@@ -3595,17 +3661,16 @@ def ask_human_early(job):
     while the builder works instead of after the approver stops. Not when a human
     already resumed a hold after the spec (accepted.md has their answers), nor
     twice for the same items. The approver reads the replies in issue.md."""
-    items = needs_a_human(job) if GITHUB else []  # locally the session asks the user itself
+    items = needs_a_human(job)
     if not items or items == (job.get("human_asked") or {}).get("items"):
         return
-    if any(a.get("after") == "spec" for a in job.get("accepted") or []):
+    if not default_questions(job) and any(a.get("after") == "spec" for a in job.get("accepted") or []):
         return
-    TICKETS.comment(job["issue"],
-            f"### Factory: questions for a human while {job['id']} builds\n\n"
-            + "\n".join(f"{i}. {t}" for i, t in enumerate(items, 1))
+    at = now()
+    TICKETS.comment(job["issue"], human_questions_prompt(job, items)
             + "\n\nReply here, numbered like the list. The build goes on meanwhile; an item still open "
               "when the job is ready to merge stops it for you then.")
-    job["human_asked"] = {"at": now(), "items": items}
+    job["human_asked"] = {"at": at, "items": items}
     notify(f"Factory: {job['id']} (#{job['issue']}) has {len(items)} question(s) for you",
            f"{items[0]}" + (f" (+{len(items) - 1} more)" if len(items) > 1 else "")
            + "\nAnswer on the issue; the build goes on meanwhile.", "default", link_of(job), ["question"])
@@ -3620,6 +3685,17 @@ def deviation_key(text):
     return " ".join(text.split())
 
 
+def answer_lines(text):
+    fence = ""
+    for line in text.splitlines():
+        marker = line.lstrip()[:3]
+        if marker in {"```", "~~~"} and (not fence or marker == fence):
+            fence = "" if fence else marker
+            continue
+        if not fence:
+            yield line
+
+
 def record_deviation_answers(job, issue, items=()):
     questions = job.get("deviation_questions") or {}
     texts = {deviation_key(item): item for item in items}
@@ -3629,14 +3705,7 @@ def record_deviation_answers(job, issue, items=()):
         if comment["body"].startswith(MARKER) or not trusted(issue, comment):
             continue
         at, author = comment["createdAt"], comment["author"]["login"]
-        fence = ""
-        for line in comment["body"].splitlines():
-            marker = line.lstrip()[:3]
-            if marker in {"```", "~~~"} and (not fence or marker == fence):
-                fence = "" if fence else marker
-                continue
-            if fence:
-                continue
+        for line in answer_lines(comment["body"]):
             line = re.sub(r"^\s*[-*+]\s+", "", line.strip())
             if match := DEVIATION_REPLY.match(line):
                 number, answer = match.groups()
@@ -3720,7 +3789,9 @@ def hold_point(job, old, stage):
             holds.add("spec")
     if old == "intake" and stage == "spec" and "intake" in holds:
         return "intake"
-    if old == "spec" and stage == "build" and "spec" in holds:
+    unmarked = any(not safe for _, safe in human_questions(job)) if old == "spec" and stage == "build" else False
+    security = "security" in ((job.get("intake") or {}).get("surfaces") or [])
+    if old == "spec" and stage == "build" and ("spec" in holds or unmarked or (security and needs_a_human(job))):
         return "spec"
     if old == "spec" and stage == "build" and new_dependencies(job):
         return "dependencies"  # a human approves new dependencies before anything is built
@@ -3738,7 +3809,7 @@ def spec_pause_reason(job):
         causes.append("ticket requests a spec hold")
     titles = [f"{i}. {item.split(':', 1)[0].strip()[:55]}" for i, item in enumerate(items, 1)]
     for i, title in enumerate(titles):
-        more = f" and {len(titles) - i - 1} more" if i + 1 < len(titles) else ""
+        more = f"; and {len(titles) - i - 1} more questions" if i + 1 < len(titles) else ""
         if len("; ".join([*causes, title]) + more) > 175:
             causes.append(f"{'and ' if i else ''}{len(titles) - i} more questions")
             break
@@ -3820,7 +3891,8 @@ def record_acceptance(job, after, edited, note):
              + "".join(f"  - {answer}\n" for answer in answers))
     append_acceptance(job, entry)
     job.setdefault("accepted", []).append({"after": after, "note": line, "at": now(), "by": operator()}
-                                          | ({"answers": answers} if answers else {}))
+                                          | ({"answers": answers} if answers else {})
+                                          | ({"questions": items} if items else {}))
 
 
 def cmd_resume(job, note=""):
@@ -3856,6 +3928,8 @@ def cmd_resume(job, note=""):
     job.pop("paused")
     if job["stage"] == "build":  # it may have waited for hours: build on the current base
         sync_with_base(job)
+        if default_questions(job):
+            ask_human_early(job)
     record_transition(job, f"human resume after {p['after']}")
     save(job)
     resumed = f"{job['id']}: resumed at {job['stage']}" + (f" with your edited {f.name}" if edited else "")
@@ -5101,6 +5175,9 @@ def merge_job(job):
     def finish_failure(outcome, why):
         return finish_merge_failure(job, lifecycle.Facts(merge_outcome=outcome, merge_reason=why))
 
+    if why := open_default_questions(job, record=True):
+        return finish_merge_failure(job, lifecycle.Facts(merge_outcome="escalate", merge_reason=why))
+
     # The base can move between our sync and the merge (another PR landed):
     # GitHub then says "Base branch was modified". Sync, gate and merge again;
     # only a real conflict or a failing gate goes back to the builder.
@@ -5142,6 +5219,8 @@ def merge_job(job):
                     return print(f"{job['id']}: {blocked[1]}")
                 if blocked:
                     return finish_failure(blocked[0], blocked[1])
+                if why := open_default_questions(job, record=True):
+                    return finish_failure("escalate", why)
                 gh("pr", "merge", str(job["pr"]), f"--{CONFIG['merge_method']}")
             else:
                 diff = merge_locally(job["branch"], jbase(job),
@@ -6161,6 +6240,9 @@ def start_worker(job, role, extra):
         if conflict := base_preflight(job):
             return finish_merge_failure(job, conflict)
         refresh_deviation_answers(job)
+        why = open_default_questions(job, record=True)
+        if why:
+            lines.append(why + ". Escalate if these items are still unresolved.")
         archive_decision(job)
         lines.append(f"PR: {'#' + str(job['pr']) if job['pr'] else 'none'}. Final round: {job['round']}.")
     if role in {"intake", "spec"} and CONFIG.get("protected_paths"):
