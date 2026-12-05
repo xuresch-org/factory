@@ -6198,6 +6198,57 @@ PY
   [[ $(grep -c '^run rerun 121' "$GH_LOG") == 2 ]]
 }
 
+t_feature_finish_ci_and_release_notes() {
+  local scenario out
+  for scenario in none pass flaky failure pending; do
+    new_gh_repo "finish-ci-$scenario"
+    set_config feature_review false merge_ci_wait_minutes 0.003
+    git switch -qc feature/p && printf p > p.txt && git add p.txt &&
+    git commit -qm 'feat: add p' && git push -q origin feature/p && git switch -q master || return 1
+    if [[ $scenario == pass ]]; then
+      gh_issue 1 One
+      local id
+      id=$(J create 1) || return 1
+      python3 - "$id" <<'PY'
+import json, sys
+from pathlib import Path
+folder = Path("factory/jobs") / sys.argv[1]
+path = folder / "job.json"
+state = json.loads(path.read_text())
+state.update(stage="merged", base="feature/p")
+path.write_text(json.dumps(state))
+(folder / "intake.md").write_text("## Scope\n\nOperator prerequisites:\n- Count rows before release.\n")
+(folder / "decision.md").write_text("APPROVE\n\n## For the human\n\nRun the migration.\n\n## Notes for later\n\nCheck it tomorrow.\n")
+PY
+    fi
+    J finish feature/p --pr >/dev/null || return 1
+    if [[ $scenario == pass ]]; then
+      gh_pr_set "pr['body'] = 'Human-authored release summary'"
+      J finish feature/p --pr >/dev/null || return 1
+    fi
+    case $scenario in
+      pass) gh_pr_set "pr['statusCheckRollup'] = [{'name':'Tests','status':'COMPLETED','conclusion':'SUCCESS'}]" ;;
+      flaky) gh_pr_set "pr['statusCheckRollup'] = $CI_RED"; gh_rerun_set flaky ;;
+      failure) gh_pr_set "pr['statusCheckRollup'] = $CI_RED"; gh_rerun_set real ;;
+      pending) gh_pr_set "pr['statusCheckRollup'] = [{'name':'Tests','status':'IN_PROGRESS'}]" ;;
+    esac
+    out=$(J finish feature/p 2>&1)
+    case $scenario in
+      failure|pending)
+        [[ $(grep -c '^pr merge' "$GH_LOG") == 0 ]] &&
+        check "$scenario recorded" "$(head -1 factory/jobs/_features/feature-p.md)"           "FINISH: CI$(if [[ $scenario == pending ]]; then printf ' PENDING'; fi)" || return 1 ;;
+      *) check "$scenario merged" "$out" "merged into master" || return 1 ;;
+    esac
+    if [[ $scenario == pass ]]; then
+      check "PR body retains the human summary" "$(cat "$GH/pr.json")" "Human-authored release summary" &&
+      [[ $(grep -o '<!-- factory:release-notes -->' "$GH/pr.json" | wc -l) == 1 ]] &&
+      check "PR body includes operator prerequisites" "$(cat "$GH/pr.json")" "Count rows before release" &&
+      check "PR body includes approval instructions" "$(cat "$GH/pr.json")" "Run the migration" &&
+      check "PR body includes notes" "$(cat "$GH/pr.json")" "Check it tomorrow" || return 1
+    fi
+  done
+}
+
 # ---- runner ----------------------------------------------------------------
 
 selected=("$@")

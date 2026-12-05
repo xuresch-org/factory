@@ -4020,6 +4020,69 @@ def write_pr_comments(branch, number, comments, triage):
     return path
 
 
+def feature_pr_body(branch, previous=None):
+    blocks = []
+    for job in peer_jobs():
+        if job["stage"] != "merged" or jbase(job) != branch:
+            continue
+        folder = job_dir(job["id"])
+        items = []
+        intake = folder / "intake.md"
+        if intake.is_file():
+            scope = section(intake, "Scope") or ""
+            match = re.search(r"(?im)^[ \t]*(?:[-*] +)?(?:\*\*)?Operator prerequisites:(?:\*\*)?[ \t]*(.*)", scope)
+            if match:
+                details = [match[1].strip()]
+                for line in scope[match.end():].splitlines()[1:]:
+                    if not line.startswith(("  ", "- ")):
+                        break
+                    details.append(line.strip())
+                if text := "\n".join(filter(None, details)):
+                    items.append("#### Operator prerequisites\n\n" + text)
+        decision = folder / "decision.md"
+        if decision.is_file():
+            for heading in ("For the human", "Notes for later"):
+                if text := section(decision, heading):
+                    items.append(f"#### {heading}\n\n{text.strip()}")
+        if items:
+            blocks.append(f"### {job['id']} (#{job['issue']})\n\n" + "\n\n".join(items))
+    body = f"Every factory ticket for {branch} is done." if previous is None else previous
+    start, end = "<!-- factory:release-notes -->", "<!-- /factory:release-notes -->"
+    notes = "\n".join((start, "", "\n\n".join(blocks), "", end)) if blocks else ""
+    if embedded := re.search(re.escape(start) + r".*?" + re.escape(end), body, re.S):
+        return body[:embedded.start()] + notes + body[embedded.end():]
+    if notes:
+        return "\n\n".join(filter(None, (body.rstrip(), notes))) + "\n"
+    return body
+
+
+def finish_ci(state, state_file, number, tip, stop):
+    if state.get("ci_pass") == tip:
+        return
+    context = {"id": state_file.stem, "pr": number, "ci_reruns": state.setdefault("ci_reruns", {})}
+
+    def persist(_):
+        state_file.write_text(json.dumps(state, indent=2))
+
+    minutes = CONFIG.get("merge_ci_wait_minutes")
+    if minutes is None:
+        minutes = CONFIG.get("ci_wait_minutes", 30)
+    ci = wait_for_ci(context, tip, context["ci_reruns"].get(tip), checks=lambda: ci_checks(context),
+                     wait_minutes=minutes, wait_for_failed_runs=True)
+    if ci["verdict"] == "FAIL" and not context["ci_reruns"].get(tip):
+        rerun = rerun_failed(context, ci, persist=persist)
+        if rerun:
+            ci = wait_for_ci(context, tip, rerun, checks=lambda: ci_checks(context),
+                             wait_minutes=minutes)
+    if ci["verdict"] == "FAIL":
+        stop("CI", f"PR #{number} failed CI: {', '.join(ci['failing'])}.")
+    if ci["verdict"] == "TIMEOUT" or ci["head"] != tip:
+        stop("CI PENDING", f"PR #{number} is still waiting for checks on {tip[:7]}.")
+    if ci["verdict"] == "PASS":
+        state["ci_pass"] = tip
+        persist(context)
+
+
 def cmd_finish(branch, pr_only=False):
     """Merge a finished feature branch into base_branch: sync, full checks, merge.
     With pr_only (`--pr`) the same steps, then the pull request stays open for a
@@ -4107,10 +4170,14 @@ def cmd_finish(branch, pr_only=False):
                      "\n\n" + (section(review, "Findings") or ""))
         if GITHUB:
             run(["git", "push", "origin", branch], cwd=where)
-            prs = gh_json("pr", "list", "--head", branch, "--base", BASE, "--state", "open", "--json", "number")
+            prs = gh_json("pr", "list", "--head", branch, "--base", BASE, "--state", "open", "--json", "number,body")
+            previous = (prs[0].get("body") or "") if prs else None
+            body = feature_pr_body(branch, previous)
             number = prs[0]["number"] if prs else gh("pr", "create", "--base", BASE, "--head", branch,
                                                       "--title", f"chore(factory): merge {branch}", "--body",
-                                                      f"Every factory ticket for {branch} is done.").strip().rsplit("/", 1)[-1]
+                                                      body).strip().rsplit("/", 1)[-1]
+            if prs and body != previous:
+                gh("pr", "edit", str(number), "--body", body)
             triaged = ""
             if prs:  # a re-run: reviewers had time to comment on the open PR
                 comments = pr_comments(number)
@@ -4145,6 +4212,7 @@ def cmd_finish(branch, pr_only=False):
                 print(f"{branch}: pull request {url} is open{triaged}; merge it on GitHub. When reviewers have "
                       f"commented, run `job finish {branch} --pr` again to triage their comments")
                 return
+            finish_ci(state, state_file, number, tip, stop)
             gh("pr", "merge", str(number), f"--{CONFIG['merge_method']}")
         else:
             merge_locally(branch, BASE, f"chore(factory): merge {branch} into {BASE}", f"finish-{slug}")
