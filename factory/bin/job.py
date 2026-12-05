@@ -127,6 +127,7 @@ import codegraph_tools  # noqa: E402
 import heavy  # noqa: E402
 import session_usage  # noqa: E402  (factory/bin/session_usage.py)
 import jobfiles  # noqa: E402  (factory/bin/jobfiles.py: how a job folder reads)
+import report_job  # noqa: E402
 import lifecycle  # noqa: E402
 from jobfiles import first_line, header, section  # noqa: E402
 from lifecycle import REJECTABLE, TERMINAL, WAITING  # noqa: E402
@@ -2343,6 +2344,7 @@ def observe_transition(job, target=None, *, reading=None, review_ci=None):
                 return facts(problem=f"slices {', '.join(open_slices)} aren't merged yet: "
                                      f"see `factory/bin/job slices {job['id']}`")
             try:
+                require_browser_screenshots(job, path)
                 answers = observe_builder_answers(job, path)
                 dirty = bool(git(job, "status", "--porcelain").stdout.strip())
                 if dirty:
@@ -2517,6 +2519,37 @@ def reopen_intake(job):
 
 def set_slices(job, slices):
     job["slices"] = slices
+
+
+BROWSER_CHECK = re.compile(
+    r"\bbrowser(?:\s*:|[ -]+(?:check(?:ed)?|evidence|QA|setup)\b)"
+    r"|\b(?:checked|validated|verified|confirmed|observed|tested).{0,35}"
+    r"\b(?:in|with|using) (?:a |the )?(?:browser|agent-browser|Chrome|Chromium|Firefox|WebKit)\b",
+    re.I,
+)
+BROWSER_SKIPPED = re.compile(
+    r"\b(?:not|never) (?:seen|checked|verified|tested) in (?:a |the )?browser"
+    r"|\b(?:no|skipped) browser (?:QA|check|evidence)", re.I,
+)
+SCREENSHOT_REF = re.compile(
+    r"`([^`\n]+\.(?:png|jpe?g|webp|gif))`|((?:[\w./-]+/)?[\w.-]+\.(?:png|jpe?g|webp|gif))(?![\w.])", re.I,
+)
+
+
+def require_browser_screenshots(job, path):
+    folder = path.parent.resolve()
+    round_folder = round_dir(job).resolve()
+    for number, criterion in enumerate(report_job.acceptance_criteria(path.read_text()), 1):
+        if not BROWSER_CHECK.search(criterion) or BROWSER_SKIPPED.search(criterion):
+            continue
+        candidates = [
+            (base / (quoted or bare)).resolve()
+            for quoted, bare in SCREENSHOT_REF.findall(criterion)
+            for base in (folder, round_folder, round_folder / "screenshots", REPO)
+        ]
+        require(any(candidate.is_relative_to(folder) and candidate.is_file() for candidate in candidates),
+                f"build.md acceptance criterion {number} was checked in a browser but cites no existing screenshot "
+                "in the job folder")
 
 
 def observe_builder_answers(job, path):

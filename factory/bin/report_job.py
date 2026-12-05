@@ -123,19 +123,14 @@ def gate_log_evidence(log, results, listed, file, name):
     return "seen in the gate log" if name in log or file in log else "not seen in the gate log"
 
 
-def claims(worktree, build, log, paths, inputs):
-    lines, contradictions = [], 0
-    if build is None:
-        return lines, None
+def acceptance_criteria(build):
     sections = re.split(r"^(#{1,6}) +([^\n]+)\n", build, flags=re.M)
-    criteria, changes = [], []
+    criteria = []
     criteria_level = None
     for marks, heading, body in zip(sections[1::3], sections[2::3], sections[3::3]):
         title, level = heading.strip().lower(), len(marks)
         if criteria_level is not None and level <= criteria_level:
             criteria_level = None
-        if title == "changes":
-            changes.append(body)
         if title == "acceptance criteria" and criteria_level is None:
             criteria_level = level
         if criteria_level is None:
@@ -150,6 +145,15 @@ def claims(worktree, build, log, paths, inputs):
             elif block and line.strip():
                 block[-1] += "\n" + line.strip()
         criteria.extend(block)
+    return criteria
+
+
+def claims(worktree, build, log, paths, inputs):
+    lines, contradictions = [], 0
+    if build is None:
+        return lines, None
+    criteria = acceptance_criteria(build)
+    changes = re.findall(r"^#{1,6} +Changes[ \t]*\n(.*?)(?=^#{1,6} +|\Z)", build, re.I | re.M | re.S)
     if not criteria:
         inputs.append("build.md: no criteria found.")
     results = {(repository_path(match[2]), "failed" if match[1] in {"✗", "✘", "×", "FAIL"} else "passed")

@@ -6249,6 +6249,21 @@ PY
   done
 }
 
+t_browser_checked_criterion_requires_screenshot() {
+  new_repo screenshot-required; ticket 01 One; commit_all
+  local id d
+  id=$(to_build 01 low none) || return 1
+  d="factory/jobs/$id"
+  build_commit "$id" change.py change && ready "$id" || return 1
+  printf '\n## Acceptance criteria\n1. [x] In isolated browser QA the verification link opened.\n' >> "$d/build.md"
+  check "READY refuses missing screenshot reference" "$(J advance "$id" gate 2>&1)" "cites no existing screenshot" || return 1
+  printf '   - Screenshot: `round-1/screenshots/open link.png`\n' >> "$d/build.md"
+  check "READY refuses reference to missing file" "$(J advance "$id" gate 2>&1)" "cites no existing screenshot" || return 1
+  mkdir -p "$d/round-1/screenshots"
+  touch "$d/round-1/screenshots/open link.png"
+  check "READY accepts screenshot in job folder" "$(J advance "$id" gate)" "gate (round 1)"
+}
+
 # ---- runner ----------------------------------------------------------------
 
 selected=("$@")
