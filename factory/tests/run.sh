@@ -5612,7 +5612,7 @@ t_report_claims_and_missing_inputs() {
   new_repo report-claims; ticket 01 One
   mkdir tests
   printf 'def test_existing(): pass\n' > tests/test_stable.py
-  printf 'test ! -f FAIL\necho tests/test_alpha.py\necho test_existing\n' >> factory/checks.sh
+  printf 'test ! -f FAIL\necho tests/test_alpha.py::test_alpha PASSED\necho tests/test_stable.py::test_existing PASSED\n' >> factory/checks.sh
   mkdir -p "$TMP_ROOT/report-claims/bin"; export PATH="$TMP_ROOT/report-claims/bin:$PATH"
   printf '#!/usr/bin/env bash\ntouch "%s"\nexit 1\n' "$PWD/codegraph-called" > "${PATH%%:*}/codegraph"
   chmod +x "${PATH%%:*}/codegraph"
@@ -5652,7 +5652,7 @@ MD
   check "changed test and file logged" "$first" 'file exists on branch, name found in file, file changed, seen in the gate log' &&
   check "unchanged test and name logged" "$first" 'file exists on branch, name found in file, file unchanged, seen in the gate log' &&
   check "missing file is a contradiction even when present in the worktree" "$first" 'test_missing.py::test_absent`. **Contradiction.** file missing on branch, file unchanged, not seen in the gate log' &&
-  check "missing name is a contradiction even when file logged" "$first" 'test_alpha.py::test_typo`. **Contradiction.** file exists on branch, name missing from file, file changed, seen in the gate log' &&
+  check "missing name is a contradiction even when file logged" "$first" 'test_alpha.py::test_typo`. **Contradiction.** file exists on branch, name missing from file, file changed, file ran in the gate log (case result unknown)' &&
   check "criterion without a reference" "$first" 'Criterion 5 has no `Test:` reference' &&
   check "claimed but unchanged" "$first" 'names `ghost.py`, which the diff does not touch' &&
   [[ "$first" != *DATABASE_URL* ]] &&
@@ -5724,7 +5724,7 @@ MD
   check "a bare filename does not establish a pass" "$report" \
     '`e2e/tests/archive.spec.ts::shows archived drafts`. file exists on branch, name found in file, file unchanged, file listed in the gate log (result unknown).' &&
   check "a logged name still supplies evidence" "$report" \
-    '`e2e/tests/editor.spec.ts::shows the editor`. file exists on branch, name found in file, file unchanged, seen in the gate log.' &&
+    '`e2e/tests/editor.spec.ts::shows the editor`. file exists on branch, name found in file, file unchanged, seen in the gate log (case passed).' &&
   check "a criterion alone does not link a source file" "$report" '`web/src/DraftPanel.tsx`: no test link found'
 }
 
@@ -5764,7 +5764,7 @@ MD
   check "reference without a colon" "$report" 'Criterion 1, `web/src/panels.test.ts::opens in en`. file exists on branch, name found in file, file unchanged, seen in the gate log (file passed).' &&
   check "nested bare reference" "$report" 'Criterion 1, `web/src/editor.test.ts::can edit in de`. file exists on branch, name found in file, file unchanged, seen in the gate log (file passed).' &&
   check "a missing result remains unknown" "$report" "file listed in the gate log (result unknown)" &&
-  check "a failed file is reported separately" "$report" 'file failed in the gate log (case result unknown)' &&
+  check "a failed case is reported separately" "$report" 'case failed in the gate log' &&
   check "the malformed reference is a warning" "$report" 'criterion 4 has an unreadable `Test` reference'
 }
 
@@ -6262,6 +6262,30 @@ t_browser_checked_criterion_requires_screenshot() {
   mkdir -p "$d/round-1/screenshots"
   touch "$d/round-1/screenshots/open link.png"
   check "READY accepts screenshot in job folder" "$(J advance "$id" gate)" "gate (round 1)"
+}
+
+t_report_runner_lines_only() {
+  python3 - "$FACTORY_SRC/bin" <<'PYTEST'
+import sys
+sys.path.insert(0, sys.argv[1])
+from report_job import gate_log_evidence, runner_results
+log = """Repeat header: a.test.ts named check
+bun test b.test.ts
+b.test.ts:
+✓ named check [2.4ms]
+✗ other check [0.2ms]
+PASS c.test.ts
+  ✓ 4 [chromium] › d.test.ts:12:3 › named check (1ms)
+"""
+results = runner_results(log)
+def evidence(file, name):
+    return gate_log_evidence(log, results, set(), file, name)
+assert evidence("a.test.ts", "named check") == "file listed in the gate log (result unknown)"
+assert evidence("b.test.ts", "named check") == "seen in the gate log (case passed)"
+assert evidence("b.test.ts", "other check") == "case failed in the gate log"
+assert evidence("c.test.ts", "named check") == "seen in the gate log (file passed)"
+assert evidence("d.test.ts", "named check") == "seen in the gate log (case passed)"
+PYTEST
 }
 
 # ---- runner ----------------------------------------------------------------

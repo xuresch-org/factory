@@ -134,6 +134,11 @@ It must be non-interactive, must not rewrite files (no `--fix`, no
 `--update-snapshots`), and must exit non-zero on any failure. Keep
 `set -euo pipefail`.
 
+When checks repeat a subset of tests, configure the test runner to print file
+and test results. For Vitest, add `--reporter=verbose` to the repeat command.
+The factory report uses result lines as evidence. A command or repeat header
+that lists a filename leaves the result unknown.
+
 **`factory/env.sh`.** The build settings and caches that `checks.sh` and the
 builders share: every job is a full checkout in its own worktree, so anything a
 stack caches per checkout is rebuilt per job unless it is shared here. See
