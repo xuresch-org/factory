@@ -6452,6 +6452,57 @@ t_builder_project_skills_and_update_warning() {
   check "updater warns about old skills" "$out" "skill factory-test-framework has an available update"
 }
 
+t_bisect_identifies_second_merge() {
+  new_repo bisect-base; ticket 01 One
+  printf '\n[[ -z "$FACTORY_BASE_REF" && "$FACTORY_GATE" == full ]]\n[[ -z "${FACTORY_TEST_BISECT_SLOW:-}" ]] || sleep 1\n[ ! -f broken ]\n' >> factory/checks.sh
+  commit_all
+  local good first second last
+  good=$(git rev-parse HEAD)
+  git switch -qc topic-one && touch first && commit_all && git switch -q master &&
+  git merge -q --no-ff topic-one || return 1
+  git switch -qc topic-two && touch broken && commit_all && git switch -q master &&
+  git merge -q --no-ff topic-two || return 1
+  second=$(git rev-parse HEAD)
+  git switch -qc topic-three && touch last && commit_all && git switch -q master &&
+  git merge -q --no-ff topic-three || return 1
+  last=$(git rev-parse HEAD)
+  local id
+  id=$(J create f/01) || return 1
+  FACTORY_BASE_REF=master FACTORY_GATE=round PYTHONDONTWRITEBYTECODE=1 python3 - "$good" "$last" "$second" "$id" <<'PYTHON'
+import sys
+from unittest.mock import patch
+sys.path.insert(0, "factory/bin")
+import job
+
+good, bad, second, ident = sys.argv[1:]
+data = job.load(ident)
+data.update(stage="merged", pr=7, main_ci={"commit": second})
+job.save(data)
+runs = [
+    dict(workflowName="checks", status="completed", conclusion="failure",
+         createdAt="2026-12-05T07:00:00Z", headSha=bad),
+    dict(workflowName="lint", status="completed", conclusion="success",
+         createdAt="2026-12-05T08:00:00Z", headSha=bad),
+    dict(workflowName="checks", status="completed", conclusion="success",
+         createdAt="2026-12-05T06:00:00Z", headSha=good),
+]
+with patch.object(job, "GITHUB", True), patch.object(job, "fetch_base"), patch.object(job, "gh_json", return_value=runs), \
+        patch.object(job, "notify") as notify:
+    job.cmd_bisect("master")
+    assert second in notify.call_args.args[1] and ident in notify.call_args.args[1]
+with patch.dict(job.os.environ, {"FACTORY_TEST_BISECT_SLOW": "1"}):
+    try:
+        job.bisect_checks(good, bad, 0.001)
+    except job.Refused as error:
+        assert "bisect_minutes" in str(error)
+    else:
+        raise AssertionError("bisect should stop when local checks exceed the time cap")
+recorded = job.jobfiles.load_job(job.JOBS, ident)["history"][-1]["bisect"]
+assert recorded["commit"] == second
+PYTHON
+  [[ $(git rev-parse HEAD) == "$last" && $(git worktree list --porcelain | grep -c '^worktree ') == 1 ]]
+}
+
 # ---- runner ----------------------------------------------------------------
 
 selected=("$@")

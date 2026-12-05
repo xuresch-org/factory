@@ -38,6 +38,7 @@ Usage:
                                  at the timeout, to a human
   job ci-rerun <job>             request and record a retry of the PR's failed Actions runs
   job stalled                  report stalled jobs without starting their next steps
+  job bisect [<base>]           bisect red push CI in a temporary worktree and report the job
   job main-ci <job>              after a merge on GitHub (job merge starts it in the background): wait
                                  for the CI on the base branch at the merge commit, rerun a failing
                                  Actions run once, write round-N/main-ci.md and job.json main_ci; on
@@ -114,6 +115,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -5429,6 +5431,120 @@ def commit_url(job, sha):
     return re.sub(r"/pull/\d+$", f"/commit/{sha}", url) if re.search(r"^https?://.*/pull/\d+$", url) else link_of(job)
 
 
+def bisect_bounds(base):
+    runs = gh_json("run", "list", "--branch", base, "--event", "push", "--limit", "100", "--json",
+                   "headSha,workflowName,status,conclusion,createdAt", timeout=15)
+    recent = sorted(runs, key=lambda row: row["createdAt"], reverse=True)
+    latest = {}
+    for row in recent:
+        if row["status"] == "completed":
+            latest.setdefault(row["workflowName"], row)
+    red = next((row for row in latest.values() if row["conclusion"] in {"failure", "timed_out"}), None)
+    if not red:
+        raise Refused(f"{base} has no recent failed push workflow to bisect")
+    workflow = red["workflowName"]
+    bad = red["headSha"]
+    for row in recent:
+        if row["workflowName"] != workflow or row["conclusion"] != "success" or row["createdAt"] >= red["createdAt"]:
+            continue
+        good = row["headSha"]
+        if good != bad and run(["git", "merge-base", "--is-ancestor", good, bad], check=False).returncode == 0:
+            later_failures = [candidate for candidate in recent if candidate["workflowName"] == workflow
+                              and candidate["conclusion"] in {"failure", "timed_out"}
+                              and row["createdAt"] < candidate["createdAt"] <= red["createdAt"]]
+            for first in reversed(later_failures):
+                tip = first["headSha"]
+                if tip != good and all(run(["git", "merge-base", "--is-ancestor", older, newer],
+                                           check=False).returncode == 0 for older, newer in ((good, tip), (tip, bad))):
+                    return good, tip
+    raise Refused(f"no passing ancestor push found for {workflow} on {base}")
+
+
+def bisect_checks(good, bad, minutes):
+    chain = run(["git", "rev-list", "--first-parent", "--reverse", f"{good}..{bad}"]).stdout.splitlines()
+    if not chain or run(["git", "rev-parse", f"{chain[0]}^"]).stdout.strip() != good:
+        raise Refused("the green commit is not on the red commit's first-parent history")
+    if len(chain) == 1:
+        return chain[0]
+    if minutes <= 0:
+        raise Refused("bisect_minutes disables local bisection")
+    deadline = time.monotonic() + minutes * 60
+
+    def execute(command, cwd):
+        remaining = max(0, deadline - time.monotonic())
+        if not remaining:
+            raise Refused("local bisection reached bisect_minutes")
+        with subprocess.Popen(command, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              text=True, start_new_session=True) as process:
+            try:
+                output, errors = process.communicate(timeout=remaining)
+            except subprocess.TimeoutExpired:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGKILL)
+                process.communicate()
+                raise Refused("local bisection reached bisect_minutes") from None
+        return subprocess.CompletedProcess(command, process.returncode, output, errors)
+
+    with tempfile.TemporaryDirectory(prefix="factory-bisect-") as tmp:
+        where = Path(tmp) / "worktree"
+        try:
+            if execute(["git", "worktree", "add", "--detach", str(where), bad], REPO).returncode:
+                raise Refused("couldn't create the temporary bisect worktree")
+            script = where / "factory" / "checks.sh"
+            checks = ["env", "-u", "FACTORY_BASE_REF", "FACTORY_GATE=full", "bash", "factory/checks.sh"]
+            if not script.is_file() or execute(checks, where).returncode != 1:
+                raise Refused("factory/checks.sh does not reproduce the red push locally with exit 1")
+            if execute(["git", "switch", "--detach", good], where).returncode:
+                raise Refused("couldn't check out the last green push in the temporary worktree")
+            if not script.is_file() or execute(checks, where).returncode != 0:
+                raise Refused("factory/checks.sh does not pass on the last green push locally")
+            if execute(["git", "bisect", "start", "--first-parent", bad, good], where).returncode:
+                raise Refused("couldn't start a first-parent bisection")
+            wrapper = Path(tmp) / "check"
+            wrapper.write_text("#!/usr/bin/env bash\n[[ -f factory/checks.sh ]] || exit 125\n"
+                               "unset FACTORY_BASE_REF\nexport FACTORY_GATE=full\n"
+                               "bash factory/checks.sh\ncode=$?\ncase $code in 0|1) exit $code;; *) exit 125;; esac\n")
+            wrapper.chmod(0o700)
+            result = execute(["git", "bisect", "run", str(wrapper)], where)
+            culprit = re.search(r"(?m)^([a-f0-9]{40,64}) is the first bad commit\b", result.stdout)
+            if result.returncode or not culprit:
+                raise Refused("local checks could not identify one first bad commit")
+            return culprit[1]
+        finally:
+            run(["git", "worktree", "remove", "--force", str(where)], check=False)
+
+
+def cmd_bisect(base):
+    require(GITHUB, "bisect reads GitHub push runs")
+    fetch_base(base)
+    good, bad = bisect_bounds(base)
+    try:
+        culprit = bisect_checks(good, bad, float(CONFIG.get("bisect_minutes", 30)))
+    except Refused as error:
+        print(f"{base}: skipped bisect: {error}")
+        return
+    jobs = [job for job in peer_jobs() if job["stage"] == "merged" and jbase(job) == base and job.get("pr")]
+    job = next((job for job in jobs if (job.get("main_ci") or {}).get("commit") == culprit), None)
+    if job is None:
+        try:
+            prs = gh_json("api", f"repos/{{owner}}/{{repo}}/commits/{culprit}/pulls", timeout=10)
+        except (Refused, subprocess.TimeoutExpired):
+            prs = []
+        numbers = {pr["number"] for pr in prs if pr.get("merge_commit_sha") == culprit}
+        job = next((job for job in jobs if job["pr"] in numbers), None)
+    finding = f"{base}: first bad commit {culprit}"
+    if job:
+        job = load(job["id"])
+        finding += f" came from {job['id']} (PR #{job['pr']})"
+        entry = job["history"][-1]
+        entry.setdefault("bisect", {"good": good, "bad": bad, "commit": culprit, "at": now()})
+        save(job)
+    else:
+        finding += " (no matching factory job)"
+    print(finding)
+    notify("Factory: base branch bisect", finding)
+
+
 def cmd_main_ci(job):
     """Wait for the check runs on the merge commit on the base branch; a failing
     Actions run is rerun once (once per commit, like the PR's). Writes
@@ -6952,6 +7068,8 @@ def main(argv):
             cmd_merge(resolve(args[0]))
         elif cmd == "ci-rerun" and len(args) == 1:
             cmd_ci_rerun(resolve(args[0]))
+        elif cmd == "bisect" and len(args) <= 1:
+            cmd_bisect(args[0] if args else BASE)
         elif cmd == "main-ci" and len(args) == 1:
             cmd_main_ci(resolve(args[0]))
         elif cmd == "slices" and len(args) == 1:
