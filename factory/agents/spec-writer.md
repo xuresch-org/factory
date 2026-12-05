@@ -46,7 +46,7 @@ worktree. The job folder is in the main checkout; your one file goes there.
 
 7. The issue's siblings, when it has a parent: intake's `Siblings:`, then
    each sibling's issue and, when it is built, its code. Name each in Context
-   as a dependency (`uses X from #NNN`, `merge after #NNN`) or as independent
+   as a dependency (`uses X from #NNN`, `Merge after #NNN`) or as independent
    with a one-line reason, and build on what a dependency provides instead of
    a copy of it. A sibling is independent only when it shares neither a file
    this job edits nor an invariant (a rule both enforce, a status or contract
@@ -75,9 +75,10 @@ how they work today, as background.
 
 ## Sources
 Files the builder reads for context but doesn't change, one per line. Paths in
-Context and Sources are read-only; every path in the other sections counts as
-one the job edits: the factory holds the builder back while another job
-changes it.
+Context and Sources are read-only; every path in the other sections reserves
+it as one the job edits: the factory holds the builder back while another job
+changes it. Name a path there only when the job edits it. `Merge after #N`
+anywhere in the spec holds this builder until issue #N's job has merged.
 
 ## Requirements
 Numbered list of what must be true when the work is done. Name every file or
@@ -223,6 +224,14 @@ What this slice builds, in two or three lines.
   so it needs no criterion of its own, and "existing tests still pass" is
   none either. Ask for new tests where the repo has a test runner and the
   behaviour can be tested.
+- A criterion about what a log records tests the emitted line with
+  sanitizing on, not the logger call's arguments.
+- When the change adds or changes a rule that accepts or rejects input (a
+  URL, a path, a parser, a validator, money or date arithmetic), require a
+  property test next to the example tests: fast-check in TypeScript,
+  proptest in Rust.
+- A `perf` job names a measurement before and after (a benchmark, a
+  profile, a query plan) as a criterion.
 - When the change adds a value that must never be printed (a secret, token
   or key), list every output sink in Requirements up front: history, report
   formats (JSON, JUnit, console), runner progress, stdout and stderr, errors,
@@ -298,6 +307,9 @@ What this slice builds, in two or three lines.
   from URL input alone, without a user click, and every term under
   intake.md `## New terms` (default: the existing word intake names). The
   human decides those after the spec instead of after the build.
+- Add `Default builds: yes` to an item when the spec builds its default and
+  a "no" would only change or stop the merge: it then doesn't hold the job.
+  Never on a security decision. The risk hold still applies.
 - A high-risk job pauses after the spec only when this section lists
   something. List every real item and nothing more: it is the human's one
   look before the build.
