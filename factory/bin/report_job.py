@@ -23,9 +23,14 @@ EACH_NAME = re.compile(r"\b(?:it|test|describe)(?:\.\w+)*\.each\s*(?:\(.*?\)|`.*
 TEST_PARAMETER = re.compile(r"%[sdifjoOp#$]|\$[A-Za-z_]\w*(?:\.\w+)*|\$#")
 WEB_TEST_FILE = r"\.(?:test|spec)\.[cm]?[jt]sx?"
 WEB_TEST_PATH = re.compile(rf"(?<![\w/])([\w./-]+{WEB_TEST_FILE})(?=[:\s]|$)")
+RESULT_MARK = r"✓|✔|ok|PASS|✗|✘|×|FAIL|✕|✖"
 WEB_TEST_RESULT = re.compile(
-    rf"^\s*(?:\d+\s+)?(✓|✔|ok|PASS|✗|✘|×|FAIL)\s+(?:(?:\[[^\n]+?\]\s+›|\|[^\n]+?\|)\s+)?"
-    rf"(.+?{WEB_TEST_FILE})(?=[:\s]|$)")
+    rf"^\s*(?:\d+\s+)?({RESULT_MARK})\s+(?:\d+\s+)?(?:(?:\[[^\n]+?\]\s+›|\|[^\n]+?\|)\s+)?"
+    rf"([\w./-]+{WEB_TEST_FILE})(?=[:\s]|$)(.*)$")
+WEB_TEST_HEADER = re.compile(rf"^\s*([\w./-]+{WEB_TEST_FILE}):\s*$")
+WEB_CASE_RESULT = re.compile(rf"^\s*({RESULT_MARK})\s+(.+)$")
+PYTEST_RESULT = re.compile(r"^\s*([\w./-]+\.py)::(.+?)\s+(PASSED|FAILED|ERROR)\b")
+FAILED_MARKS = {"✗", "✘", "×", "✕", "✖", "FAIL", "FAILED", "ERROR"}
 CHANGE_ENTRY = re.compile(r"^\s*(?:[-*+]\s+|\d+[.)]\s+)?(?:\*\*)?([^\s:*]+)")
 CHANGE_NON_PATH = re.compile(r"\$?[A-Z][A-Z0-9_]+|[0-9]+(?:\.[0-9]+)+")
 SYMBOL = re.compile(r"^- `([^`]+)` \([^\n]+?\).* — :(\d+)[ \t]*$", re.M)
@@ -105,37 +110,62 @@ def test_name_found(content, name):
     return False
 
 
+def runner_results(log):
+    """Result rows from Vitest, Jest, Bun, Playwright and pytest."""
+    results = []
+    bun_file = None
+    for line in log.splitlines():
+        if match := WEB_TEST_RESULT.match(line):
+            mark, path, tail = match.groups()
+            name = re.sub(r"^:\d+:\d+\s*", "", tail).lstrip()
+            name = re.sub(r"^[>›]\s*|\s+\(?\d+(?:\.\d+)?\s*m?s\)?\s*$", "", name) if name.startswith((">", "›")) else ""
+        elif match := PYTEST_RESULT.match(line):
+            path, name, mark = match.groups()
+        elif match := WEB_TEST_HEADER.match(line):
+            bun_file = match[1]
+            continue
+        elif bun_file and (match := WEB_CASE_RESULT.match(line)):
+            mark, name = match.groups()
+            path = bun_file
+            name = re.sub(r"\s*[\[(]\d+(?:\.\d+)?\s*m?s[)\]]\s*$", "", name)
+        else:
+            if line.strip():
+                bun_file = None
+            continue
+        results.append((repository_path(path), name, "failed" if mark in FAILED_MARKS else "passed"))
+    return results
+
+
 def gate_log_evidence(log, results, listed, file, name):
     if log is None:
         return "gate log unavailable"
-    if re.search(WEB_TEST_FILE + "$", file):
-        # Reporters can print paths relative to their package or config directory.
-        matching = {state for path, state in results if path == file or file.endswith("/" + path)}
-        if "failed" in matching:
-            return "file failed in the gate log (case result unknown)"
-        if name in log:
-            return "seen in the gate log"
-        if "passed" in matching:
-            return "seen in the gate log (file passed)"
-        if any(path == file or file.endswith("/" + path) for path in listed):
-            return "file listed in the gate log (result unknown)"
-        return "the gate log doesn't list test names for this file"
-    return "seen in the gate log" if name in log or file in log else "not seen in the gate log"
+    # Reporters can print paths relative to their package or config directory.
+    matches = [(case, state) for path, case, state in results if path == file or file.endswith("/" + path)]
+    case_results = {state for case, state in matches if name == case or case.endswith(" > " + name)
+                    or case.endswith(" › " + name)}
+    if "failed" in case_results:
+        return "case failed in the gate log"
+    if "passed" in case_results:
+        return "seen in the gate log (case passed)"
+    if any(state == "failed" for _, state in matches):
+        return "file failed in the gate log (case result unknown)"
+    if ("", "passed") in matches:
+        return "seen in the gate log (file passed)"
+    if matches:
+        return "file ran in the gate log (case result unknown)"
+    if file in log or any(path == file or file.endswith("/" + path) for path in listed):
+        return "file listed in the gate log (result unknown)"
+    return "not seen in the gate log"
 
 
-def claims(worktree, build, log, paths, inputs):
-    lines, contradictions = [], 0
-    if build is None:
-        return lines, None
+def acceptance_criteria(build):
     sections = re.split(r"^(#{1,6}) +([^\n]+)\n", build, flags=re.M)
-    criteria, changes = [], []
+    criteria = []
     criteria_level = None
     for marks, heading, body in zip(sections[1::3], sections[2::3], sections[3::3]):
         title, level = heading.strip().lower(), len(marks)
         if criteria_level is not None and level <= criteria_level:
             criteria_level = None
-        if title == "changes":
-            changes.append(body)
         if title == "acceptance criteria" and criteria_level is None:
             criteria_level = level
         if criteria_level is None:
@@ -150,10 +180,18 @@ def claims(worktree, build, log, paths, inputs):
             elif block and line.strip():
                 block[-1] += "\n" + line.strip()
         criteria.extend(block)
+    return criteria
+
+
+def claims(worktree, build, log, paths, inputs):
+    lines, contradictions = [], 0
+    if build is None:
+        return lines, None
+    criteria = acceptance_criteria(build)
+    changes = re.findall(r"^#{1,6} +Changes[ \t]*\n(.*?)(?=^#{1,6} +|\Z)", build, re.I | re.M | re.S)
     if not criteria:
         inputs.append("build.md: no criteria found.")
-    results = {(repository_path(match[2]), "failed" if match[1] in {"✗", "✘", "×", "FAIL"} else "passed")
-               for line in (log or "").splitlines() if (match := WEB_TEST_RESULT.match(line))}
+    results = runner_results(log or "")
     listed = {repository_path(path) for path in WEB_TEST_PATH.findall(log or "")}
     blobs = {}
     for index, criterion in enumerate(criteria, 1):

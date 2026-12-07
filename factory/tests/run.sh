@@ -24,6 +24,10 @@ FAILED=()
 new_repo() {  # new_repo <name>: cd into a fresh repo with the factory installed
   local dir="$TMP_ROOT/$1"
   rm -rf "$dir" && mkdir -p "$dir/bin" "$dir/repo"
+  # Repository tests never enable timers in the developer's user session.
+  printf '#!/usr/bin/env bash\nexit 1\n' > "$dir/bin/systemctl"
+  chmod +x "$dir/bin/systemctl"
+  export PATH="$dir/bin:$PATH"
   cat > "$dir/bin/orca" <<'EOF'
 #!/usr/bin/env bash
 log="$(dirname "$0")/calls.log"; n=$(( $(wc -l < "$log" 2>/dev/null || echo 0) + 1 ))
@@ -81,7 +85,7 @@ c["builder"]["fallback_on_changes_from"] = ["ux", "ui"]
 json.dump(c, open(p, "w"), indent=2)
 EOF
   mkdir -p .scratch/f/issues
-  printf '/factory/jobs/\n/.worktrees/\n/target/\n' > .gitignore
+  printf '__pycache__/\n/factory/jobs/\n/.worktrees/\n/target/\n' > .gitignore
   echo base > x.txt
 }
 
@@ -3777,6 +3781,7 @@ t_main_ci_watches_configured_bases() {
     commit_all
     factory/bin/update "$FACTORY_SRC/.." --force >/dev/null &&
     check "update keeps the branch list" "$(config_value "repr(c['main_ci'])")" "['master']" || return 1
+    commit_all && git push -q origin master || return 1
     id=$(gh_to_merging 1) || return 1
     check "created on the named base" "$(field "$id" "d['base']")" "$base" || return 1
     main_checks commit-checks.json success
@@ -4003,7 +4008,7 @@ t_warn_dirty_protected_paths() {
   out=$(J merge "$id" 2>&1) || return 1
   check "warns when merging" "$out" "$warning" &&
   [[ $(grep -c '^warning: uncommitted protected paths' <<< "$out") == 1 ]] &&
-  check "still merges" "$out" "merged PR #"
+  check "dirty checks block merge" "$out" "GATE: STALE CHECKS"
 }
 
 protected_intake() {  # protected_intake <job> <file>...: intake says the whole change is in protected files
@@ -4325,7 +4330,7 @@ t_gh_needs_a_human_asked_early() {
   new_gh_repo ghaskearly; gh_issue 1 One
   local id; id=$(J create 1) || return 1
   intake "$id" low none; factory/bin/route "$id" >/dev/null && J advance "$id" spec >/dev/null || return 1
-  printf '# feat: t\n\n## Needs a human\n- Is the flag on in production? hetzner values. Default: off; if on, nothing changes.\n' \
+  printf '# feat: t\n\n## Needs a human\n- Is the flag on in production? hetzner values. Default: off; if on, nothing changes. Default builds: yes\n' \
     > "factory/jobs/$id/spec.md"
   J advance "$id" build >/dev/null || return 1
   check "posted when the build starts" "$(grep -A1 '^issue comment 1' "$GH_LOG" | tail -1)" "### Factory: questions for a human while $id builds" &&
@@ -5611,7 +5616,7 @@ t_report_claims_and_missing_inputs() {
   new_repo report-claims; ticket 01 One
   mkdir tests
   printf 'def test_existing(): pass\n' > tests/test_stable.py
-  printf 'test ! -f FAIL\necho tests/test_alpha.py\necho test_existing\n' >> factory/checks.sh
+  printf 'test ! -f FAIL\necho tests/test_alpha.py::test_alpha PASSED\necho tests/test_stable.py::test_existing PASSED\n' >> factory/checks.sh
   mkdir -p "$TMP_ROOT/report-claims/bin"; export PATH="$TMP_ROOT/report-claims/bin:$PATH"
   printf '#!/usr/bin/env bash\ntouch "%s"\nexit 1\n' "$PWD/codegraph-called" > "${PATH%%:*}/codegraph"
   chmod +x "${PATH%%:*}/codegraph"
@@ -5651,7 +5656,7 @@ MD
   check "changed test and file logged" "$first" 'file exists on branch, name found in file, file changed, seen in the gate log' &&
   check "unchanged test and name logged" "$first" 'file exists on branch, name found in file, file unchanged, seen in the gate log' &&
   check "missing file is a contradiction even when present in the worktree" "$first" 'test_missing.py::test_absent`. **Contradiction.** file missing on branch, file unchanged, not seen in the gate log' &&
-  check "missing name is a contradiction even when file logged" "$first" 'test_alpha.py::test_typo`. **Contradiction.** file exists on branch, name missing from file, file changed, seen in the gate log' &&
+  check "missing name is a contradiction even when file logged" "$first" 'test_alpha.py::test_typo`. **Contradiction.** file exists on branch, name missing from file, file changed, file ran in the gate log (case result unknown)' &&
   check "criterion without a reference" "$first" 'Criterion 5 has no `Test:` reference' &&
   check "claimed but unchanged" "$first" 'names `ghost.py`, which the diff does not touch' &&
   [[ "$first" != *DATABASE_URL* ]] &&
@@ -5723,7 +5728,7 @@ MD
   check "a bare filename does not establish a pass" "$report" \
     '`e2e/tests/archive.spec.ts::shows archived drafts`. file exists on branch, name found in file, file unchanged, file listed in the gate log (result unknown).' &&
   check "a logged name still supplies evidence" "$report" \
-    '`e2e/tests/editor.spec.ts::shows the editor`. file exists on branch, name found in file, file unchanged, seen in the gate log.' &&
+    '`e2e/tests/editor.spec.ts::shows the editor`. file exists on branch, name found in file, file unchanged, seen in the gate log (case passed).' &&
   check "a criterion alone does not link a source file" "$report" '`web/src/DraftPanel.tsx`: no test link found'
 }
 
@@ -5763,7 +5768,7 @@ MD
   check "reference without a colon" "$report" 'Criterion 1, `web/src/panels.test.ts::opens in en`. file exists on branch, name found in file, file unchanged, seen in the gate log (file passed).' &&
   check "nested bare reference" "$report" 'Criterion 1, `web/src/editor.test.ts::can edit in de`. file exists on branch, name found in file, file unchanged, seen in the gate log (file passed).' &&
   check "a missing result remains unknown" "$report" "file listed in the gate log (result unknown)" &&
-  check "a failed file is reported separately" "$report" 'file failed in the gate log (case result unknown)' &&
+  check "a failed case is reported separately" "$report" 'case failed in the gate log' &&
   check "the malformed reference is a warning" "$report" 'criterion 4 has an unreadable `Test` reference'
 }
 
@@ -6069,6 +6074,433 @@ assert "[should]" in code and "contradiction" in code and "untested" in code
 assert "ESCALATE" in approver and "contradiction" in approver and "untested" in approver
 assert "Test:" in builder and "contradiction" in builder
 PY
+}
+
+t_gate_refuses_stale_factory_tree() {
+  new_gh_repo stale-checks; gh_issue 1 One
+  local id rc=0 before out tip
+  id=$(gh_to_gate 1 work.txt work) || return 1
+  before=$(git rev-parse HEAD)
+  tip=$("$GH/land" factory/remote-marker current) || return 1
+  out=$(J next) || return 1
+  check "warns before gate runs" "$out" "GATE: STALE CHECKS" &&
+  [[ $(J next) != *"GATE: STALE CHECKS"* ]] || return 1
+  out=$(factory/bin/gate "$id") || rc=$?
+  [[ $rc == 4 && ! -s "$GATES_LOG" && $(git rev-parse HEAD) == "$before" ]] &&
+  check "clean checkout gets the update command" "$out" "merge --ff-only origin/master" &&
+  check "stale verdict is recorded" "$(cat "factory/jobs/$id/round-1/checks.md")" "GATE: STALE CHECKS" &&
+  check "job next shows the stopped gate" "$(J next "$id")" "GATE: STALE CHECKS" || return 1
+  echo dirty > unrelated
+  rc=0
+  out=$(factory/bin/gate "$id") || rc=$?
+  [[ $rc == 4 && ! -s "$GATES_LOG" ]] &&
+  check "dirty checkout names the reason" "$out" "main checkout has local changes" || return 1
+  rm unrelated
+  git merge --ff-only "$tip" >/dev/null &&
+  factory/bin/gate "$id" >/dev/null &&
+  [[ $(cat "$GATES_LOG") == round ]]
+}
+
+t_spec_pause_reasons_and_numbered_answers() {
+  local scenario id dir reason
+  for scenario in risk questions both; do
+    new_repo "pause-$scenario"
+    if [[ $scenario == questions ]]; then
+      ticket 01 One '**Factory:** hold after spec'
+      set_config hold '{"after_spec_risk":[]}'
+    else
+      ticket 01 One
+    fi
+    commit_all
+    id=$(J create f/01) || return 1
+    intake "$id" high security
+    factory/bin/route "$id" >/dev/null && J advance "$id" spec >/dev/null || return 1
+    dir="factory/jobs/$id"
+    printf '# Spec\n' > "$dir/spec.md"
+    if [[ $scenario != risk ]]; then
+      printf '\n## Needs a human\n- Confirm the row count: count production rows.\n- Confirm the flag.\n' >> "$dir/spec.md"
+    fi
+    J advance "$id" build >/dev/null || return 1
+    reason=$(field "$id" "d['history'][-1]['reason']") || return 1
+    [[ ${#reason} -lt 200 && $reason == 'paused after spec:'* ]] || return 1
+    if [[ $scenario != questions ]]; then
+      check "names the risk hold" "$reason" "high risk hold (hold.after_spec_risk)" || return 1
+    fi
+    if [[ $scenario != risk ]]; then
+      check "names both questions" "$reason" "1. Confirm the row count; 2. Confirm the flag." &&
+      printf '1. Zero rows.\n2. Enabled.\n' | J resume "$id" >/dev/null &&
+      check "records both numbered answers" "$(cat "$dir/accepted.md")" $'  - 1. Zero rows.\n  - 2. Enabled.' || return 1
+    fi
+  done
+}
+
+t_overlap_ignores_docs_and_honors_merge_order() {
+  new_gh_repo overlap-order; gh_issue 1 One; gh_issue 2 Two
+  set_config overlap_ignore '["**/CONTEXT.md"]'
+  local first second
+  first=$(gh_to_gate 1 packages/api/CONTEXT.md docs src/shared.ts one src/other.ts another) || return 1
+  second=$(J create 2) || return 1
+  intake "$second" low none
+  factory/bin/route "$second" >/dev/null && J advance "$second" spec >/dev/null || return 1
+  local spec="factory/jobs/$second/spec.md"
+  printf '# Spec\n\nEdit `packages/api/CONTEXT.md`.\n' > "$spec"
+  J advance "$second" build >/dev/null || return 1
+  check "docs do not block" "$(J next "$second")" "start: factory/bin/job start $second builder" || return 1
+  printf '# Spec\n\nEdit `src/shared.ts` and `src/other.ts`.\n' > "$spec"
+  check "both shared paths are shown" "$(J next "$second")" "overlaps $first (src/other.ts, src/shared.ts)" &&
+  check "both shared paths are saved" "$(field "$second" "d['history'][-1]['overlap_waits'][-1]['paths']")"     "['src/other.ts', 'src/shared.ts']" || return 1
+  printf '\n- #2: merge this job after #2.\n' >> "factory/jobs/$first/spec.md"
+  check "the predecessor can start despite overlap" "$(J next "$second")" "start: factory/bin/job start $second builder" &&
+  (
+    PYTHONDONTWRITEBYTECODE=1 python3 - "$first" <<'PY'
+import sys
+sys.path.insert(0, "factory/bin")
+import job
+data = job.load(sys.argv[1])
+assert job.overlap(data) == ("002-two", ())
+PY
+  )
+}
+
+t_ci_infra_retry_and_attempts() {
+  new_gh_repo infra-retry; gh_issue 1 One
+  local id
+  id=$(gh_to_approve 1) || return 1
+  PYTHONDONTWRITEBYTECODE=1 python3 - "$id" <<'PY'
+import sys
+from unittest.mock import patch
+sys.path.insert(0, "factory/bin")
+import job
+
+j = job.load(sys.argv[1])
+head = j["review_head"]
+url = "https://github.com/x/y/actions/runs/121/job/2"
+def state(result, ended):
+    return job.classify_checks([dict(name="Tests", status="COMPLETED", conclusion=result,
+                                     completedAt=ended, detailsUrl=url)], head)
+
+responses = iter([state("FAILURE", "first"), dict(state("FAILURE", "second"), waited=4),
+                  dict(state("SUCCESS", "third"), waited=6)])
+def fake_api(*args, **kwargs):
+    endpoint = args[1]
+    if endpoint.endswith("/annotations"):
+        return [{"message": "The self-hosted runner lost communication with the server"}]
+    if "/attempts/" in endpoint:
+        n = int(endpoint.split("/attempts/")[1].split("/")[0])
+        return {"jobs": [{"id": n, "name": "Tests", "conclusion": ["failure", "failure", "success"][n-1],
+                          "started_at": "2026-01-01T00:00:00Z", "completed_at": "2026-01-01T00:00:03Z"}]}
+    return {"run_attempt": 3 if j["ci_reruns"][head]["infra_count"] else 2}
+
+with patch.object(job, "ci_checks", lambda _: next(responses)), patch.object(job, "wait_for_ci", lambda *_a, **_kw: next(responses)),         patch.object(job, "gh_json", fake_api), patch.object(job, "gh", return_value="FAIL tests/example.test.ts"):
+    ci = job.approve_ci_rerun(j)
+    assert ci["verdict"] == "PASS" and ci["waited"] == 10
+    assert j["round"] == 1 and j["ci_reruns"][head]["infra_count"] == 1
+    text = job.ci_status(j, head, lambda: ci)
+    assert "attempt 3: success, 3s" in text
+    assert "runner lost communication" in text and "FAIL tests/example.test.ts" in text
+PY
+  [[ $(grep -c '^run rerun 121' "$GH_LOG") == 2 ]]
+}
+
+t_feature_finish_ci_and_release_notes() {
+  local scenario out
+  for scenario in none pass flaky failure pending; do
+    new_gh_repo "finish-ci-$scenario"
+    set_config feature_review false merge_ci_wait_minutes 0.003
+    git switch -qc feature/p && printf p > p.txt && git add p.txt &&
+    git commit -qm 'feat: add p' && git push -q origin feature/p && git switch -q master || return 1
+    if [[ $scenario == pass ]]; then
+      gh_issue 1 One
+      local id
+      id=$(J create 1) || return 1
+      python3 - "$id" <<'PY'
+import json, sys
+from pathlib import Path
+folder = Path("factory/jobs") / sys.argv[1]
+path = folder / "job.json"
+state = json.loads(path.read_text())
+state.update(stage="merged", base="feature/p")
+path.write_text(json.dumps(state))
+(folder / "intake.md").write_text("## Scope\n\nOperator prerequisites:\n- Count rows before release.\n")
+(folder / "decision.md").write_text("APPROVE\n\n## For the human\n\nRun the migration.\n\n## Notes for later\n\nCheck it tomorrow.\n")
+PY
+    fi
+    J finish feature/p --pr >/dev/null || return 1
+    if [[ $scenario == pass ]]; then
+      gh_pr_set "pr['body'] = 'Human-authored release summary'"
+      J finish feature/p --pr >/dev/null || return 1
+    fi
+    case $scenario in
+      pass) gh_pr_set "pr['statusCheckRollup'] = [{'name':'Tests','status':'COMPLETED','conclusion':'SUCCESS'}]" ;;
+      flaky) gh_pr_set "pr['statusCheckRollup'] = $CI_RED"; gh_rerun_set flaky ;;
+      failure) gh_pr_set "pr['statusCheckRollup'] = $CI_RED"; gh_rerun_set real ;;
+      pending) gh_pr_set "pr['statusCheckRollup'] = [{'name':'Tests','status':'IN_PROGRESS'}]" ;;
+    esac
+    out=$(J finish feature/p 2>&1)
+    case $scenario in
+      failure|pending)
+        [[ $(grep -c '^pr merge' "$GH_LOG") == 0 ]] &&
+        check "$scenario recorded" "$(head -1 factory/jobs/_features/feature-p.md)"           "FINISH: CI$(if [[ $scenario == pending ]]; then printf ' PENDING'; fi)" || return 1 ;;
+      *) check "$scenario merged" "$out" "merged into master" || return 1 ;;
+    esac
+    if [[ $scenario == pass ]]; then
+      check "PR body retains the human summary" "$(cat "$GH/pr.json")" "Human-authored release summary" &&
+      [[ $(grep -o '<!-- factory:release-notes -->' "$GH/pr.json" | wc -l) == 1 ]] &&
+      check "PR body includes operator prerequisites" "$(cat "$GH/pr.json")" "Count rows before release" &&
+      check "PR body includes approval instructions" "$(cat "$GH/pr.json")" "Run the migration" &&
+      check "PR body includes notes" "$(cat "$GH/pr.json")" "Check it tomorrow" || return 1
+    fi
+  done
+}
+
+t_browser_checked_criterion_requires_screenshot() {
+  new_repo screenshot-required; ticket 01 One; commit_all
+  local id d
+  id=$(to_build 01 low none) || return 1
+  d="factory/jobs/$id"
+  build_commit "$id" change.py change && ready "$id" || return 1
+  printf '\n## Acceptance criteria\n1. [x] In isolated browser QA the verification link opened.\n' >> "$d/build.md"
+  check "READY refuses missing screenshot reference" "$(J advance "$id" gate 2>&1)" "cites no existing screenshot" || return 1
+  printf '   - Screenshot: `round-1/screenshots/open link.png`\n' >> "$d/build.md"
+  check "READY refuses reference to missing file" "$(J advance "$id" gate 2>&1)" "cites no existing screenshot" || return 1
+  mkdir -p "$d/round-1/screenshots"
+  touch "$d/round-1/screenshots/open link.png"
+  check "READY accepts screenshot in job folder" "$(J advance "$id" gate)" "gate (round 1)"
+}
+
+t_report_runner_lines_only() {
+  python3 - "$FACTORY_SRC/bin" <<'PYTEST'
+import sys
+sys.path.insert(0, sys.argv[1])
+from report_job import gate_log_evidence, runner_results
+log = """Repeat header: a.test.ts named check
+bun test b.test.ts
+b.test.ts:
+✓ named check [2.4ms]
+✗ other check [0.2ms]
+PASS c.test.ts
+  ✓ 4 [chromium] › d.test.ts:12:3 › named check (1ms)
+"""
+results = runner_results(log)
+def evidence(file, name):
+    return gate_log_evidence(log, results, set(), file, name)
+assert evidence("a.test.ts", "named check") == "file listed in the gate log (result unknown)"
+assert evidence("b.test.ts", "named check") == "seen in the gate log (case passed)"
+assert evidence("b.test.ts", "other check") == "case failed in the gate log"
+assert evidence("c.test.ts", "named check") == "seen in the gate log (file passed)"
+assert evidence("d.test.ts", "named check") == "seen in the gate log (case passed)"
+PYTEST
+}
+
+t_safe_defaults_build_but_wait_to_merge() {
+  new_gh_repo safe-default; gh_issue 1 One; gh_issue 2 Two
+  local id blocked d
+  id=$(J create 1) || return 1
+  intake "$id" low none
+  factory/bin/route "$id" >/dev/null && J advance "$id" spec >/dev/null || return 1
+  d="factory/jobs/$id"
+  printf '# Spec\n\n## Needs a human\n- Keep the flag off?\n  Default builds: yes\n' > "$d/spec.md"
+  check "marked question does not hold" "$(J advance "$id" build)" "build (round 1)" &&
+  check "posted with its number" "$(cat "$GH_LOG")" "1. Keep the flag off?" || return 1
+  build_commit "$id" y.txt yes &&
+  git -C ".worktrees/$id" push -q -u origin "factory/$id" &&
+  gh pr create --draft --base master --head "factory/$id" --title "feat: t" --body b >/dev/null || return 1
+  ready "$id"
+  to_review "$id" || return 1
+  review "$id" 1 code PASS
+  J advance "$id" approve >/dev/null || return 1
+  printf 'APPROVE\n\n## Why\nWorks.\n' > "$d/decision.md"
+  # The same question number from an earlier spec cannot cover the new wording.
+  python3 - "$d/job.json" <<'PYTHON'
+import json, sys
+from pathlib import Path
+path = Path(sys.argv[1])
+state = json.loads(path.read_text())
+state["accepted"] = [{"after": "spec", "by": "op", "at": "2026-12-05T00:00:00Z",
+                      "note": "Accepted prior spec", "questions": ["Use another default?"],
+                      "answers": ["1: yes"]}]
+path.write_text(json.dumps(state))
+PYTHON
+  check "missing answer escalates" "$(J merge "$id")" "needs-human: Safe-default questions need your approval" &&
+  [[ $(grep -c '^pr merge' "$GH_LOG") == 0 ]] || return 1
+  python3 - "$GH/issue-1.json" <<'PYTHON'
+import json, sys
+from datetime import datetime, timezone
+from pathlib import Path
+path = Path(sys.argv[1])
+issue = json.loads(path.read_text())
+issue["comments"].append({"author": {"login": "op"}, "body": "1: yes",
+                          "createdAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")})
+path.write_text(json.dumps(issue))
+PYTHON
+  check "answer permits merge" "$(J approve "$id")" "merged PR #" &&
+  check "accepted records the answer" "$(cat "$d/accepted.md")" "answered spec question 1: yes" || return 1
+
+  blocked=$(J create 2) || return 1
+  intake "$blocked" low none
+  factory/bin/route "$blocked" >/dev/null && J advance "$blocked" spec >/dev/null || return 1
+  printf '# Spec\n\n## Needs a human\n- Flag? Default builds: yes\n- Unmarked question?\n' > "factory/jobs/$blocked/spec.md"
+  check "unmarked question still pauses" "$(J advance "$blocked" build)" "paused" || return 1
+
+  new_repo safe-default-local; ticket 01 One; commit_all
+  id=$(J create f/01) || return 1
+  d="factory/jobs/$id"
+  printf '1: yes\n' | J reply f/01 >/dev/null || return 1
+  printf '# Spec\n\n## Needs a human\n- Keep the flag off? Default builds: yes\n' > "$d/spec.md"
+  PYTHONDONTWRITEBYTECODE=1 python3 - "$id" <<'PYTHON'
+import sys
+sys.path.insert(0, "factory/bin")
+import job
+data = job.load(sys.argv[1])
+job.ask_human_early(data)
+job.save(data)
+assert "(unanswered)" in job.open_default_questions(data)
+PYTHON
+  [[ $? == 0 ]] && printf '1: yes\n' | J reply f/01 >/dev/null || return 1
+  PYTHONDONTWRITEBYTECODE=1 python3 - "$id" <<'PYTHON'
+import sys
+sys.path.insert(0, "factory/bin")
+import job
+assert job.open_default_questions(job.load(sys.argv[1]), record=True) == ""
+PYTHON
+  check "records the local answer after the question" "$(cat "$d/accepted.md")" "answered spec question 1: yes"
+}
+
+t_stall_watchdog_quiet_summary() {
+  new_repo stalled; ticket 01 One; ticket 02 Two; commit_all
+  local id other
+  id=$(to_build 01 low none) && other=$(to_build 02 low none) || return 1
+  PYTHONDONTWRITEBYTECODE=1 python3 - "$id" "$other" <<'PY'
+import os, sys, time
+from datetime import datetime
+from unittest.mock import patch
+sys.path.insert(0, "factory/bin")
+import job
+night = datetime(2026, 12, 4, 23).timestamp()
+morning = datetime(2026, 12, 5, 7).timestamp()
+for ident in sys.argv[1:]:
+    j = job.jobfiles.load_job(job.JOBS, ident)
+    j["history"][-1].update(at="2026-12-04T20:00:00Z", t=night - 3600)
+    j["stage"] = j["history"][-1]["stage"] = "gate"
+    checks = job.round_dir(j) / "checks.md"
+    checks.parent.mkdir(exist_ok=True)
+    checks.write_text("GATE: PASS\n")
+    os.utime(checks, (night - 2000, night - 2000))
+    job.save(j)
+def scan(when):
+    try:
+        job.cmd_stalled(when)
+    finally:
+        for lock in job._locks.values():
+            lock.close()
+        job._locks.clear()
+
+with patch.object(job, "notify") as notify:
+    scan(night)
+    notify.assert_not_called()
+    scan(morning)
+    assert notify.call_count == 1
+    assert "after quiet hours" in notify.call_args.args[0]
+    assert all(ident in notify.call_args.args[1] for ident in sys.argv[1:])
+    scan(morning + 300)
+    assert notify.call_count == 1
+for ident in sys.argv[1:]:
+    j = job.jobfiles.load_job(job.JOBS, ident)
+    assert j["history"][-1]["stall_notice"]["sent"]
+    assert j["stage"] == "gate"
+PY
+}
+
+t_update_installs_stall_timer() {
+  new_repo stall-install; commit_all
+  local fake="$TMP_ROOT/stall-install/bin"
+  export FACTORY_TIMER_LOG="$TMP_ROOT/stall-install/systemctl.log"
+  export XDG_CONFIG_HOME="$TMP_ROOT/stall-install/config"
+  printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$*" >> "$FACTORY_TIMER_LOG"\n' > "$fake/systemctl"
+  chmod +x "$fake/systemctl"
+  factory/bin/update "$FACTORY_SRC/.." --force >/dev/null || return 1
+  local unit timer service
+  for timer in "$XDG_CONFIG_HOME/systemd/user/"*.timer; do
+    unit=${timer##*/}
+    service=${timer%.timer}.service
+    check "timer runs every five minutes" "$(cat "$timer")" "OnUnitActiveSec=5min" &&
+    check "service scans this checkout" "$(cat "$service")" "$PWD/factory/bin/job\" stalled" &&
+    check "service locates Orca without the shell PATH" "$(cat "$service")" "ORCA_CLI_COMMAND=$ORCA_CLI_COMMAND" &&
+    check "enabled user timer" "$(cat "$FACTORY_TIMER_LOG")" "--user enable --now $unit" || return 1
+  done
+}
+
+t_builder_project_skills_and_update_warning() {
+  new_repo project-skills; ticket 01 One
+  set_config skills '["missing-factory-test-skill",{"name":"factory-test-framework","paths":["app/routes/**"]}]'
+  mkdir -p .agents/skills/factory-test-framework
+  printf 'Read the framework guide.\n' > .agents/skills/factory-test-framework/SKILL.md
+  local fake="$TMP_ROOT/project-skills/bin"
+  printf '#!/usr/bin/env bash\necho "↑ factory-test-framework has an update"\nexit 1\n' > "$fake/npx"
+  chmod +x "$fake/npx"
+  export PATH="$fake:$PATH"
+  commit_all
+  local id
+  id=$(to_build 01 low none) || return 1
+  J start "$id" builder >/dev/null &&
+  check "prompt scopes the configured skill" "$(cat "$SPECS")" "applies to app/routes/**" &&
+  check "prompt links local skill" "$(cat "$SPECS")" ".agents/skills/factory-test-framework/SKILL.md" &&
+  check "prompt names the read rule" "$(cat "$SPECS")" "List the skills read in build.md" || return 1
+  local out
+  out=$(factory/bin/update "$FACTORY_SRC/.." --dry-run 2>&1) &&
+  check "updater warns about missing skills" "$out" "skill missing-factory-test-skill is missing" &&
+  check "updater warns about old skills" "$out" "skill factory-test-framework has an available update"
+}
+
+t_bisect_identifies_second_merge() {
+  new_repo bisect-base; ticket 01 One
+  printf '\n[[ -z "$FACTORY_BASE_REF" && "$FACTORY_GATE" == full ]]\n[[ -z "${FACTORY_TEST_BISECT_SLOW:-}" ]] || sleep 1\n[ ! -f broken ]\n' >> factory/checks.sh
+  commit_all
+  local good first second last
+  good=$(git rev-parse HEAD)
+  git switch -qc topic-one && touch first && commit_all && git switch -q master &&
+  git merge -q --no-ff topic-one || return 1
+  git switch -qc topic-two && touch broken && commit_all && git switch -q master &&
+  git merge -q --no-ff topic-two || return 1
+  second=$(git rev-parse HEAD)
+  git switch -qc topic-three && touch last && commit_all && git switch -q master &&
+  git merge -q --no-ff topic-three || return 1
+  last=$(git rev-parse HEAD)
+  local id
+  id=$(J create f/01) || return 1
+  FACTORY_BASE_REF=master FACTORY_GATE=round PYTHONDONTWRITEBYTECODE=1 python3 - "$good" "$last" "$second" "$id" <<'PYTHON'
+import sys
+from unittest.mock import patch
+sys.path.insert(0, "factory/bin")
+import job
+
+good, bad, second, ident = sys.argv[1:]
+data = job.load(ident)
+data.update(stage="merged", pr=7, main_ci={"commit": second})
+job.save(data)
+runs = [
+    dict(workflowName="checks", status="completed", conclusion="failure",
+         createdAt="2026-12-05T07:00:00Z", headSha=bad),
+    dict(workflowName="lint", status="completed", conclusion="success",
+         createdAt="2026-12-05T08:00:00Z", headSha=bad),
+    dict(workflowName="checks", status="completed", conclusion="success",
+         createdAt="2026-12-05T06:00:00Z", headSha=good),
+]
+with patch.object(job, "GITHUB", True), patch.object(job, "fetch_base"), patch.object(job, "gh_json", return_value=runs), \
+        patch.object(job, "notify") as notify:
+    job.cmd_bisect("master")
+    assert second in notify.call_args.args[1] and ident in notify.call_args.args[1]
+with patch.dict(job.os.environ, {"FACTORY_TEST_BISECT_SLOW": "1"}):
+    try:
+        job.bisect_checks(good, bad, 0.001)
+    except job.Refused as error:
+        assert "bisect_minutes" in str(error)
+    else:
+        raise AssertionError("bisect should stop when local checks exceed the time cap")
+recorded = job.jobfiles.load_job(job.JOBS, ident)["history"][-1]["bisect"]
+assert recorded["commit"] == second
+PYTHON
+  [[ $(git rev-parse HEAD) == "$last" && $(git worktree list --porcelain | grep -c '^worktree ') == 1 ]]
 }
 
 # ---- runner ----------------------------------------------------------------

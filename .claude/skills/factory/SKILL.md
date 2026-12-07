@@ -240,7 +240,10 @@ Each line is `<job>: <verb>: <what>`:
   running job has changed, so its builder doesn't start yet (`job start
   <id> builder` refuses with the same reason). It clears by itself once that
   job merges or leaves build..merging: run `job next` again after the other
-  job moves. Don't work around it; config.json `overlap_wait` turns it off.
+  job moves. Don't work around it; config.json `overlap_wait` turns it off,
+  and paths matching `overlap_ignore` (shared docs, say) never cause it.
+  `wait: merge after <job>` is the same wait for a spec's `Merge after #N`:
+  the planned order, kept until that job merges.
   The job's history records each wait with its start, end, blocking job and
   path.
 - `wait: merge in progress since HH:MM (pid N)`: a `job merge` holds the job
@@ -252,7 +255,11 @@ Each line is `<job>: <verb>: <what>`:
   branch's own CI broke after this job's merge (`round-<N>/main-ci.md`). The
   job stays merged and nothing in the factory fixes it: tell the user in your
   next message, with the failing and skipped checks. `job next` (no job)
-  repeats it until a later merge passes CI on that base.
+  repeats it until a later merge passes CI on that base. When several merges
+  landed since the base's last passing CI, run `factory/bin/job bisect
+  [<base>]`: it bisects in a throwaway worktree and prints the first bad
+  commit and its factory job when known. When it prints `skipped bisect`
+  (checks.sh can't reproduce it), the failure is CI-only: tell the user.
 - `tell: #N has K new comment(s) from @x not in issue.md ("<first line>")`
   (GitHub): someone the factory trusts commented on the issue while the job
   runs. The job goes on as it was: nothing reaches a worker, and you never
@@ -378,7 +385,8 @@ and go on with the other jobs. It prints the gate's PID and the paths of
 next step; `gate-run.json` has the exit code when you need it. When your
 shell tool tells you when a background command ends, you can instead run
 the foreground form, `factory/bin/gate <id>`, with that tool's background
-option. The gate ends in `GATE: PASS`, `GATE: FAIL` or `GATE: CONFLICT`.
+option. The gate ends in `GATE: PASS`, `GATE: FAIL`, `GATE: CONFLICT` or
+`GATE: STALE CHECKS`.
 The gate shares the repo's `heavy_parallel` command slots with builders and
 reviewers. If it prints `gate: waiting for …`, let it wait. `job next` reports
 slots held past `heavy_max_minutes`. A failing checks.md lists the failure
@@ -393,6 +401,13 @@ lines under `## Failures`.
   reviews ran. The gate has already sent the job back to **build**, or to
   `needs-human` when no round is left: run `factory/bin/job next <id>` and do
   what it prints.
+- STALE CHECKS (exit 4; `job merge` stops on it too): the main checkout's
+  `factory/` differs from `origin/<base>`, so nothing ran. The user updates
+  the main checkout: show them the reason the gate printed, and have them
+  confirm the checkout is on the intended base before they run its
+  fast-forward command; local changes or a diverged checkout get resolved
+  first. Then run `factory/bin/gate <id> --background` again, or
+  `factory/bin/job merge <id>` when the merge stopped.
 
 **review.** `factory/bin/job start <id> reviewer-<r>` for every lens that
 `job advance <id> review` lists under `start reviewers:`, **in one message**,
@@ -482,6 +497,10 @@ When the approver returns, read `decision.md`'s first line:
     instead, run `factory/bin/job next <id>` and merge as it says. Only with
     no round left does it go to `needs-human`,
     and CI still pending after `merge_ci_wait_minutes` goes there too.
+    `ci.md` and `merge-ci.md` list every Actions attempt; config.json
+    `ci_infra_reruns` allows that many extra retries when a runner failed
+    (lost runner, timeout). When the user asks for another retry, run
+    `factory/bin/job ci-rerun <id>`: it records the attempt.
   - No check within `ci_start_grace_seconds` means the repo has no CI: it
     merges, with `CI: NONE` in `merge-ci.md` (when there was no check at
     approve either, it doesn't wait the grace).
@@ -505,9 +524,13 @@ the user (see below).
   approves them; the approver won't ask about them again.
 - A job whose risk is in `hold.after_spec_risk` pauses after the spec only
   when its `## Needs a human` lists something (`hold.only_when_needed`,
-  default on). Tell the user those items: they are what the human has to do.
+  default on). `advance` prints the hold and the numbered items, and the
+  job's history keeps them: show the user both, numbered.
 - Without a hold, the factory posts those items on the issue when the build
-  starts and notifies the user. A reply that only answers them needs no
+  starts and notifies the user. Items marked `Default builds: yes` never
+  hold the job: they are posted while the build runs, and the user replies
+  with the item's number and `yes` or `no` (`2: yes`); one still open or
+  declined stops the merge. A reply that only answers them needs no
   feedback (`job comments <id> --seen`); the approver reads it in issue.md.
 
 **retro.** After a merge, `job merge` starts a retro worker itself when the job
@@ -536,7 +559,13 @@ it themselves ("nur PR", "PR öffnen, nicht mergen"), run
 request and leaves it open (GitHub only). If anything doesn't go through
 (a conflict, failing checks, a dirty checkout, a review with CHANGES), it says
 so and leaves the branch alone: tell the user and point them to
-`factory/jobs/_features/<branch>.md`.
+`factory/jobs/_features/<branch>.md`. Before it merges on GitHub, `job
+finish` waits for the PR's CI and retries a failing check once: `FINISH: CI`
+means checks still failed, `FINISH: CI PENDING` that they are still running;
+run `job finish <branch>` again later. The PR body's release-notes block
+lists each job's operator prerequisites and approval notes: tell the user
+what it says. A re-run updates only that block; the rest of the
+description stays as written.
 A review finding marked `[human: protected]` needs a change only in
 `protected_paths`: never file it as a factory ticket (the factory would stop
 it at intake anyway); tell the user it is a change for them to make by hand.
@@ -583,7 +612,10 @@ A job is finished for this run when it reaches `merged`, `rejected`,
 `config.json` `notify`, each time a job starts waiting on them (with why and
 what to do), when one is merged or rejected, and when the base's CI fails after a merge
 (`job main-ci`); `job queue` says `run finished` once when nothing is left to
-start or running. Send no notifications yourself and leave `notify` as it is. If the user asks for phone push, point
+start or running. A systemd user timer runs `job stalled` every five minutes
+and notifies the user of a job without a running step for `stall_minutes`;
+during `stall_quiet_hours` it holds them for one morning summary. A stall
+notice means: run `factory/bin/job next <id>` and do the step it prints. Send no notifications yourself and leave `notify` as it is. If the user asks for phone push, point
 them to the Notifications section of the factory's INSTALL.md (ntfy, the URL in
 an environment variable, never in the repo).
 
@@ -662,8 +694,9 @@ new feature, ask.
   prints. It goes to `accepted.md` for the approver. Edits the user made to
   `intake.md` or `spec.md` while it was paused are binding. When the spec's
   `## Needs a human` lists items, first ask the user for the result of each,
-  and add one line per item after the first, `- <item>: <their result>`: the
-  approver escalates every item without a recorded result. An item the user
+  and pass one line per item with its number, `<n>. <their result>`
+  (`2. yes` for a `Default builds: yes` item): the approver escalates every
+  item without a recorded result. An item the user
   explicitly keeps for themselves ("I run the migration after the merge")
   counts as answered: record it that way, and the approver lists it as a
   step for after the merge instead of escalating.
@@ -798,6 +831,9 @@ new feature, ask.
 - Codex workers run without Claude's tool limits. The scripts are the limit:
   `job advance` refuses a review round or a merge if a reviewer or the approver
   changed the branch.
+- CI retries go through the scripts: their own reruns, or
+  `factory/bin/job ci-rerun <id>` when the user asks for one. Never run
+  `gh run rerun` yourself: the factory doesn't count that attempt.
 - Agents push only their `factory/<job-id>` branch, and only on GitHub. Merges
   happen only through `factory/bin/job merge`: `gh pr merge` on GitHub, a
   local merge into the base branch otherwise. The factory never deploys.

@@ -11,7 +11,11 @@
     "only_when_needed": true
   },
   "max_parallel_builders": 3,
+  "skills": [],
+  "stall_minutes": 20,
+  "stall_quiet_hours": "22-7",
   "overlap_wait": true,
+  "overlap_ignore": [],
   "base_branch": "main",
   "merge_method": "merge",
   "labels": {
@@ -322,6 +326,8 @@
   "heavy_max_minutes": 30,
   "lockfile_regenerate": {},
   "ci_wait_minutes": 30,
+  "bisect_minutes": 30,
+  "ci_infra_reruns": 1,
   "merge_ci_wait_minutes": null,
   "main_ci": true,
   "ci_start_grace_seconds": 180,

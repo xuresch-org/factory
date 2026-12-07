@@ -32,7 +32,8 @@ the worktree or HEAD changed while you reviewed.
 - **XSS**: raw HTML rendering, markdown rendering, and user-supplied strings put
   into the DOM, URLs or meta tags.
 - **Data exposure**: responses, logs or public documents that leak ids, emails,
-  tokens or internal errors.
+  tokens or internal errors. Judge what a log records by the emitted line
+  with sanitizing on, not by the logger call's arguments.
 - **Payments and identity**: anything that can grant access, skip a webhook
   signature check, or change who a user is.
 - **Unattended state changes**: a state change that runs without a user

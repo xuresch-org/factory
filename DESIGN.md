@@ -330,7 +330,8 @@ use any remaining ordinary rounds. When the limit is reached, the factory
 asks a human for feedback to resolve the conflict. A failing gate or CI check
 during `job merge` uses the ordinary round allowance. A GitHub Actions check
 that passes on its one rerun is a flake, listed in `merge-ci.md`, and costs
-no round.
+no round; a runner failure (lost runner, timeout) gets `ci_infra_reruns`
+more reruns.
 
 If the builder leaves the same patch against the base, the passed reviews
 and any approval carry over. A human can request this same check with
