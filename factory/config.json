@@ -69,6 +69,7 @@
       "ui"
     ],
     "ui_fixes_before_fallback": 2,
+    "escalate": null,
     "pre_review": [
       "codex review --base {base}"
     ],

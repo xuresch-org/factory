@@ -2031,6 +2031,19 @@ def maybe_fall_back(job, changes):
         set_builder(job, cfg["fallback"], why)
 
 
+def maybe_escalate_builder(job):
+    """Raise builder effort for the next round, after the UI fallback has had its turn."""
+    cfg = CONFIG["builder"]
+    escalation = cfg.get("escalate")
+    if not escalation or job["round"] < escalation["after_rounds"] or job.get("builder_pinned"):
+        return
+    builder, target = job["agents"]["builder"], escalation["to"]
+    efforts = {effort: rank for rank, effort in enumerate(("minimal", "low", "medium", "high", "xhigh", "max", "ultra"))}
+    if builder == cfg["fallback"] or efforts.get(builder.get("effort"), -1) >= efforts.get(target.get("effort"), -1):
+        return
+    set_builder(job, target, f"builder effort escalated after {job['round']} rounds")
+
+
 def sync_with_base(job):
     """Merge the base into the job branch before a build round (the first one
     too, and when a paused job resumes into build), so a job never builds on a
@@ -2187,6 +2200,7 @@ def next_round(job):
         head = head or git(job, "rev-parse", "HEAD", check=False).stdout.strip()
         if head:
             record_round_ci(job, head)
+    maybe_escalate_builder(job)
     job["round"] += 1
     round_dir(job).mkdir(exist_ok=True)
     job["gate"] = None
