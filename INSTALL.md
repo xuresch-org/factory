@@ -240,6 +240,22 @@ stack caches per checkout is rebuilt per job unless it is shared here. See
   paths are also left out when the factory decides whether a round after a
   failed merge changed the job's code (if not, its reviews and approval
   carry over).
+- `ci_at` defaults to `"rounds"`. With `"merge"`, builders still push to
+  the draft PR, approval records `CI: DEFERRED`, and the merge waits for
+  checks after marking the PR ready. Configure your PR workflows to
+  trigger on `ready_for_review` and skip drafts. Apply the condition to
+  each job, or to a job that all the others depend on.
+
+  ```yaml
+  on:
+    pull_request:
+      types: [opened, synchronize, reopened, ready_for_review]
+  jobs:
+    tests:
+      if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+      # Keep the existing settings for this job.
+  ```
+
 - `ci_wait_minutes` (default 30) and `ci_start_grace_seconds` (default 180),
   GitHub only: `job merge` pushes the synced, gated branch and waits for the
   PR's checks on that commit before `gh pr merge`. When the reviewed commit

@@ -28,7 +28,7 @@ Usage:
                                  an earlier APPROVE at `approve`: then run `job merge`, no workers.
                                  Records the PR's checks in round-N/ci.md. Before approval, reruns
                                  failing Actions checks once and sends persistent failures to build
-                                 (needs-human when the round limit is reached).
+                                 (needs-human at the round limit). ci_at: merge defers the checks.
   job merge <job>                APPROVE → sync with the base branch (a conflict only in
                                  lockfile_regenerate paths is regenerated, not sent back), gate, on
                                  GitHub push and wait for the PR's CI (ci_wait_minutes; round-N/
@@ -1252,12 +1252,11 @@ def stale_checks(base):
     remote = f"origin/{base}"
     fetch_base(base)
     tip = run(["git", "rev-parse", remote]).stdout.strip()
-    trees = [run(["git", "rev-parse", "--verify", f"{ref}:factory"], check=False)
-             for ref in ("HEAD", tip)]
     dirty_checks = run(["git", "status", "--porcelain", "--", "factory/checks.sh"]).stdout.strip()
-    if not dirty_checks and all(tree.returncode == 0 for tree in trees) and trees[0].stdout == trees[1].stdout:
+    missing_factory = run(["git", "rev-list", "--max-count=1", f"HEAD..{tip}", "--", "factory/"]).stdout
+    if not dirty_checks and not missing_factory:
         return None
-    if dirty_checks or run(["git", "status", "--porcelain"]).stdout.strip():
+    if dirty_checks or run(["git", "status", "--porcelain", "--", "factory/"]).stdout.strip():
         reason = "The main checkout has local changes. Resolve them before updating the checkout."
     elif run(["git", "merge-base", "--is-ancestor", "HEAD", tip], check=False).returncode == 0:
         reason = f"Fast-forward the main checkout with `git -C {shlex.quote(str(REPO))} merge --ff-only {shlex.quote(remote)}`."
@@ -1323,11 +1322,18 @@ def classify_checks(checks, head):
             "skipped": skipped, "head": head, "runs": runs, "ended": ended, "pending_runs": pending_runs}
 
 
+def ci_at_merge():
+    return CONFIG.get("ci_at", "rounds") == "merge"
+
+
 def ci_checks(job, timeout=None):
     """The PR's CI checks (GitHub Checks and statuses), as classify_checks
     returns them for the PR's head. Raises Refused when `gh pr view` fails."""
     pr = gh_json("pr", "view", str(job["pr"]), "--json", "statusCheckRollup,headRefOid,mergeable", timeout=timeout)
-    return dict(classify_checks(pr.get("statusCheckRollup") or [], pr.get("headRefOid", "")),
+    checks = pr.get("statusCheckRollup") or []
+    if ci_at_merge():
+        checks = [check for check in checks if (check.get("conclusion") or "").upper() != "SKIPPED"]
+    return dict(classify_checks(checks, pr.get("headRefOid", "")),
                 mergeable=pr.get("mergeable"))
 
 
@@ -1340,12 +1346,17 @@ def commit_checks(sha):
                             for c in data.get("check_runs") or []], sha)
 
 
-def ci_status(job, head=None, checks=None):
-    """The PR's CI checks on the requested commit as markdown, or None without a PR."""
+def ci_status(job, head=None, checks=None, *, defer=False):
+    """CI markdown for the requested commit, or None without a PR.
+
+    With defer=True, rounds in merge-only CI mode record DEFERRED.
+    """
     if not (GITHUB and job.get("pr")):
         return None
     head = head or job.get("review_head")
     commit = f"COMMIT: {head}\n" if head else ""
+    if defer and ci_at_merge():
+        return f"CI: DEFERRED\n{commit}\nCI runs at merge.\n"
     try:
         ci = checks() if checks else ci_checks(job)
     except Refused as e:
@@ -1376,7 +1387,7 @@ def failed_actions_runs(ci):
 
 
 def wait_for_ci(job, head, rerun=None, checks=None, grace=None, max_wait=None, *,
-                wait_minutes=None, wait_for_failed_runs=False):
+                wait_minutes=None, wait_for_failed_runs=False, wait_through_grace=False):
     """Poll the PR's checks for the pushed `head` until they settle. Returns
     {verdict, rows, failing, pending, passed, waited}: verdict PASS, FAIL, NONE (no
     check showed up within `ci_start_grace_seconds`: a repo without CI) or TIMEOUT
@@ -1386,8 +1397,9 @@ def wait_for_ci(job, head, rerun=None, checks=None, grace=None, max_wait=None, *
     failure is given up to the grace period to restart. `checks` (default: the
     PR's, ci_checks) is what is asked each time; `grace` overrides ci_start_grace_seconds.
     `wait_minutes` overrides ci_wait_minutes, and `max_wait` caps the poll window
-    for the builder handoff. A caller about to rerun an Actions run can wait for
-    its pending jobs before handling FAIL."""
+    for the builder handoff. `wait_through_grace` gives checks the full start grace
+    before returning NONE, even with a shorter wait limit. A caller about to rerun
+    an Actions run can wait for its pending jobs before handling FAIL."""
     rerun_failures = rerun["failed"] if rerun else {}
     grace = float(CONFIG.get("ci_start_grace_seconds", 180) if grace is None else grace)
     limit = float(CONFIG.get("ci_wait_minutes", 30) if wait_minutes is None else wait_minutes) * 60
@@ -1414,9 +1426,10 @@ def wait_for_ci(job, head, rerun=None, checks=None, grace=None, max_wait=None, *
             return dict(ci, waited=waited)
         if ci["verdict"] == "NONE" and waited >= grace:
             return dict(ci, waited=waited)
-        if waited >= limit:
+        deadline = grace if wait_through_grace and ci["verdict"] == "NONE" else limit
+        if waited >= deadline:
             return dict(ci, verdict="TIMEOUT", waited=waited)
-        time.sleep(min(ci_poll_seconds(), max(0, limit - (time.monotonic() - start))))
+        time.sleep(min(ci_poll_seconds(), max(0, deadline - (time.monotonic() - start))))
 
 
 def actions_attempts(run_ids, names):
@@ -1579,7 +1592,7 @@ def ci_grace(job):
     """The start grace for the merge's CI wait: a short one when the PR had no CI
     at approve and the branch doesn't touch .github/workflows/; else None (the
     configured ci_start_grace_seconds)."""
-    if not job.get("no_pr_ci"):
+    if ci_at_merge() or not job.get("no_pr_ci"):
         return None
     changed = git(job, "diff", "--name-only", f"{jref(job)}...HEAD", check=False).stdout.split()
     if any(f.startswith(".github/workflows/") for f in changed):
@@ -2657,7 +2670,7 @@ def publish_round_report(job):
 
 
 def record_round_ci(job, head, ci=None, *, n=None):
-    ci = ci or ci_status(job, head)
+    ci = ci or ci_status(job, head, defer=True)
     path = round_dir(job, n) / "ci.md"
     if not ci:
         return
@@ -2757,11 +2770,22 @@ def apply_effects(job, decision):
 
 def apply_transition(job, decision):
     require(decision.action == "advance", decision.reason)
+    if decision.stage == "build" and job["stage"] in {"merging", "needs-human"} and ci_at_merge():
+        set_pr_draft(job, draft=True)
     return apply_effects(job, decision)
 
 
 def advance(job, stage):
     return apply_transition(job, transition_decision(job, stage))
+
+
+def set_pr_draft(job, *, draft):
+    if not (GITHUB and job.get("pr")):
+        return
+    pr = str(job["pr"])
+    if gh_json("pr", "view", pr, "--json", "isDraft")["isDraft"] != draft:
+        flags = ("--undo",) if draft else ()
+        gh("pr", "ready", pr, *flags)
 
 
 def request_human(job):
@@ -2773,8 +2797,8 @@ def request_human(job):
         body += f"\n\n**CI:** {ci.split(chr(10), 1)[0].removeprefix('CI: ')}" + "".join(
             f"\n{l}" for l in ci.splitlines() if l.startswith("- ") and not l.endswith(": success"))
     if job["pr"]:
-        if not job.get("merge_conflict_blocked") and gh_json("pr", "view", str(job["pr"]), "--json", "isDraft")["isDraft"]:
-            gh("pr", "ready", str(job["pr"]))
+        if not job.get("merge_conflict_blocked"):
+            set_pr_draft(job, draft=False)
         pr_comment(job["pr"], body)
     else:
         TICKETS.comment(job["issue"], body)
@@ -3960,6 +3984,8 @@ def cmd_rewind(job, target, text):
             require_slot(job["id"])
         except Refused as e:
             die(str(e))
+    if ci_at_merge():
+        set_pr_draft(job, draft=True)
     d = job_dir(job["id"])
     k = len(list(d.glob("feedback-*.md"))) + 1
     (d / f"feedback-{k}.md").write_text(
@@ -5220,8 +5246,7 @@ def merge_job(job):
             if GITHUB:
                 # --force-with-lease: the gate may have rewritten commit messages (trailers)
                 git(job, "push", "--force-with-lease", "origin", job["branch"])
-                if gh_json("pr", "view", str(job["pr"]), "--json", "isDraft")["isDraft"]:
-                    gh("pr", "ready", str(job["pr"]))
+                set_pr_draft(job, draft=False)
                 blocked = merge_ci(job)
                 if blocked and blocked[0] == "gone":
                     return print(f"{job['id']}: {blocked[1]}")
@@ -5308,7 +5333,8 @@ def merge_ci(job):
     save(job)
     grace = ci_grace(job)
     with unlocked(job):  # `job queue`, `job next` and the other jobs go on meanwhile
-        ci = wait_for_ci(job, head, grace=grace, wait_minutes=minutes, wait_for_failed_runs=True)
+        ci = wait_for_ci(job, head, grace=grace, wait_minutes=minutes, wait_for_failed_runs=True,
+                         wait_through_grace=ci_at_merge())
     if grace is not None and ci["verdict"] == "NONE":
         ci["no_ci"] = True
     total = ci["waited"]
@@ -6281,6 +6307,7 @@ def builder_ci_context(job, role):
         if not refreshed.startswith(("CI: UNKNOWN\n", "CI: NONE\n")):
             record_round_ci(job, head, refreshed, n=n)
             ci = refreshed
+            path = previous / "ci.md"
         if (ci_fix and refreshed.startswith("CI: PASS\n")
                 and (job.get("workers") or {}).get("builder", {}).get("round") != job["round"]
                 and set(reviewers(job)) <= set(carry["passed"])
@@ -6294,7 +6321,7 @@ def builder_ci_context(job, role):
     rows = re.findall(rf"^- .+: (?:{failed})(?: \([^\n]+\))?$", ci, re.M)
     if not rows:
         return ""
-    return (f"\nPR checks failed in round-{n}/ci.md. Fix the failures and update build.md.\n"
+    return (f"\nPR checks failed in round-{n}/{path.name}. Fix the failures and update build.md.\n"
             + "\n".join(rows))
 
 
@@ -7033,7 +7060,7 @@ def main(argv):
                     raise Refused(f"{job['id']}: another `job {w.get('command', 'advance')}` (pid {w['pid']}) has been "
                                   f"waiting for CI on {w['head'][:7]} since {w['since']}; let it finish")
                 reviewed = (job["round"], job.get("review_head"))
-                ci = ci_status(job, checks=lambda: approve_ci_rerun(job))
+                ci = ci_status(job, checks=lambda: approve_ci_rerun(job), defer=True)
                 require(job["stage"] == "review" and reviewed == (job["round"], job.get("review_head")),
                         "the job moved on while waiting for CI")
                 decision = transition_decision(job, "approve", review_ci=ci)
