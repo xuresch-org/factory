@@ -435,6 +435,8 @@ the final head.
 
 When every reviewer has finished:
 
+With `ci_at: merge`, `CI: DEFERRED` means the PR stays draft through approval and `job merge` waits for CI.
+
 - `advance` refuses because a review doesn't count (no verdict, a required
   section such as `## Standards` or `## Spec` missing, a CHANGES without a
   `[blocker]` or `[should]` finding, or an earlier finding without a status

@@ -80,6 +80,7 @@ APPROVE only if all of these hold:
   so a human can file a fix.
   `CI: PENDING` or `CI: NONE` alone isn't: at approve time `CI: NONE` means
   no check has reported yet, not that CI passed or that the repo has none.
+  `CI: DEFERRED` means CI runs at merge. Use the local evidence to decide whether to approve.
   `CI: CONFLICT` means the PR conflicted with its base, not a missing CI
   run: the approval preflight sends a conflicting branch back to build.
   You don't wait for CI: after your APPROVE, `job merge` waits for the PR's

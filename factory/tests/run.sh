@@ -362,7 +362,7 @@ elif cmd == ["run", "rerun"]:  # the rerun's results replace the PR's checks (an
     if load("commit-rerun.json") is not None:
         save("commit-checks.json", {**(load("commit-checks.json") or {}), **load("commit-rerun.json")})
 elif cmd == ["pr", "ready"]:
-    pr["isDraft"] = False; save("pr.json", pr)
+    pr["isDraft"] = "--undo" in args; save("pr.json", pr)
 elif cmd == ["pr", "edit"]:  # --body and/or --title
     pr.update({k: opt(f"--{k}") for k in ("body", "title") if f"--{k}" in args}); save("pr.json", pr)
 elif cmd == ["pr", "merge"]:
@@ -3381,6 +3381,64 @@ gh_rerun_set() {  # gh_rerun_set <flaky|real>: what the PR's checks say after `g
   python3 -c "import json; r = $CI_RED; [c.update(conclusion='SUCCESS' if c['name'] != 'test' else '$test', completedAt='t2') for c in r]; json.dump(r, open('$GH/rerun.json', 'w'))"
 }
 
+t_gh_ci_deferred_until_merge() {
+  local scenario id dir before out verdict
+  for scenario in pass none; do
+    new_gh_repo "ci-deferred-$scenario"; gh_issue 1 One
+    set_config ci_at '"merge"' ci_start_grace_seconds 1
+    [[ $scenario == pass ]] && set_config ci_start_grace_seconds 4 ci_wait_minutes 0.1
+    id=$(gh_to_approve 1) || return 1
+    dir="factory/jobs/$id"
+    gh_pr_set "pr['statusCheckRollup'] = $CI_RED"
+    before=$(grep -c '^pr view 7 --json statusCheckRollup' "$GH_LOG")
+    J advance "$id" approve >/dev/null || return 1
+    [[ $(field "$id" "d['stage'], 'no_pr_ci' in d") == "('approve', False)" &&
+       $(head -1 "$dir/round-1/ci.md") == "CI: DEFERRED" &&
+       $(grep -c '^pr view 7 --json statusCheckRollup' "$GH_LOG") == "$before" ]] &&
+    ! grep -Eq '^run rerun|^pr ready' "$GH_LOG" || return 1
+
+    # A job already started in rounds mode can have the short-grace marker.
+    python3 - "$dir/job.json" "$GH/pr-check-polls.json" "$scenario" <<'PY' || return 1
+import json
+import sys
+from pathlib import Path
+
+job_path, polls_path = map(Path, sys.argv[1:3])
+job = json.loads(job_path.read_text())
+job["no_pr_ci"] = job["review_head"]
+job_path.write_text(json.dumps(job))
+skipped = [dict(name="draft", status="COMPLETED", conclusion="SKIPPED")]
+passed = [dict(name="tests", status="COMPLETED", conclusion="SUCCESS")]
+polls = [skipped] * 5 + [skipped + passed] if sys.argv[3] == "pass" else [skipped, []]
+polls_path.write_text(json.dumps(polls))
+PY
+    printf 'APPROVE\n\n## Why\nThe gate and reviews passed.\n' > "$dir/decision.md"
+    out=$(J merge "$id") || return 1
+    check "$scenario: merged" "$out" "merged PR #7" &&
+    [[ $(grep -m1 -E '^pr (ready|view 7 --json statusCheckRollup)' "$GH_LOG") == "pr ready 7" ]] ||
+      return 1
+    verdict=$(head -1 "$dir/round-1/merge-ci.md")
+    case $scenario in
+      pass) check "waits for the real check after skipped checks" "$verdict" "CI: PASS" &&
+            check "records the real check" "$(cat "$dir/round-1/merge-ci.md")" "- tests: success" ;;
+      none) check "skipped checks alone leave CI absent" "$verdict" "CI: NONE" &&
+            grep -qE '^- Waited [1-9][0-9]*s before merging\.' "$dir/round-1/merge-ci.md" ;;
+    esac || return 1
+  done
+}
+
+t_gh_ci_deferred_human_can_ready_pr() {
+  new_gh_repo ci-deferred-human; gh_issue 1 One; set_config ci_at '"merge"'
+  local id
+  id=$(gh_to_approve 1) || return 1
+  J advance "$id" approve >/dev/null || return 1
+  printf 'ESCALATE\n\n## Why\nA human needs to verify the result.\n' > "factory/jobs/$id/decision.md"
+  J advance "$id" needs-human >/dev/null &&
+  check "human request readies the PR" "$(grep '^pr ready' "$GH_LOG")" "pr ready 7" &&
+  printf 'Please amend the change.\n' | J feedback "$id" >/dev/null &&
+  check "feedback restores the draft" "$(grep '^pr ready 7 --undo' "$GH_LOG")" "pr ready 7 --undo"
+}
+
 t_gh_ci_rerun_at_approve() {
   local case id out ci
   for case in flaky real exhausted; do
@@ -3619,10 +3677,11 @@ t_gh_ci_recovery_keeps_merge_only_approval() {
 
 t_gh_ci_rerun_at_merge() {
   local case
-  for case in flaky real; do
+  for case in flaky real deferred-real; do
     new_gh_repo "ghmergererun-$case"; gh_issue 1 One
+    [[ $case == deferred-real ]] && set_config ci_at '"merge"'
     local id; id=$(gh_to_merging 1) || return 1
-    gh_pr_set "pr['statusCheckRollup'] = $CI_RED"; gh_rerun_set "$case"
+    gh_pr_set "pr['statusCheckRollup'] = $CI_RED"; gh_rerun_set "${case#deferred-}"
     local out; out=$(J merge "$id" 2>&1)
     local ci; ci=$(cat "factory/jobs/$id/round-1/merge-ci.md" 2>/dev/null)
     check "$case: reruns" "$out" "rerunning once and waiting" &&
@@ -3631,12 +3690,15 @@ t_gh_ci_rerun_at_merge() {
       flaky) check "flaky: merged" "$out" "merged PR #7" &&
              check "flaky: recorded as passed" "$(head -1 <<< "$ci")" "CI: PASS" &&
              check "flaky: flakes stay visible" "$ci" "- Passed on rerun: build, test." ;;
-      real) check "real: back to build" "$out" "back to the builder for round 2: CI failed on PR #7" &&
+      real|deferred-real) check "$case: back to build" "$out" "back to the builder for round 2: CI failed on PR #7" &&
             check "real: names only the real failure" "$(cat "factory/jobs/$id/round-2/merge-back.md")" "CI failed on PR #7 after syncing with master: test." &&
             check "real: recorded" "$ci" "CI: FAIL" &&
             check "real: the flake is named" "$ci" "- Passed on rerun: build." &&
             check "real: not merged" "[$(grep -c '^pr merge' "$GH_LOG")]" "[0]" ;;
     esac || return 1
+    if [[ $case == deferred-real ]]; then
+      check "failed merge restores the draft" "$(grep '^pr ready 7 --undo' "$GH_LOG")" "pr ready 7 --undo" || return 1
+    fi
   done
   # A rerun that never restarts (the old failure stays): waited for up to the grace period, then FAIL.
   new_gh_repo ghmergererun-stuck; gh_issue 1 One; set_config ci_start_grace_seconds 0.5
