@@ -631,6 +631,57 @@ ui_round() {  # ui_round <job> <round>: a build, the gate, every review PASS but
   J advance "$1" build
 }
 
+code_changes_round() {
+  build_commit "$1" "y$2.txt" y && to_review "$1" && review "$1" "$2" code CHANGES &&
+    J advance "$1" build
+}
+
+t_builder_escalates_after_two_rounds() {
+  new_repo effort; ticket 01 One; ticket 02 Two; commit_all
+  builder_cfg by_risk '{"low":{"agent":"codex","model":"gpt-6.2-sol","effort":"low"},"medium":{"agent":"codex","model":"gpt-6.2-sol","effort":"medium"}}'
+  builder_cfg escalate '{"after_rounds":2,"to":{"agent":"codex","model":"gpt-6.2-sol","effort":"high"}}'
+  local id expected target number risk
+  target=$(config_value "c['builder']['escalate']['to']" flags) || return 1
+  for risk in low medium; do
+    number=01; [[ "$risk" == medium ]] && number=02
+    id=$(to_build "$number" "$risk" none) && expected=$(config_value "builder('$risk')" flags) || return 1
+    J start "$id" builder >/dev/null &&
+      check "$risk round 1 dispatch uses the routed builder" "[$(tail -1 "$CALLS" | start_flags)]" "[$expected]" &&
+      code_changes_round "$id" 1 >/dev/null &&
+      J start "$id" builder >/dev/null &&
+      check "$risk round 2 dispatch uses the routed builder" "[$(tail -1 "$CALLS" | start_flags)]" "[$expected]" &&
+      code_changes_round "$id" 2 >/dev/null &&
+      check "$risk round 3 clears the old dispatch" "$(field "$id" "'builder' in d['dispatch']")" "False" &&
+      check "$risk logs the escalation round and reason" \
+        "$(field "$id" "[(e['round'], e['why']) for e in d['builder_log']]")" \
+        "[(3, 'builder effort escalated after 2 rounds')]" &&
+      J start "$id" builder >/dev/null &&
+      check "$risk round 3 dispatch uses the escalation target" "[$(tail -1 "$CALLS" | start_flags)]" "[$target]" || return 1
+  done
+}
+
+t_builder_escalation_preserves_pinned_and_higher_effort() {
+  new_repo effort-guards; ticket 01 One; ticket 02 Two; ticket 03 Three; commit_all
+  builder_cfg escalate '{"after_rounds":2,"to":{"agent":"codex","model":"gpt-6.2-sol","effort":"high"}}'
+  local id effort number pinned
+  for effort in low high xhigh; do
+    case "$effort" in
+      low) number=01; pinned=true ;;
+      high) number=02; pinned=false ;;
+      xhigh) number=03; pinned=false ;;
+    esac
+    builder_cfg by_risk "{\"low\":{\"agent\":\"codex\",\"model\":\"gpt-6.2-sol\",\"effort\":\"$effort\"}}"
+    id=$(to_build "$number" low none) || return 1
+    if "$pinned"; then
+      J route-set "$id" builder="codex/gpt-6.2-sol:$effort" >/dev/null || return 1
+    fi
+    code_changes_round "$id" 1 >/dev/null && code_changes_round "$id" 2 >/dev/null &&
+      check "$effort round 3 keeps its builder and has no switch logged" \
+        "$(field "$id" "d['round'], d['agents']['builder']['effort'], d.get('builder_log', [])")" \
+        "(3, '$effort', [])" || return 1
+  done
+}
+
 t_initial_builder_fixes_ui_first() {
   new_repo uifixes; ticket 01 One; commit_all; set_config max_rounds 5; builder_cfg ui_fixes_before_fallback 2
   distinct_fallback low || return 1
@@ -646,6 +697,7 @@ t_initial_builder_fixes_ui_first() {
 
 t_last_round_goes_to_fallback() {
   new_repo uilast; ticket 01 One; commit_all; set_config max_rounds 3; builder_cfg ui_fixes_before_fallback 5
+  builder_cfg escalate '{"after_rounds":2,"to":{"agent":"codex","model":"gpt-6.2-sol","effort":"high"}}'
   distinct_fallback low || return 1
   local id initial
   initial=$(config_value "builder('low')") && id=$(to_build 01 low ui) &&

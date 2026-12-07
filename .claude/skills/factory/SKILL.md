@@ -472,6 +472,7 @@ With `ci_at: merge`, `CI: DEFERRED` means the PR stays draft through approval an
   `send` refuses, so `job start <id> builder` with the same message plus the
   take-over line. `ui_fixes_before_fallback: 0` switches at the first
   CHANGES. `max_rounds` still applies.
+  When `builder.escalate` is set, the next round after `after_rounds` raises builder effort to `to` if the builder has lower effort and is neither pinned nor the fallback. If `advance` announces the change, use `job start <id> builder` for the new route.
 
 **approve.** `job start <id> approver`, and `advance <id> needs-human` after an
 ESCALATE, first check that the branch merges with the base. On a conflict they
