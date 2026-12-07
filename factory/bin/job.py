@@ -1252,12 +1252,11 @@ def stale_checks(base):
     remote = f"origin/{base}"
     fetch_base(base)
     tip = run(["git", "rev-parse", remote]).stdout.strip()
-    trees = [run(["git", "rev-parse", "--verify", f"{ref}:factory"], check=False)
-             for ref in ("HEAD", tip)]
     dirty_checks = run(["git", "status", "--porcelain", "--", "factory/checks.sh"]).stdout.strip()
-    if not dirty_checks and all(tree.returncode == 0 for tree in trees) and trees[0].stdout == trees[1].stdout:
+    missing_factory = run(["git", "rev-list", "--max-count=1", f"HEAD..{tip}", "--", "factory/"]).stdout
+    if not dirty_checks and not missing_factory:
         return None
-    if dirty_checks or run(["git", "status", "--porcelain"]).stdout.strip():
+    if dirty_checks or run(["git", "status", "--porcelain", "--", "factory/"]).stdout.strip():
         reason = "The main checkout has local changes. Resolve them before updating the checkout."
     elif run(["git", "merge-base", "--is-ancestor", "HEAD", tip], check=False).returncode == 0:
         reason = f"Fast-forward the main checkout with `git -C {shlex.quote(str(REPO))} merge --ff-only {shlex.quote(remote)}`."

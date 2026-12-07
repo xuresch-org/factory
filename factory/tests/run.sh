@@ -6076,6 +6076,37 @@ assert "Test:" in builder and "contradiction" in builder
 PY
 }
 
+t_stale_checks_accepts_older_feature_base() {
+  new_gh_repo older-feature-base || return 1
+  git switch -qc feature/sign-in-method || return 1
+  echo feature > feature.txt
+  commit_all && git push -q origin feature/sign-in-method &&
+  git switch -q master || return 1
+  echo updated > factory/template-marker
+  commit_all || return 1
+  python3 - <<'PY'
+import sys
+from pathlib import Path
+
+sys.path.insert(0, "factory/bin")
+import job
+
+base = "feature/sign-in-method"
+assert job.stale_checks(base) is None, "the checkout already has the base's factory commits"
+
+unrelated = Path("x.txt")
+original = unrelated.read_text()
+unrelated.write_text("local edit\n")
+assert job.stale_checks(base) is None, "an unrelated edit does not make the checks stale"
+unrelated.write_text(original)
+
+with Path("factory/checks.sh").open("a") as checks:
+    checks.write("# local checks edit\n")
+_, reason = job.stale_checks(base) or (None, "")
+assert "main checkout has local changes" in reason, reason
+PY
+}
+
 t_gate_refuses_stale_factory_tree() {
   new_gh_repo stale-checks; gh_issue 1 One
   local id rc=0 before out tip
@@ -6090,12 +6121,17 @@ t_gate_refuses_stale_factory_tree() {
   check "clean checkout gets the update command" "$out" "merge --ff-only origin/master" &&
   check "stale verdict is recorded" "$(cat "factory/jobs/$id/round-1/checks.md")" "GATE: STALE CHECKS" &&
   check "job next shows the stopped gate" "$(J next "$id")" "GATE: STALE CHECKS" || return 1
-  echo dirty > unrelated
+  echo dirty > x.txt
   rc=0
   out=$(factory/bin/gate "$id") || rc=$?
   [[ $rc == 4 && ! -s "$GATES_LOG" ]] &&
-  check "dirty checkout names the reason" "$out" "main checkout has local changes" || return 1
-  rm unrelated
+  check "unrelated edit still gets the update command" "$out" "merge --ff-only origin/master" || return 1
+  echo dirty > factory/remote-marker
+  rc=0
+  out=$(factory/bin/gate "$id") || rc=$?
+  [[ $rc == 4 && ! -s "$GATES_LOG" ]] &&
+  check "local factory edit names the reason" "$out" "main checkout has local changes" || return 1
+  rm factory/remote-marker
   git merge --ff-only "$tip" >/dev/null &&
   factory/bin/gate "$id" >/dev/null &&
   [[ $(cat "$GATES_LOG") == round ]]

@@ -401,8 +401,9 @@ lines under `## Failures`.
   reviews ran. The gate has already sent the job back to **build**, or to
   `needs-human` when no round is left: run `factory/bin/job next <id>` and do
   what it prints.
-- STALE CHECKS (exit 4; `job merge` stops on it too): the main checkout's
-  `factory/` differs from `origin/<base>`, so nothing ran. The user updates
+- STALE CHECKS (exit 4, also stops `job merge`). The main checkout lacks
+  commits from `origin/<base>` that touch `factory/`, or has uncommitted
+  changes to `factory/checks.sh`. The user updates
   the main checkout: show them the reason the gate printed, and have them
   confirm the checkout is on the intended base before they run its
   fast-forward command; local changes or a diverged checkout get resolved
