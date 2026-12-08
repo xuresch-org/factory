@@ -696,14 +696,42 @@ t_initial_builder_fixes_ui_first() {
 }
 
 t_last_round_goes_to_fallback() {
-  new_repo uilast; ticket 01 One; commit_all; set_config max_rounds 3; builder_cfg ui_fixes_before_fallback 5
-  builder_cfg escalate '{"after_rounds":2,"to":{"agent":"codex","model":"gpt-6.2-sol","effort":"high"}}'
+  new_repo uilast; ticket 01 One; ticket 02 Two; commit_all
+  set_config max_rounds 3; builder_cfg ui_fixes_before_fallback 5; builder_cfg escalate null
   distinct_fallback low || return 1
   local id initial
   initial=$(config_value "builder('low')") && id=$(to_build 01 low ui) &&
   ui_round "$id" 1 >/dev/null &&
   check "round 1 keeps the initial builder" "$(field "$id" "d['agents']['builder'] == $initial")" "True" &&
-  check "the last round goes to the fallback" "$(ui_round "$id" 2)" "is the last one"
+  build_commit "$id" y2.txt y && to_review "$id" &&
+  review "$id" 2 code PASS && review "$id" 2 ui PASS &&
+  rv "$id" 2 ux CHANGES 'F1 still open: still wrong' '' &&
+  check "the last round goes to the fallback for an open finding" "$(J advance "$id" build)" "is the last one" &&
+  id=$(to_build 02 low ui) &&
+  ui_round "$id" 1 >/dev/null && ui_round "$id" 2 >/dev/null &&
+  check "a new finding alone keeps the initial builder" "$(field "$id" "d['agents']['builder'] == $initial")" "True"
+}
+
+t_rewind_does_not_spend_a_build_round() {
+  new_repo rewind-budget; ticket 01 One; commit_all
+  set_config max_rounds 4
+  builder_cfg ui_fixes_before_fallback 2
+  builder_cfg by_risk '{"medium":{"agent":"codex","model":"gpt-6.2-sol","effort":"medium"}}'
+  builder_cfg escalate '{"after_rounds":2,"to":{"agent":"codex","model":"gpt-6.2-sol","effort":"high"}}'
+  distinct_fallback medium || return 1
+  local id
+  id=$(to_spec 01) && printf '## Needs a human\n\n- Review the spec\n' > "factory/jobs/$id/spec.md" &&
+  J advance "$id" build >/dev/null &&
+  job_set "$id" "d['ui_changes'] = 1" &&
+  printf 'Revise the spec\n' | J rewind "$id" spec >/dev/null &&
+  check "rewind clears the UI count" "$(field "$id" "d.get('ui_changes', 0)")" "0" &&
+  printf '# Revised spec\n' > "factory/jobs/$id/spec.md" &&
+  J advance "$id" build >/dev/null &&
+  code_changes_round "$id" 2 >/dev/null &&
+  check "after one build the effort has not changed" "$(field "$id" "d.get('builder_log', [])")" "[]" &&
+  code_changes_round "$id" 3 >/dev/null &&
+  check "two builds leave two allowed rounds" "$(field "$id" "d['round'], d['round_limit']")" "(4, 5)" &&
+  check "effort escalates after the second build" "$(field "$id" "d['builder_log'][-1]['why']")" "after 2 rounds"
 }
 
 t_ui_changes_switch_builder() {
@@ -1032,12 +1060,14 @@ t_hold_from_ticket_and_budget() {
   new_repo holdticket; ticket 01 Held '**Factory:** hold after intake'; ticket 02 Costly; commit_all
   local id; id=$(J create f/01); intake "$id" low none; factory/bin/route "$id" >/dev/null
   check "paused after intake" "$(J advance "$id" spec)" "paused"
+  check "intake hold names its cause" "$(field "$id" "d['history'][-1]['reason']")" "ticket requests an intake hold"
   python3 - <<'EOF'
 import json; p = "factory/config.json"; c = json.load(open(p)); c["max_cost_usd"] = -1; json.dump(c, open(p, "w"))
 EOF
   local id2; id2=$(J create f/02); intake "$id2" low none; factory/bin/route "$id2" >/dev/null
   check "over budget pauses" "$(J advance "$id2" spec)" "paused" &&
-  check "budget reason" "$(field "$id2" "d['paused']['after']")" "budget"
+  check "budget reason" "$(field "$id2" "d['paused']['after']")" "budget" &&
+  check "budget hold names its cause" "$(field "$id2" "d['history'][-1]['reason']")" 'cost $0.00 exceeds the $-1.00 allowance'
 }
 
 t_blocked_by() {
@@ -3677,6 +3707,7 @@ t_gh_ci_recovers_before_builder_dispatch() {
     fi
     case $case in
       approve|merge)
+        check "a skipped build preserves its allowance" "$(field "$id" "d['round_limit']")" 4 || return 1
         [[ $(cat "$CALLS") == "$calls" &&
            $(head -1 "$previous/ci.md") == 'CI: PASS' &&
            $(head -1 "$current/ci.md") == 'CI: PASS' &&

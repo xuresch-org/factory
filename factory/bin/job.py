@@ -2023,7 +2023,10 @@ def maybe_fall_back(job, changes):
     fixes = job.get("ui_changes", 0)
     job["ui_changes"] = fixes + 1
     allowed = cfg.get("ui_fixes_before_fallback", 2)
-    last = fixes > 0 and lifecycle.rounds_left(job) == 1
+    last = fixes > 0 and lifecycle.rounds_left(job) == 1 and any(
+        set(owed_findings(job, lens)[1]) & set(open_findings(
+            job, lens, job["round"], round_dir(job) / f"review-{lens}.md"))
+        for lens in triggers)
     if fixes >= allowed or last:
         why = f"CHANGES from {', '.join(triggers)} in round {job['round']}"
         why += (f" after {allowed} fix round(s)" if fixes >= allowed
@@ -2035,13 +2038,25 @@ def maybe_escalate_builder(job):
     """Raise builder effort for the next round, after the UI fallback has had its turn."""
     cfg = CONFIG["builder"]
     escalation = cfg.get("escalate")
-    if not escalation or job["round"] < escalation["after_rounds"] or job.get("builder_pinned"):
+    builds = built_rounds(job)
+    if not escalation or builds < escalation["after_rounds"] or job.get("builder_pinned"):
         return
     builder, target = job["agents"]["builder"], escalation["to"]
     efforts = {effort: rank for rank, effort in enumerate(("minimal", "low", "medium", "high", "xhigh", "max", "ultra"))}
     if builder == cfg["fallback"] or efforts.get(builder.get("effort"), -1) >= efforts.get(target.get("effort"), -1):
         return
-    set_builder(job, target, f"builder effort escalated after {job['round']} rounds")
+    set_builder(job, target, f"builder effort escalated after {builds} rounds")
+
+
+def built_rounds(job):
+    history = job.get("history", ())
+    skipped = {h["round"] for h in history if h.get("builder_skipped")}
+    # Older spec rewinds did not mark the round they abandoned before build.
+    entered_build = {h["round"] for h in history if h["stage"] == "build"}
+    skipped.update(h["round"] for h in history if h.get("rewind")
+                   and h["stage"] in {"spec", "intake"} and 0 < h["round"] < job["round"]
+                   and h["round"] not in entered_build)
+    return job["round"] - len(skipped)
 
 
 def sync_with_base(job):
@@ -2741,6 +2756,8 @@ def reset_after_feedback(job, round_limit, mode="rewind"):
             remember_reviewed(job)
         return
     reset_findings(job)
+    if mode == "rewind":
+        job.pop("ui_changes", None)
     job.pop("approved", None)
     if mode == "feedback" and CONFIG.get("review_skip"):
         if (job.get("review_head") and job["gate"] == "PASS" and job["reviews"]
@@ -2832,11 +2849,12 @@ def finish_transition(job, stage, reason):
     old = job["stage"]
     if stage == "needs-human" or stage in TERMINAL:
         archive_build(job)
-    after = hold_point(job, old, stage)
-    if after:
+    hold = hold_point(job, old, stage)
+    if hold:
+        after, cause = hold
         pause(job, after, stage)
         stage = "paused"
-        reason = f"paused after {after}: {spec_pause_reason(job) if after == 'spec' else reason}"
+        reason = f"paused after {after}: {cause}"
     elif stage == "build" and old in {"spec", "gate", "review", "approve", "needs-human", "merging"}:
         sync_with_base(job)  # a paused job syncs when it resumes
     if stage == "build" and old in {"spec", "paused"}:
@@ -3824,8 +3842,10 @@ def refresh_deviation_answers(job, *, snapshot=False):
 
 def hold_point(job, old, stage):
     limit = CONFIG.get("max_cost_usd")
-    if limit and stage in BUDGETED and job.get("cost_usd", 0) > job.get("cost_allowance", limit):
-        return "budget"
+    allowance = job.get("cost_allowance", limit)
+    cost = job.get("cost_usd", 0)
+    if limit and stage in BUDGETED and cost > allowance:
+        return "budget", f"cost ${cost:.2f} exceeds the ${allowance:.2f} allowance"
     holds = set(job.get("holds") or [])  # the ticket asked for these: always
     hold = CONFIG.get("hold", {})
     if (job.get("intake") or {}).get("risk") in hold.get("after_spec_risk", []):
@@ -3834,13 +3854,13 @@ def hold_point(job, old, stage):
         if not hold.get("only_when_needed", True) or old != "spec" or needs_a_human(job):
             holds.add("spec")
     if old == "intake" and stage == "spec" and "intake" in holds:
-        return "intake"
+        return "intake", "ticket requests an intake hold"
     unmarked = any(not safe for _, safe in human_questions(job)) if old == "spec" and stage == "build" else False
     security = "security" in ((job.get("intake") or {}).get("surfaces") or [])
     if old == "spec" and stage == "build" and ("spec" in holds or unmarked or (security and needs_a_human(job))):
-        return "spec"
-    if old == "spec" and stage == "build" and new_dependencies(job):
-        return "dependencies"  # a human approves new dependencies before anything is built
+        return "spec", spec_pause_reason(job)
+    if old == "spec" and stage == "build" and (deps := new_dependencies(job)):
+        return "dependencies", f"new dependencies need approval: {', '.join(deps)}"
     return None
 
 
@@ -4013,6 +4033,13 @@ def cmd_rewind(job, target, text):
         job["intake"], job["agents"] = None, None
         write_issue_md(job)
     absorb_comments(job)
+    if job["round"] and (job["stage"] == "build" or
+                         (job.get("paused") or {}).get("resume") == "build"):
+        archive_build(job)
+        if not (round_dir(job) / "build.md").exists() and not any(
+                w["round"] == job["round"] for role, w in (job.get("workers") or {}).items()
+                if role == "builder" or role.startswith("builder-s")):
+            job["history"][-1]["builder_skipped"] = True
     if target in {"intake", "spec"}:
         archive_build(job)
         archive_decision(job)
@@ -6291,6 +6318,7 @@ def resume_after_ci(job, previous, head, from_merge):
         open_approval(job)
     stage = "merging" if from_merge else "approve"
     job["history"][-1]["builder_skipped"] = True
+    job["round_limit"] += 1
     finish_transition(job, stage, "CI: PASS before builder dispatch")
     save(sync(job))
     print(f"{job['id']}: CI passed on {head[:7]}; skipped the builder and moved to {job['stage']} "
