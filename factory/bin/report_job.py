@@ -188,7 +188,9 @@ def acceptance_criteria(build):
                 number, criterion = block[-1]
                 block[-1] = (number, criterion + "\n" + line.strip())
         criteria.extend(block)
-    return [(number or str(position), criterion)
+    numbers = [number for number, _ in criteria if number is not None]
+    repeated = len(set(numbers)) != len(numbers)
+    return [(str(position) if repeated or number is None else number, criterion)
             for position, (number, criterion) in enumerate(criteria, 1)]
 
 
@@ -251,6 +253,13 @@ def claims(worktree, build, log, paths, inputs):
             leading = CHANGE_START.sub("", line, count=1)
             quoted = CHANGE_PATHS.match(leading)
             entries = re.findall(r"`([^`]+)`", quoted[1]) if quoted else CHANGE_ENTRY.findall(leading)
+            if not quoted and entries and "`" in leading:
+                first = entries[0].rstrip(",")
+                if (first not in by_basename and "/" not in first and not Path(first).suffix
+                        and not is_branch_directory(worktree, first)):
+                    quoted = re.search(r"`([^`]+)`", leading)
+                    if quoted:
+                        entries = [quoted[1]]
             for entry in entries:
                 entry = entry.rstrip(",")
                 if CHANGE_NON_PATH.fullmatch(entry):

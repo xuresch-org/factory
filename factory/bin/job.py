@@ -3244,7 +3244,7 @@ def follow_ups(path):
     """Explicit `- <title>: <why>` bullets under `## Follow-ups`."""
     body = section(path, "Follow-ups") if path.is_file() else ""
     types = "|".join(map(re.escape, CONFIG.get("commit_types") or jobfiles.COMMIT_TYPES))
-    bullet = re.compile(rf"^\s*[-*]\s+((?:(?:{types})\([^)]+\)!?:\s+)?[^:\n].*?)(?::\s+(.+))?$")
+    bullet = re.compile(rf"^\s*[-*]\s+((?:(?:{types})(?:\([^)]+\))?!?:\s+)?[^:\n].*?)(?::\s+(.+))?$")
     out = []
     for line in (body or "").splitlines():
         m = bullet.match(line)
@@ -3743,7 +3743,7 @@ def open_default_questions(job, *, record=False):
             for line in answer_lines(comment["body"]):
                 if match := pattern.match(line):
                     replies[match[1]] = (match[2].lower(), comment["author"]["login"])
-                elif last_factory_was_prompt and not other_open and line.strip().casefold() in {"yes", "ja"}:
+                elif last_factory_was_prompt and not other_open and re.fullmatch(r"(?:yes|ja)[.!]?", line.strip(), re.I):
                     open_numbers = [n for n in questions if replies.get(n, ("", ""))[0] != "yes"]
                     if len(open_numbers) == 1:
                         replies[open_numbers[0]] = ("yes", comment["author"]["login"])
@@ -6318,8 +6318,9 @@ def merge_after(job):
         return set()
     text = spec.read_text()
     issue = r"#[1-9]\d*\b"
-    tail = rf"{issue}(?:(?:[ \t]*,[ \t]*(?:and[ \t]+)?|[ \t]+(?:and|&)[ \t]+){issue})*"
-    lists = re.findall(rf"(?im)(?:\bmerge(?: this job)?[ \t]+|^[ \t]*(?:[-*] +)?)after[ \t]+({tail})", text)
+    separator = r"(?:[ \t]*,[ \t]*(?:and[ \t]+)?|[ \t]+(?:and|&)[ \t]+)"
+    tail = rf"{issue}(?:{separator}(?:after\s+)?{issue})*"
+    lists = re.findall(rf"(?im)(?:\bmerge(?: this job)?[ \t]+|^[ \t]*(?:[-*] +)?)after\s+({tail})", text)
     return {match[1:] for refs in lists for match in re.findall(issue, refs)}
 
 

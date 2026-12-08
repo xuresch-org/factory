@@ -1067,14 +1067,14 @@ F1 resolved: Fixed.
 F2 still open: Still a bug.
 
 ## Follow-ups
-- fix(web): Keep the title: Explain why.
+- fix: Keep the title: Explain why.
 - fix(api): Add the missing case to #8: Please use the shared fixture.
 MD
   job_set "$id" "d['round'] = 2"
   jobpy "j.create_follow_ups(j.load('$id'), include_reviews=True)" &&
   jobpy "j.create_follow_ups(j.load('$id'), include_reviews=True)" &&
-  check "the prefix stays in the title" "$(cat "$GH/issue-9.json")" '"title": "fix(web): Keep the title"' &&
-  check "earlier follow-up survives for an open finding" "$(cat "$GH/issue-10.json")" '"title": "fix(web): Still open"' &&
+  check "an unscoped prefix stays in the title" "$(cat "$GH/issue-9.json")" '"title": "fix: Keep the title"' &&
+  check "an open finding keeps its earlier scoped follow-up" "$(cat "$GH/issue-10.json")" '"title": "fix(web): Still open"' &&
   check "only two issues created" "$(grep -c '^issue create' "$GH_LOG")" "2" &&
   check "comments on the unrelated open issue once" "$(grep -c '^issue comment 8 ' "$GH_LOG")" "1" &&
   check "records the reused issue" \
@@ -4698,10 +4698,13 @@ t_lone_default_answer_needs_one_open_question_and_its_prompt() {
   jobpy "data = j.load('$id'); j.ask_human_early(data); j.save(data)" &&
   printf 'yes\n' | J reply f/01 >/dev/null &&
   jobpy "assert j.open_default_questions(j.load('$id')).count('(unanswered)') == 2" &&
-  printf '1: yes\nja\n' | J reply f/01 >/dev/null &&
+  printf '1: yes\nJa.\n' | J reply f/01 >/dev/null &&
   jobpy "assert not j.open_default_questions(j.load('$id'))" &&
   printf '2: no\n' | J reply f/01 >/dev/null &&
   jobpy "assert '(default declined)' in j.open_default_questions(j.load('$id'))" &&
+  printf 'Yes!\n' | J reply f/01 >/dev/null &&
+  jobpy "assert not j.open_default_questions(j.load('$id'))" &&
+  printf '2: no\n' | J reply f/01 >/dev/null &&
   jobpy "j.TICKETS.comment('f/01', '### Factory: unrelated prompt')" &&
   printf 'yes\n' | J reply f/01 >/dev/null &&
   jobpy "assert '(default declined)' in j.open_default_questions(j.load('$id'))"
@@ -5349,8 +5352,12 @@ t_builder_checks_use_job_base() {
     FACTORY_JOB="$id" FACTORY_HEAVY_SLOT=nested "$root/factory/bin/heavy" bash -c 'bash "$1"' wrapped "$root/factory/checks.sh" &&
     FACTORY_JOB="$id" FACTORY_BASE_REF=explicit FACTORY_HEAVY_SLOT=nested "$root/factory/bin/heavy" bash "$root/factory/checks.sh" &&
     "$root/factory/bin/heavy" bash "$root/factory/checks.sh") || return 1
+  printf '{' > "factory/jobs/$id/job.json"
+  (cd "$wt-s1" && FACTORY_JOB="$id" "$root/factory/bin/heavy" bash "$root/factory/checks.sh" &&
+    FACTORY_JOB="$id" FACTORY_HEAVY_SLOT=nested "$root/factory/bin/heavy" bash "$root/factory/checks.sh") || return 1
   (cd / && FACTORY_JOB="$id" FACTORY_HEAVY_SLOT=nested "$root/factory/bin/heavy" true) &&
-  diff -u <(printf '%s\n' "$wt:$base" "$wt-s1:$fork" "$wt-s1:$fork" "$wt-s1:$fork" "$wt-s1:$fork" "$wt-s1:explicit" "$wt-s1:unset") "$BASE_LOG"
+  diff -u <(printf '%s\n' "$wt:$base" "$wt-s1:$fork" "$wt-s1:$fork" "$wt-s1:$fork" "$wt-s1:$fork" "$wt-s1:explicit" \
+    "$wt-s1:unset" "$wt-s1:unset" "$wt-s1:unset") "$BASE_LOG"
 }
 
 t_readers_share_jobfiles() {  # job, gate (and --hook), route and report read job.json through jobfiles.py
@@ -6105,7 +6112,7 @@ t_report_directory_changes_and_grouped_criteria() {
      - Also check translations.
        1. Test: `tests/test_slices.py::test_three`
 ### Slice 2
-2. [x] Second.
+1. [x] Second.
 
 - Test: `tests/test_slices.py::test_two`
 - Test: `tests/test_slices.py::test_three`
@@ -6116,7 +6123,7 @@ MD
   report=$(cat "factory/jobs/$id/round-1/report.md") || return 1
   check "first slice criterion and its continuation are read" "$report" 'Criterion 1, `tests/test_slices.py::test_one`.' &&
   check "nested list adds evidence to its parent" "$report" 'Criterion 1, `tests/test_slices.py::test_three`.' &&
-  check "second slice criterion is read" "$report" 'Criterion 2, `tests/test_slices.py::test_two`.' &&
+  check "duplicate numbers fall back to list position" "$report" 'Criterion 2, `tests/test_slices.py::test_two`.' &&
   check "trailing Test bullets belong to the last criterion" "$report" 'Criterion 2, `tests/test_slices.py::test_three`.' &&
   check "untouched directory contradicts the report" "$report" 'names `stable`, which the diff does not touch' &&
   check "a matching prefix outside the directory is not covered" "$report" 'changes `server/src-extra/extra.py` without an entry' &&
@@ -6139,7 +6146,7 @@ t_report_changes_basenames() {
 ## Changes
 - `history.ts` and `history.test.ts`
 - `constants.ts`
-- `app/constants.ts`
+- Updated `app/constants.ts` and consulted `legacy/constants.ts`.
 
 ## Acceptance criteria
 - [x] History works.
@@ -6493,7 +6500,7 @@ t_overlap_ignores_docs_and_honors_merge_order() {
   printf '# Spec\n\nEdit `src/shared.ts` and `src/other.ts`.\n' > "$spec"
   check "both shared paths are shown" "$(J next "$second")" "overlaps $first (src/other.ts, src/shared.ts)" &&
   check "both shared paths are saved" "$(field "$second" "d['history'][-1]['overlap_waits'][-1]['paths']")"     "['src/other.ts', 'src/shared.ts']" || return 1
-  printf '\n- #2: merge this job after #99, #98, and #2 (see #5).\n- After #7 & #8 and #9 and before #10.\n' >> "factory/jobs/$first/spec.md"
+  printf '\n- #2: merge this job after #99, #98, and #2 (see #5).\n- After #7 & #8 and #9 and before #10.\n- Merge after\n  #11 and after #12.\n' >> "factory/jobs/$first/spec.md"
   check "the predecessor can start despite overlap" "$(J next "$second")" "start: factory/bin/job start $second builder" &&
   (
     PYTHONDONTWRITEBYTECODE=1 python3 - "$first" <<'PY'
@@ -6501,7 +6508,7 @@ import sys
 sys.path.insert(0, "factory/bin")
 import job
 data = job.load(sys.argv[1])
-assert job.merge_after(data) == {"2", "7", "8", "9", "98", "99"}
+assert job.merge_after(data) == {"2", "7", "8", "9", "11", "12", "98", "99"}
 assert job.overlap(data) == ("002-two", ())
 PY
   )

@@ -226,15 +226,17 @@ def main(argv):
         cwd = Path.cwd()
         try:
             repo = main_checkout(cwd)
-            if needs_base:
-                path = jobfiles.job_path(repo / "factory" / "jobs", job)
-                if path.is_file():
-                    _, base_ref = jobfiles.builder_check_context(jobfiles.read_job(path), role=role, cwd=cwd)
-                    if base_ref:
-                        env["FACTORY_BASE_REF"] = base_ref
-        except (subprocess.CalledProcessError, OSError, ValueError, KeyError):
+        except subprocess.CalledProcessError:
             if not nested:
                 raise
+        else:
+            if needs_base:
+                # Job state is optional for running heavy commands.
+                with suppress(OSError, ValueError, KeyError, TypeError):
+                    state = jobfiles.load_job(repo / "factory" / "jobs", job)
+                    _, base_ref = jobfiles.builder_check_context(state, role=role, cwd=cwd)
+                    if base_ref:
+                        env["FACTORY_BASE_REF"] = base_ref
         if nested:
             os.execvpe(argv[0], argv, env)
         config = json.loads((repo / "factory" / "config.json").read_text())
