@@ -239,8 +239,9 @@ Each line is `<job>: <verb>: <what>`:
 - `wait: overlaps <job> (<file>)`: this job's spec names a file another
   running job has changed, so its builder doesn't start yet (`job start
   <id> builder` refuses with the same reason). It clears by itself once that
-  job merges or leaves build..merging: run `job next` again after the other
-  job moves. Don't work around it; config.json `overlap_wait` turns it off,
+  job merges or leaves build..merging. When a transition prints `overlap
+  changed, run job next <peer>` or the notification says so, run `job next
+  <peer>`: it may name another blocker. Don't work around it; config.json `overlap_wait` turns it off,
   and paths matching `overlap_ignore` (shared docs, say) never cause it.
   `wait: merge after <job>` is the same wait for a spec's `Merge after #N`:
   the planned order, kept until that job merges.
@@ -328,7 +329,9 @@ a new one. When it returns, read `build.md`'s first line:
   `advance` refuses (nothing pushed, no PR, a dirty tree), resume the builder
   once with the refusal. If it refuses again, stop this job and tell the user.
   `advance` posts each `## Deviations from spec` item no answer covers on the
-  issue or local ticket as a numbered yes/no question. Gate, review and CI go
+  issue or local ticket as a numbered yes/no question and notifies the user,
+  who answers `D<n>: yes` or `D<n>: no`. An item a later build drops has its
+  question withdrawn. Gate, review and CI go
   on while the replies are pending; the factory copies a reply such as
   `D1: yes` into `accepted.md` before the approver starts. A reply that only
   answers a deviation question goes to `accepted.md`, not to `job feedback`.
@@ -456,7 +459,8 @@ With `ci_at: merge`, `CI: DEFERRED` means the PR stays draft through approval an
   `job send` the builder what `job next <id>` prints. `job start` and `job send`
   check CI again before they reach a CI-fix builder: when they print `CI passed
   on <sha>; skipped the builder`, run `factory/bin/job next <id>` and follow
-  the approval or merge step it prints.
+  the approval or merge step it prints; the skipped round doesn't count
+  against the builder's rounds.
 - any CHANGES: `factory/bin/job advance <id> build` (or `needs-human` when it
   refuses because this was the last round, or because a finding `stayed
   disputed`: the builder answered it `disagree` and the reviewer kept it
@@ -467,12 +471,14 @@ With `ci_at: merge`, `CI: DEFERRED` means the PR stays draft through approval an
   that leaves one unanswered: `job send` the builder the refusal.
   When ux or ui asked for changes again after the builder had
   `ui_fixes_before_fallback` rounds to fix them (config.json, default 2), or
-  the next round is the last and it had at least one, `advance` switches the
+  the next round is the last, it had at least one and a finding from an
+  earlier round is still open, `advance` switches the
   builder to the fallback (claude), says so, and clears its dispatch id:
   `send` refuses, so `job start <id> builder` with the same message plus the
   take-over line. `ui_fixes_before_fallback: 0` switches at the first
   CHANGES. `max_rounds` still applies.
-  When `builder.escalate` is set, the next round after `after_rounds` raises builder effort to `to` if the builder has lower effort and is neither pinned nor the fallback. If `advance` announces the change, use `job start <id> builder` for the new route.
+  A rewind resets that count.
+  When `builder.escalate` is set, the next round after `after_rounds` builds raises builder effort to `to` if the builder has lower effort and is neither pinned nor the fallback. Round numbers name folders, not builds: a round a rewind abandoned before its build, or one CI passed without the builder, isn't counted. If `advance` announces the change, use `job start <id> builder` for the new route.
 
 **approve.** `job start <id> approver`, and `advance <id> needs-human` after an
 ESCALATE, first check that the branch merges with the base. On a conflict they
@@ -519,7 +525,8 @@ When the approver returns, read `decision.md`'s first line:
   posts the decision on it and labels the issue `ready-for-human`.
 
 **paused.** When `advance` prints `paused`, the job waits for a human: stop
-working on it and tell the user which file to review. It resumes only through
+working on it and tell the user which file to review and the cause
+`advance` printed (`paused after <hold>: <cause>`, also in the job's history). It resumes only through
 the user (see below).
 
 - It pauses after intake or spec when the ticket asked for it or its risk is
@@ -533,7 +540,10 @@ the user (see below).
 - Without a hold, the factory posts those items on the issue when the build
   starts and notifies the user. Items marked `Default builds: yes` never
   hold the job: they are posted while the build runs, and the user replies
-  with the item's number and `yes` or `no` (`2: yes`); one still open or
+  with the item's number and `yes` or `no` (`2: yes`). When every item is
+  `Default builds: yes`, one is still open and no deviation question is, a
+  bare `yes` or `ja` answers it while the factory's question is its last
+  comment; one still open or
   declined stops the merge. A reply that only answers them needs no
   feedback (`job comments <id> --seen`); the approver reads it in issue.md.
 

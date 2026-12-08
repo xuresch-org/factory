@@ -16,7 +16,7 @@ TEST_DIRS = {"test", "tests", "__tests__", "spec", "specs", "e2e"}
 TEST_PREFIX = re.compile(r"^(?:test|spec)[_.-]")
 TEST_SUFFIX = re.compile(r"(?:[_.-](?:test|spec|testcase|integration|e2e|node))+$")
 HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@", re.M)
-CRITERION = re.compile(r"^([ \t]*)(?:\d+[.)]|[-*+])\s+(?:\[[ xX]\]\s+)?(.+)$")
+CRITERION = re.compile(r"^([ \t]*)(?:(\d+)[.)]|[-*+])\s+(?:\[[ xX]\]\s+)?(.+)$")
 TEST_REF = re.compile(r"\bTest(?::[ \t]*|[ \t]+(?=`|\S+::))")
 EACH_NAME = re.compile(r"\b(?:it|test|describe)(?:\.\w+)*\.each\s*(?:\(.*?\)|`.*?`)\s*"
                        r"\(\s*(['\"`])([^\n]*?)\1", re.S)
@@ -31,7 +31,9 @@ WEB_TEST_HEADER = re.compile(rf"^\s*([\w./-]+{WEB_TEST_FILE}):\s*$")
 WEB_CASE_RESULT = re.compile(rf"^\s*({RESULT_MARK})\s+(.+)$")
 PYTEST_RESULT = re.compile(r"^\s*([\w./-]+\.py)::(.+?)\s+(PASSED|FAILED|ERROR)\b")
 FAILED_MARKS = {"✗", "✘", "×", "✕", "✖", "FAIL", "FAILED", "ERROR"}
-CHANGE_ENTRY = re.compile(r"^\s*(?:[-*+]\s+|\d+[.)]\s+)?(?:\*\*)?([^\s:*]+)")
+CHANGE_START = re.compile(r"^\s*(?:[-*+]\s+|\d+[.)]\s+)?(?:\*\*)?")
+CHANGE_PATHS = re.compile(r"^(`[^`]+`(?:(?:\s*,\s*|\s+and\s+)`[^`]+`)*)")
+CHANGE_ENTRY = re.compile(r"^([^\s:*]+)")
 CHANGE_NON_PATH = re.compile(r"\$?[A-Z][A-Z0-9_]+|[0-9]+(?:\.[0-9]+)+")
 SYMBOL = re.compile(r"^- `([^`]+)` \([^\n]+?\).* — :(\d+)[ \t]*$", re.M)
 CALLER_LIMIT = 5
@@ -100,12 +102,16 @@ def is_branch_directory(worktree, path):
         return False
 
 
+def parameterized_name_matches(template, name):
+    parts = TEST_PARAMETER.split(template)
+    return len(parts) > 1 and any(parts) and bool(re.fullmatch(".*?".join(map(re.escape, parts)), name))
+
+
 def test_name_found(content, name):
     if name in content:
         return True
     for _, template in EACH_NAME.findall(content):
-        parts = TEST_PARAMETER.split(template)
-        if len(parts) > 1 and any(parts) and re.fullmatch(".*?".join(map(re.escape, parts)), name):
+        if parameterized_name_matches(template, name):
             return True
     return False
 
@@ -141,8 +147,9 @@ def gate_log_evidence(log, results, listed, file, name):
         return "gate log unavailable"
     # Reporters can print paths relative to their package or config directory.
     matches = [(case, state) for path, case, state in results if path == file or file.endswith("/" + path)]
-    case_results = {state for case, state in matches if name == case or case.endswith(" > " + name)
-                    or case.endswith(" › " + name)}
+    case_results = {state for case, state in matches if case and any(
+        name == candidate or parameterized_name_matches(name, candidate)
+        for candidate in [case, *(case[m.end():] for m in re.finditer(r" [>›] ", case))])}
     if "failed" in case_results:
         return "case failed in the gate log"
     if "passed" in case_results:
@@ -173,14 +180,18 @@ def acceptance_criteria(build):
         block, indent = [], None
         for line in body.splitlines():
             match = CRITERION.match(line)
-            if (match and not TEST_REF.match(match[2])
+            if (match and not TEST_REF.match(match[3])
                     and (indent is None or len(match[1].expandtabs(4)) <= indent)):
                 indent = len(match[1].expandtabs(4))
-                block.append(match[2])
+                block.append((match[2], match[3]))
             elif block and line.strip():
-                block[-1] += "\n" + line.strip()
+                number, criterion = block[-1]
+                block[-1] = (number, criterion + "\n" + line.strip())
         criteria.extend(block)
-    return criteria
+    numbers = [number for number, _ in criteria if number is not None]
+    repeated = len(set(numbers)) != len(numbers)
+    return [(str(position) if repeated or number is None else number, criterion)
+            for position, (number, criterion) in enumerate(criteria, 1)]
 
 
 def claims(worktree, build, log, paths, inputs):
@@ -194,7 +205,7 @@ def claims(worktree, build, log, paths, inputs):
     results = runner_results(log or "")
     listed = {repository_path(path) for path in WEB_TEST_PATH.findall(log or "")}
     blobs = {}
-    for index, criterion in enumerate(criteria, 1):
+    for index, criterion in criteria:
         refs = TEST_REF.split(criterion)[1:]
         if not refs:
             text = criterion.replace("\n", " ")
@@ -239,8 +250,16 @@ def claims(worktree, build, log, paths, inputs):
         for path in paths:
             by_basename.setdefault(Path(path).name, []).append(path)
         for line in "\n".join(changes).splitlines():
-            quoted = "`" in line
-            entries = re.findall(r"`([^`]+)`", line) if quoted else CHANGE_ENTRY.findall(line)
+            leading = CHANGE_START.sub("", line, count=1)
+            quoted = CHANGE_PATHS.match(leading)
+            entries = re.findall(r"`([^`]+)`", quoted[1]) if quoted else CHANGE_ENTRY.findall(leading)
+            if not quoted and entries and "`" in leading:
+                first = entries[0].rstrip(",")
+                if (first not in by_basename and "/" not in first and not Path(first).suffix
+                        and not is_branch_directory(worktree, first)):
+                    quoted = re.search(r"`([^`]+)`", leading)
+                    if quoted:
+                        entries = [quoted[1]]
             for entry in entries:
                 entry = entry.rstrip(",")
                 if CHANGE_NON_PATH.fullmatch(entry):

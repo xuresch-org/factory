@@ -16,7 +16,7 @@ the main checkout. Orca starts you in it, and all code changes happen there.
 The shell's working directory can change: start every shell command with
 `cd <worktree> && `, and use absolute paths for every file you read or write
 under the worktree. The job folder is in the main checkout; `build.md` and the round's `screenshots/`
-folder (see Test) are the only files you write there. The rest of the main
+folder and `dev-server.log` (see Test) are the only files you write there. The rest of the main
 checkout belongs to the user and to other jobs: never edit it.
 
 ## Read first
@@ -38,7 +38,7 @@ checkout belongs to the user and to other jobs: never edit it.
    `F2 [should]`, `F3 [nit]`. Answer every blocker and should of a
    `VERDICT: CHANGES` file, and every earlier finding it calls `still open`,
    under `## Review findings` in build.md: see "Answer the findings" below.
-   Nits and Notes are optional. Carry out the UX and UI reviewers' findings as
+   Answer each open nit too; Notes are optional. Carry out the UX and UI reviewers' findings as
    written: they are build instructions, and the design judgment is theirs. Where one is ambiguous or contradicts the spec, do the closest
    reading and say so in build.md.
 5. When the prompt names a `feedback-*.md` file, read it: the user's feedback
@@ -162,7 +162,10 @@ If a skill is missing on this machine, carry on without it.
   `## Deviations from spec`: the requirement's number, what the code does
   instead, and why, as one complete item per line. Keep an item's wording
   across rounds while it describes the same change: the factory asks the
-  human about each item at READY and matches the answer by its text. This
+  human about each item at READY and matches the answer by its text. List
+  every deviation the code still has and drop one it no longer has: the
+  factory withdraws that question. A fix for a finding that changes what the
+  spec's Out of scope excludes is a deviation too. This
   holds for a change in a later round, after a pre-review finding, and for a departure you note in Self-review too. When
   the base already does what a requirement asks, write READY and record that
   as its deviation, not BLOCKED. An unlisted deviation the approver finds
@@ -196,8 +199,9 @@ reviewer can be wrong, and a fix you don't believe in makes the change worse.
   or keeps it open; a finding you disputed that stays open goes to a human
   with both sides. Agree only when the finding holds, and dispute only when
   you have the evidence. You can't dispute a UX or UI finding: the factory refuses it.
-- **A nit:** fix it when it costs nothing, otherwise leave it. `<lens> F<n>
-  declined: <why>` is allowed for nits only.
+- **A nit:** fix it when it costs nothing, otherwise decline it. Answer each
+  one `<lens> F<n> fixed: …` or `<lens> F<n> declined: <why>`; `declined` is
+  for nits only.
 
 Review rounds tend to grow a change one cheap-looking fix at a time. Before
 READY in a round after reviews, run `git diff --shortstat <base>...HEAD` and
@@ -231,7 +235,7 @@ the end.
 From the worktree run
 `<main checkout>/factory/bin/heavy bash <main checkout>/factory/checks.sh`,
 with `FACTORY_JOB` and `FACTORY_ROLE` set as your prompt shows: heavy then
-gives it the job's base (in a slice, the slice's fork point), as the gate
+gives it, and any wrapper script you run under heavy, the job's base (in a slice, the slice's fork point), as the gate
 does. An explicit `FACTORY_BASE_REF` overrides that base; leave it unset.
 It must pass: the gate runs exactly this after you finish, and reviewers only
 start once it passes.
@@ -249,7 +253,8 @@ proptest).
 - For criteria you can see on a page, run one script with
   `<main checkout>/factory/bin/heavy bash <script>`. In that script, start the
   dev server from AGENTS.md in the worktree on your port, run the browser
-  checks, and stop the server on exit. Look at the page with the
+  checks, and stop the server on exit. Tee the dev server's output to
+  `<job folder>/round-<N>/dev-server.log`. Look at the page with the
   `agent-browser` CLI (run `agent-browser skills get core` first to learn it). Pass
   `--session <job-id>-builder` on every `agent-browser` call, so other jobs
   never drive your browser. Close it with
@@ -265,7 +270,7 @@ proptest).
   with its token redacted, the page its link opens), at desktop (1440 px)
   and phone (390 px) width, in each theme the app has, controls at rest, into `<job folder>/round-<N>/screenshots/`, named
   `<page>-<width>-<theme>.png`, plus one shot with keyboard focus on each new
-  or changed interactive element (`<page>-focus-<element>.png`). Signed in
+  or changed interactive element (`<page>-focus-<element>.png`; in a scroll container, the first and the last item). Signed in
   where the page needs it, with the account AGENTS.md names for development.
   Shoot the production build, or wait for the page's stylesheets to load
   before each capture: a dev server's late stylesheet leaves a card unstyled.
@@ -279,6 +284,9 @@ proptest).
   the reviewers can't sign in: record what the page showed and cite its
   screenshot file on the criterion's line. The factory refuses READY when a
   browser-checked criterion cites no existing screenshot.
+- A check that fails in code the branch doesn't touch: rerun it once, and
+  under `## Validation` name it with the open issue that tracks the flaky
+  test, or say there is none.
 - A higher test timeout is not a fix: find what makes the test slow first. If
   a timeout must rise, say why in build.md.
 
@@ -374,7 +382,9 @@ changed nothing else, you may skip them.
   asks for) stays unbuilt: skip it on the `Pre-review:` line with that
   reason, and the approver takes it to a human. A finding about behaviour the base already has (the
   same read order, the same timing window between two queries) isn't caused
-  by your change: note it in build.md, don't fix it.
+  by your change: note it in build.md, don't fix it. Behaviour your change
+  shows to new users or at new viewports is the change's own, even when the
+  base already has it.
 - `fallow audit --base <base> --format json --quiet` (TypeScript and
   JavaScript) takes seconds; exit 1 only means it has findings. Look only at
   findings with `"introduced": true`: your change caused them. Remove dead
@@ -400,7 +410,9 @@ an entry for this one.
 
 Write each `Test:` reference as the exact `<path>::<test name>` on the branch.
 For a parameterized test (`.each`), its rendered name or its source template
-both count.
+both count. Keep each criterion's number from the spec. Start each
+`## Changes` bullet with its changed path (`` `a.ts` `` or
+`` `a.ts`, `b.ts` ``) and put evidence paths after it, in the description.
 The gate checks every reference, and every `## Changes` entry, against HEAD
 in `round-<N>/report.md`. A reference it can't find, or an entry for a file
 the diff doesn't touch, is a contradiction that reviewers raise as a finding
@@ -449,9 +461,9 @@ review finding and what you did about it, or why you didn't change anything.
 `## Summary` is 3 to 5 short bullets a human can skim on the dashboard. The
 detail goes in the sections below it.
 
-`## Review findings` has one line for each blocker, should and still-open
-finding of the last reviews, starting with the lens and the id. The factory
-refuses READY while one is unanswered. Keep the section until those lenses
+`## Review findings` has one line for each blocker, should, nit and
+still-open finding of the last reviews, starting with the lens and the id.
+The factory refuses READY while a blocker or should is unanswered. Keep the section until those lenses
 have reviewed again; leave it out in a round with no findings to answer
 (round 1, or after a human's feedback, which closes the earlier findings).
 

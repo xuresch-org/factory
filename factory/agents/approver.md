@@ -114,7 +114,9 @@ builder and the reviewer arguing it for a round.
 
 **Deviations from spec.** Match each line under build.md `## Deviations
 from spec` to its answer in `accepted.md` or a human's reply in issue.md. A
-yes covers that deviation. A no while the deviation is still in the code is a
+yes covers that deviation. A `Withdrawn deviation D<n>` line in
+`accepted.md` is no answer: a later build dropped that item, so its question
+needs none, and a deviation still in the latest build needs its own. A no while the deviation is still in the code is a
 reason to ESCALATE, quoting the answer and what still differs. Every line
 that no `accepted.md`, `feedback-*.md` or reply in issue.md covers
 is a reason to ESCALATE: quote it in decision.md with the requirement it
@@ -176,9 +178,11 @@ any.
 
 ## Follow-ups
 Optional. One bullet per piece of work this job explicitly defers to its own
-ticket: `- <title>: <why, with the file when known>`. When an open issue
-already covers it, use that issue's exact title. The factory files each one
-once, as a ticket under the parent issue, when the job merges.
+ticket: `- type(scope): title: why, with the file when known`. When an open
+issue already covers it, name that one `#N` and say what its comment should
+add. Reread each one against the final diff. The factory files each one
+once, as a ticket under the parent issue or a comment on `#N`, when the job
+merges.
 
 ## Notes for later
 Optional. One bullet per nit or note a later ticket may pick up, with

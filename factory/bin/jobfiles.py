@@ -25,6 +25,8 @@ import json
 import re
 from pathlib import Path
 
+COMMIT_TYPES = ("feat", "fix", "docs", "style", "refactor", "perf", "test", "build", "ci", "chore", "revert")
+
 PENDING, INVALID = "pending", "invalid"
 
 # artifact kind -> (prefix, the Verdicts it may declare)

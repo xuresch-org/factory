@@ -696,14 +696,42 @@ t_initial_builder_fixes_ui_first() {
 }
 
 t_last_round_goes_to_fallback() {
-  new_repo uilast; ticket 01 One; commit_all; set_config max_rounds 3; builder_cfg ui_fixes_before_fallback 5
-  builder_cfg escalate '{"after_rounds":2,"to":{"agent":"codex","model":"gpt-6.2-sol","effort":"high"}}'
+  new_repo uilast; ticket 01 One; ticket 02 Two; commit_all
+  set_config max_rounds 3; builder_cfg ui_fixes_before_fallback 5; builder_cfg escalate null
   distinct_fallback low || return 1
   local id initial
   initial=$(config_value "builder('low')") && id=$(to_build 01 low ui) &&
   ui_round "$id" 1 >/dev/null &&
   check "round 1 keeps the initial builder" "$(field "$id" "d['agents']['builder'] == $initial")" "True" &&
-  check "the last round goes to the fallback" "$(ui_round "$id" 2)" "is the last one"
+  build_commit "$id" y2.txt y && to_review "$id" &&
+  review "$id" 2 code PASS && review "$id" 2 ui PASS &&
+  rv "$id" 2 ux CHANGES 'F1 still open: still wrong' '' &&
+  check "the last round goes to the fallback for an open finding" "$(J advance "$id" build)" "is the last one" &&
+  id=$(to_build 02 low ui) &&
+  ui_round "$id" 1 >/dev/null && ui_round "$id" 2 >/dev/null &&
+  check "a new finding alone keeps the initial builder" "$(field "$id" "d['agents']['builder'] == $initial")" "True"
+}
+
+t_rewind_does_not_spend_a_build_round() {
+  new_repo rewind-budget; ticket 01 One; commit_all
+  set_config max_rounds 4
+  builder_cfg ui_fixes_before_fallback 2
+  builder_cfg by_risk '{"medium":{"agent":"codex","model":"gpt-6.2-sol","effort":"medium"}}'
+  builder_cfg escalate '{"after_rounds":2,"to":{"agent":"codex","model":"gpt-6.2-sol","effort":"high"}}'
+  distinct_fallback medium || return 1
+  local id
+  id=$(to_spec 01) && printf '## Needs a human\n\n- Review the spec\n' > "factory/jobs/$id/spec.md" &&
+  J advance "$id" build >/dev/null &&
+  job_set "$id" "d['ui_changes'] = 1" &&
+  printf 'Revise the spec\n' | J rewind "$id" spec >/dev/null &&
+  check "rewind clears the UI count" "$(field "$id" "d.get('ui_changes', 0)")" "0" &&
+  printf '# Revised spec\n' > "factory/jobs/$id/spec.md" &&
+  J advance "$id" build >/dev/null &&
+  code_changes_round "$id" 2 >/dev/null &&
+  check "after one build the effort has not changed" "$(field "$id" "d.get('builder_log', [])")" "[]" &&
+  code_changes_round "$id" 3 >/dev/null &&
+  check "two builds leave two allowed rounds" "$(field "$id" "d['round'], d['round_limit']")" "(4, 5)" &&
+  check "effort escalates after the second build" "$(field "$id" "d['builder_log'][-1]['why']")" "after 2 rounds"
 }
 
 t_ui_changes_switch_builder() {
@@ -1014,6 +1042,46 @@ MD
   check "the marker found the retitled issue" "$(field "$id" "[f['issue'] for f in d['follow_ups']]")" "['3', '5', '6']"
 }
 
+t_follow_ups_keep_titles_and_skip_resolved_reviews() {
+  new_gh_repo followups-filtered; gh_issue 1 Parent; gh_issue 8 Existing
+  local id dir
+  id=$(J create 1) || return 1
+  dir="factory/jobs/$id"
+  mkdir "$dir/round-1" "$dir/round-2"
+  cat > "$dir/round-1/review-code.md" <<'MD'
+VERDICT: CHANGES
+
+## Findings
+F1 [should] A bug.
+F2 [should] Another bug.
+
+## Follow-ups
+- fix(web): Already fixed: This was F1.
+- fix(web): Still open: F2 asks for this.
+MD
+  cat > "$dir/round-2/review-code.md" <<'MD'
+VERDICT: CHANGES
+
+## Earlier findings
+F1 resolved: Fixed.
+F2 still open: Still a bug.
+
+## Follow-ups
+- fix: Keep the title: Explain why.
+- fix(api): Add the missing case to #8: Please use the shared fixture.
+MD
+  job_set "$id" "d['round'] = 2"
+  jobpy "j.create_follow_ups(j.load('$id'), include_reviews=True)" &&
+  jobpy "j.create_follow_ups(j.load('$id'), include_reviews=True)" &&
+  check "an unscoped prefix stays in the title" "$(cat "$GH/issue-9.json")" '"title": "fix: Keep the title"' &&
+  check "an open finding keeps its earlier scoped follow-up" "$(cat "$GH/issue-10.json")" '"title": "fix(web): Still open"' &&
+  check "only two issues created" "$(grep -c '^issue create' "$GH_LOG")" "2" &&
+  check "comments on the unrelated open issue once" "$(grep -c '^issue comment 8 ' "$GH_LOG")" "1" &&
+  check "records the reused issue" \
+    "$(field "$id" "[(f['title'], f['issue']) for f in d['follow_ups']]")" \
+    "('fix(api): Add the missing case to #8', '8')"
+}
+
 t_hold_resume_rewind_route() {
   new_repo steer; ticket 01 Risky; commit_all
   local id; id=$(J create f/01); intake "$id" high none
@@ -1032,12 +1100,14 @@ t_hold_from_ticket_and_budget() {
   new_repo holdticket; ticket 01 Held '**Factory:** hold after intake'; ticket 02 Costly; commit_all
   local id; id=$(J create f/01); intake "$id" low none; factory/bin/route "$id" >/dev/null
   check "paused after intake" "$(J advance "$id" spec)" "paused"
+  check "intake hold names its cause" "$(field "$id" "d['history'][-1]['reason']")" "ticket requests an intake hold"
   python3 - <<'EOF'
 import json; p = "factory/config.json"; c = json.load(open(p)); c["max_cost_usd"] = -1; json.dump(c, open(p, "w"))
 EOF
   local id2; id2=$(J create f/02); intake "$id2" low none; factory/bin/route "$id2" >/dev/null
   check "over budget pauses" "$(J advance "$id2" spec)" "paused" &&
-  check "budget reason" "$(field "$id2" "d['paused']['after']")" "budget"
+  check "budget reason" "$(field "$id2" "d['paused']['after']")" "budget" &&
+  check "budget hold names its cause" "$(field "$id2" "d['history'][-1]['reason']")" 'cost $0.00 exceeds the $-1.00 allowance'
 }
 
 t_blocked_by() {
@@ -3677,6 +3747,7 @@ t_gh_ci_recovers_before_builder_dispatch() {
     fi
     case $case in
       approve|merge)
+        check "a skipped build preserves its allowance" "$(field "$id" "d['round_limit']")" 4 || return 1
         [[ $(cat "$CALLS") == "$calls" &&
            $(head -1 "$previous/ci.md") == 'CI: PASS' &&
            $(head -1 "$current/ci.md") == 'CI: PASS' &&
@@ -4018,13 +4089,53 @@ t_overlap_clears_when_merged() {
     "$(field "$B" "[(w['blocker'], w['path'], 'ended' in w) for w in d['history'][-1]['overlap_waits']]")" \
     "[('$A', 'src/a.ts', False)]" || return 1
   J advance "$A" approve >/dev/null; printf 'APPROVE\n\n## Why\nok\n' > "factory/jobs/$A/decision.md"
-  check "A merges" "$(J merge "$A")" "merged factory/$A" &&
+  local out
+  out=$(J merge "$A") &&
+  check "A merges" "$out" "merged factory/$A" &&
+  check "merging wakes B" "$out" "run job next $B" &&
   check "B starts after A merged" "$(J next "$B")" "$B: start: factory/bin/job start $B builder" &&
   check "start works" "$(J start "$B" builder)" "started builder" &&
   check "start keeps the closed wait with its timestamps" \
     "$(field "$B" "[(w['blocker'], w['path'], w['ended'] >= w['started']) for w in d['history'][-1]['overlap_waits']]")" \
     "[('$A', 'src/a.ts', True)]" &&
   check "B starts with the file A merged" "$(cat ".worktrees/$B/src/a.ts")" "a2"
+}
+
+t_overlap_wakes_after_escalation_or_rewind() {
+  local A B out inbox case
+  for case in escalation rewind pause; do
+    overlap_setup "overlap-wake-$case" || return 1
+    inbox="$PWD/../notifications"
+    notify_to "[{\"command\":\"cat >> $inbox\"}]"
+    check "records the wait" "$(J next "$B")" "wait: overlaps $A" || return 1
+    if [[ $case == escalation ]]; then
+      printf 'STATUS: BLOCKED\n\n## Blocked\nNeeds human input.\n' > "factory/jobs/$A/build.md"
+      out=$(J advance "$A" needs-human) || return 1
+    elif [[ $case == pause ]]; then
+      ready "$A"
+      set_config max_cost_usd -1
+      out=$(J advance "$A" gate) || return 1
+    else
+      out=$(printf 'Rewrite the spec\n' | J rewind "$A" spec) || return 1
+    fi
+    check "prints what to run after $case" "$out" "run job next $B" &&
+    check "notifies after $case" "$(cat "$inbox")" "run job next $B" &&
+    check "the waiter can start after $case" "$(J next "$B")" "$B: start:" || return 1
+  done
+}
+
+t_overlap_wake_failure_keeps_transition_output() {
+  local A B out
+  overlap_setup overlap-wake-broken || return 1
+  printf 'STATUS: BLOCKED\n\n## Blocked\nNeeds human input.\n' > "factory/jobs/$A/build.md"
+  local broken='def bad_peers():
+    raise ValueError("unreadable peer")
+j.peer_jobs = bad_peers'
+  out=$(jobpy "$broken"$'\n'"j.main(['advance', '$A', 'needs-human'])") || return 1
+  check "advance reports the new stage" "$out" "$A: needs-human" || return 1
+  out=$(printf 'Rewrite the spec\n' | jobpy "$broken"$'\n'"j.main(['rewind', '$B', 'spec'])") || return 1
+  check "rewind reports the new stage" "$out" "$B: back to spec" &&
+  [[ $(field "$A" "d['stage']") == needs-human && $(field "$B" "d['stage']") == spec ]]
 }
 
 t_overlap_ignores_command_directories_and_sources() {
@@ -4056,7 +4167,40 @@ MD
   check "directories and sources don't cause a wait" "$(J next "$B")" "$B: start:" || return 1
   sed -i 's/^- Update .*$/- Verify the result./' "factory/jobs/$B/spec.md"
   build_commit "$A" sample.ts changed &&
-  check "a path after -- does cause a wait" "$(J next "$B")" "$B: wait: overlaps $A (sample.ts)"
+  check "a path after -- does not cause a wait" "$(J next "$B")" "$B: start:"
+}
+
+t_overlap_reserves_edit_paths_instead_of_search_roots() {
+  new_repo overlap-roots
+  jobpy '
+spec = """# Spec
+## Acceptance criteria
+11. `git grep -n "for now we just show pending" -- apps/web/src` prints nothing.
+- `rg --glob package.json example packages/api`
+- `find ignored/root -name foo && touch src/created.ts`
+- **Operator prerequisites:** Edit `outside/example.ts` by hand.
+grep "a | b" ignored/here.ts
+git grep word ignored/as-well.ts
+rg word `ignored/backticked.ts`
+## Changes
+- `apps/web/src`
+  - `apps/web/src/real.ts`
+- `same/line`: `same/line/real.ts`
+- Whole directory `keep/dir`.
+- `keep/dir/file.ts`
+- Update grep usage in `src/usage.ts`.
+- Update the login form -- `apps/web/src/login.tsx`.
+Files in `other/forms/`:
+- `other/forms/form.tsx`
+git diff -- `ignored/pathspec.ts`
+## Assumptions
+- `assumed/other.ts`
+"""
+dirs = {"apps/web/src", "packages/api", "ignored/root", "same/line", "keep/dir"}
+assert j.paths_in_spec(spec, lambda p: "tree" if p in dirs else None) == [
+    "src/created.ts", "apps/web/src/real.ts", "same/line/real.ts",
+    "keep/dir/", "keep/dir/file.ts", "src/usage.ts", "apps/web/src/login.tsx", "other/forms/form.tsx"]
+'
 }
 
 t_overlap_ignores_context_and_excluded_paths() {
@@ -4449,6 +4593,7 @@ t_gh_needs_a_human_asked_early() {
   J advance "$id" build >/dev/null || return 1
   check "posted when the build starts" "$(grep -A1 '^issue comment 1' "$GH_LOG" | tail -1)" "### Factory: questions for a human while $id builds" &&
   check "with the item" "$(cat "$GH_LOG")" "1. Is the flag on in production?" &&
+  check "with numbered reply forms" "$(cat "$GH_LOG")" "**1: yes** or **1: no**" &&
   check "recorded" "$(field "$id" "d['human_asked']['items'][0]")" "Is the flag on" || return 1
   local n; n=$(grep -c '^issue comment 1' "$GH_LOG")
   printf 'STATUS: BLOCKED\n\n## Summary\n- x\n' > "factory/jobs/$id/build.md"
@@ -4514,6 +4659,55 @@ t_local_spec_deviations_are_asked_early() {
   review "$id" 1 code PASS
   J advance "$id" approve >/dev/null &&
   check "an explicit no stays a no in accepted.md" "$(cat "$jd/accepted.md")" 'answered D1: no for R1: The flag defaults to off.'
+}
+
+t_deviation_is_withdrawn_and_can_be_asked_again() {
+  new_repo deviation-withdrawn; ticket 01 One; commit_all
+  local id jd inbox="$PWD/../notifications" issue=.scratch/f/issues/01-t.md
+  notify_to "[{\"command\":\"cat >> $inbox\"}]"
+  id=$(to_build 01 low none) && build_commit "$id" y.txt change || return 1
+  jd="factory/jobs/$id"
+  ready "$id"
+  printf '\n## Deviations from spec\n- Changed the default.\n' >> "$jd/build.md"
+  J advance "$id" gate >/dev/null &&
+  check "issue shows the numbered reply" "$(cat "$issue")" "D1: yes" &&
+  check "unanswered deviation notifies" "$(cat "$inbox")" "1 deviation question(s)" &&
+  factory/bin/gate "$id" >/dev/null && J advance "$id" review >/dev/null || return 1
+  review "$id" 1 code CHANGES
+  J advance "$id" build >/dev/null && ready "$id" || return 1
+  jobpy "data = j.load('$id'); j.ask_deviations_early(data); assert not data['deviation_questions']['1'].get('withdrawn')" &&
+  ! grep -q 'D1: withdrawn' "$issue" || return 1
+  printf '\n## Deviations from spec\nNone.\n' >> "$jd/build.md"
+  J advance "$id" gate >/dev/null &&
+  check "withdraws the unanswered question" "$(cat "$issue")" "D1: withdrawn" &&
+  check "records the withdrawal for approval" "$(cat "$jd/accepted.md")" "Withdrawn deviation D1" &&
+  factory/bin/gate "$id" >/dev/null && J advance "$id" review >/dev/null || return 1
+  review "$id" 2 code CHANGES
+  J advance "$id" build >/dev/null && ready "$id" || return 1
+  printf '\n## Deviations from spec\n- Changed the default.\n' >> "$jd/build.md"
+  J advance "$id" gate >/dev/null &&
+  check "returning deviation receives a fresh number" "$(cat "$issue")" "D2: yes"
+}
+
+t_lone_default_answer_needs_one_open_question_and_its_prompt() {
+  new_repo lone-default; ticket 01 One; commit_all
+  local id dir
+  id=$(J create f/01) || return 1
+  dir="factory/jobs/$id"
+  printf '# Spec\n\n## Needs a human\n- First? Default builds: yes\n- Second? Default builds: yes\n' > "$dir/spec.md"
+  jobpy "data = j.load('$id'); j.ask_human_early(data); j.save(data)" &&
+  printf 'yes\n' | J reply f/01 >/dev/null &&
+  jobpy "assert j.open_default_questions(j.load('$id')).count('(unanswered)') == 2" &&
+  printf '1: yes\nJa.\n' | J reply f/01 >/dev/null &&
+  jobpy "assert not j.open_default_questions(j.load('$id'))" &&
+  printf '2: no\n' | J reply f/01 >/dev/null &&
+  jobpy "assert '(default declined)' in j.open_default_questions(j.load('$id'))" &&
+  printf 'Yes!\n' | J reply f/01 >/dev/null &&
+  jobpy "assert not j.open_default_questions(j.load('$id'))" &&
+  printf '2: no\n' | J reply f/01 >/dev/null &&
+  jobpy "j.TICKETS.comment('f/01', '### Factory: unrelated prompt')" &&
+  printf 'yes\n' | J reply f/01 >/dev/null &&
+  jobpy "assert '(default declined)' in j.open_default_questions(j.load('$id'))"
 }
 
 t_gh_no_pr_ci_skips_grace() {
@@ -5154,9 +5348,16 @@ t_builder_checks_use_job_base() {
   printf '{"message":{"content":"Job: %s. Branch: factory/%s-s1. Base: %s."}}\n' "$id" "$id" "$base" > "$transcript"
   printf '{"agent_transcript_path":"%s"}\n' "$transcript" | factory/bin/gate --hook || return 1
   (cd "$wt-s1" && FACTORY_JOB="$id" "$root/factory/bin/heavy" bash "$root/factory/checks.sh" &&
+    FACTORY_JOB="$id" "$root/factory/bin/heavy" bash -c 'bash "$1"' wrapped "$root/factory/checks.sh" &&
+    FACTORY_JOB="$id" FACTORY_HEAVY_SLOT=nested "$root/factory/bin/heavy" bash -c 'bash "$1"' wrapped "$root/factory/checks.sh" &&
     FACTORY_JOB="$id" FACTORY_BASE_REF=explicit FACTORY_HEAVY_SLOT=nested "$root/factory/bin/heavy" bash "$root/factory/checks.sh" &&
     "$root/factory/bin/heavy" bash "$root/factory/checks.sh") || return 1
-  diff -u <(printf '%s\n' "$wt:$base" "$wt-s1:$fork" "$wt-s1:$fork" "$wt-s1:explicit" "$wt-s1:unset") "$BASE_LOG"
+  printf '{' > "factory/jobs/$id/job.json"
+  (cd "$wt-s1" && FACTORY_JOB="$id" "$root/factory/bin/heavy" bash "$root/factory/checks.sh" &&
+    FACTORY_JOB="$id" FACTORY_HEAVY_SLOT=nested "$root/factory/bin/heavy" bash "$root/factory/checks.sh") || return 1
+  (cd / && FACTORY_JOB="$id" FACTORY_HEAVY_SLOT=nested "$root/factory/bin/heavy" true) &&
+  diff -u <(printf '%s\n' "$wt:$base" "$wt-s1:$fork" "$wt-s1:$fork" "$wt-s1:$fork" "$wt-s1:$fork" "$wt-s1:explicit" \
+    "$wt-s1:unset" "$wt-s1:unset" "$wt-s1:unset") "$BASE_LOG"
 }
 
 t_readers_share_jobfiles() {  # job, gate (and --hook), route and report read job.json through jobfiles.py
@@ -5854,7 +6055,7 @@ t_report_parameterized_failed_and_unreadable_evidence() {
   printf "test('only in the source', () => {})\n" > web/src/unknown.test.ts
   printf "test('has a failure', () => {})\n" > web/src/broken.test.ts
   cat >> factory/checks.sh <<'SH'
-printf '%s\n' ' ✓ src/panels.test.ts (2 tests)' ' ✓ src/editor.test.ts (1 test)' \
+printf '%s\n' ' ✓ src/panels.test.ts > Panels > opens in en 12ms' ' ✓ src/editor.test.ts > Editor > can edit in de 5ms' \
   ' FAIL  src/broken.test.ts > has a failure' 'Discovered src/unknown.test.ts'
 exit 1
 SH
@@ -5868,8 +6069,8 @@ SH
 - `web/src/panels.ts`
 
 ## Acceptance criteria
-1. [x] Open the panel. Test `web/src/panels.test.ts::opens in en`
-   - Test web/src/editor.test.ts::can edit in de
+7. [x] Open the panel. Test `web/src/panels.test.ts::opens in %s`
+   - Test web/src/editor.test.ts::can edit in $locale
 2. [x] Unknown evidence. Test: `web/src/unknown.test.ts::only in the source`
 3. [x] Failed file. Test: `web/src/broken.test.ts::has a failure`
 4. [x] Bad reference. Test: `unknown`
@@ -5878,9 +6079,9 @@ MD
   factory/bin/gate "$id" >/dev/null
   [[ $? == 1 ]] || return 1
   report=$(cat "factory/jobs/$id/round-1/report.md") || return 1
-  check "both rendered templates match their source and package-relative passes" "$report" 'REPORT: 0 contradictions' &&
-  check "reference without a colon" "$report" 'Criterion 1, `web/src/panels.test.ts::opens in en`. file exists on branch, name found in file, file unchanged, seen in the gate log (file passed).' &&
-  check "nested bare reference" "$report" 'Criterion 1, `web/src/editor.test.ts::can edit in de`. file exists on branch, name found in file, file unchanged, seen in the gate log (file passed).' &&
+  check "both templates match their source and package-relative passes" "$report" 'REPORT: 0 contradictions' &&
+  check "uses the explicit numeral and the expanded result" "$report" 'Criterion 7, `web/src/panels.test.ts::opens in %s`. file exists on branch, name found in file, file unchanged, seen in the gate log (case passed).' &&
+  check "nested bare reference" "$report" 'Criterion 7, `web/src/editor.test.ts::can edit in $locale`. file exists on branch, name found in file, file unchanged, seen in the gate log (case passed).' &&
   check "a missing result remains unknown" "$report" "file listed in the gate log (result unknown)" &&
   check "a failed case is reported separately" "$report" 'case failed in the gate log' &&
   check "the malformed reference is a warning" "$report" 'criterion 4 has an unreadable `Test` reference'
@@ -5901,7 +6102,7 @@ t_report_directory_changes_and_grouped_criteria() {
   cat >> "factory/jobs/$id/build.md" <<'MD'
 
 ## Changes
-- `server/src/`, `messages`: Change the server and add translations for `4.1.3`.
+- `server/src/`, `messages`: Change the server and mention `server/src-extra/extra.py` for context.
 - stable: Claimed change to an untouched directory.
 
 ## Acceptance criteria
@@ -5911,7 +6112,7 @@ t_report_directory_changes_and_grouped_criteria() {
      - Also check translations.
        1. Test: `tests/test_slices.py::test_three`
 ### Slice 2
-2. [x] Second.
+1. [x] Second.
 
 - Test: `tests/test_slices.py::test_two`
 - Test: `tests/test_slices.py::test_three`
@@ -5922,7 +6123,7 @@ MD
   report=$(cat "factory/jobs/$id/round-1/report.md") || return 1
   check "first slice criterion and its continuation are read" "$report" 'Criterion 1, `tests/test_slices.py::test_one`.' &&
   check "nested list adds evidence to its parent" "$report" 'Criterion 1, `tests/test_slices.py::test_three`.' &&
-  check "second slice criterion is read" "$report" 'Criterion 2, `tests/test_slices.py::test_two`.' &&
+  check "duplicate numbers fall back to list position" "$report" 'Criterion 2, `tests/test_slices.py::test_two`.' &&
   check "trailing Test bullets belong to the last criterion" "$report" 'Criterion 2, `tests/test_slices.py::test_three`.' &&
   check "untouched directory contradicts the report" "$report" 'names `stable`, which the diff does not touch' &&
   check "a matching prefix outside the directory is not covered" "$report" 'changes `server/src-extra/extra.py` without an entry' &&
@@ -5945,7 +6146,7 @@ t_report_changes_basenames() {
 ## Changes
 - `history.ts` and `history.test.ts`
 - `constants.ts`
-- `app/constants.ts`
+- Updated `app/constants.ts` and consulted `legacy/constants.ts`.
 
 ## Acceptance criteria
 - [x] History works.
@@ -6299,7 +6500,7 @@ t_overlap_ignores_docs_and_honors_merge_order() {
   printf '# Spec\n\nEdit `src/shared.ts` and `src/other.ts`.\n' > "$spec"
   check "both shared paths are shown" "$(J next "$second")" "overlaps $first (src/other.ts, src/shared.ts)" &&
   check "both shared paths are saved" "$(field "$second" "d['history'][-1]['overlap_waits'][-1]['paths']")"     "['src/other.ts', 'src/shared.ts']" || return 1
-  printf '\n- #2: merge this job after #2.\n' >> "factory/jobs/$first/spec.md"
+  printf '\n- #2: merge this job after #99, #98, and #2 (see #5).\n- After #7 & #8 and #9 and before #10.\n- Merge after\n  #11 and after #12.\n' >> "factory/jobs/$first/spec.md"
   check "the predecessor can start despite overlap" "$(J next "$second")" "start: factory/bin/job start $second builder" &&
   (
     PYTHONDONTWRITEBYTECODE=1 python3 - "$first" <<'PY'
@@ -6307,6 +6508,7 @@ import sys
 sys.path.insert(0, "factory/bin")
 import job
 data = job.load(sys.argv[1])
+assert job.merge_after(data) == {"2", "7", "8", "9", "11", "12", "98", "99"}
 assert job.overlap(data) == ("002-two", ())
 PY
   )
@@ -6409,8 +6611,10 @@ t_browser_checked_criterion_requires_screenshot() {
   id=$(to_build 01 low none) || return 1
   d="factory/jobs/$id"
   build_commit "$id" change.py change && ready "$id" || return 1
-  printf '\n## Acceptance criteria\n1. [x] In isolated browser QA the verification link opened.\n' >> "$d/build.md"
-  check "READY refuses missing screenshot reference" "$(J advance "$id" gate 2>&1)" "cites no existing screenshot" || return 1
+  printf '\n## Acceptance criteria\n7. [x] In isolated browser QA the verification link opened.\n' >> "$d/build.md"
+  local error
+  error=$(J advance "$id" gate 2>&1)
+  check "READY names the numbered criterion" "$error" "criterion 7 was checked in a browser but cites no existing screenshot" || return 1
   printf '   - Screenshot: `round-1/screenshots/open link.png`\n' >> "$d/build.md"
   check "READY refuses reference to missing file" "$(J advance "$id" gate 2>&1)" "cites no existing screenshot" || return 1
   mkdir -p "$d/round-1/screenshots"
@@ -6419,10 +6623,11 @@ t_browser_checked_criterion_requires_screenshot() {
 }
 
 t_report_runner_lines_only() {
-  python3 - "$FACTORY_SRC/bin" <<'PYTEST'
+  python3 - "$FACTORY_SRC/bin" "$FACTORY_SRC/tests/fixtures/nerdround-140-repeat.log" <<'PYTEST'
 import sys
+from pathlib import Path
 sys.path.insert(0, sys.argv[1])
-from report_job import gate_log_evidence, runner_results
+from report_job import WEB_TEST_PATH, gate_log_evidence, runner_results
 log = """Repeat header: a.test.ts named check
 bun test b.test.ts
 b.test.ts:
@@ -6439,6 +6644,14 @@ assert evidence("b.test.ts", "named check") == "seen in the gate log (case passe
 assert evidence("b.test.ts", "other check") == "case failed in the gate log"
 assert evidence("c.test.ts", "named check") == "seen in the gate log (file passed)"
 assert evidence("d.test.ts", "named check") == "seen in the gate log (case passed)"
+archived = Path(sys.argv[2]).read_text()
+file = "apps/web/src/tests/profile-email-change-hint.test.tsx"
+listed = set(WEB_TEST_PATH.findall(archived))
+assert gate_log_evidence(archived, runner_results(archived), listed, file, "shows the hint in %s") == (
+    "file listed in the gate log (result unknown)")
+verbose = archived + "\n ✓ src/tests/profile-email-change-hint.test.tsx > Profile > shows the hint in de 5ms\n"
+assert gate_log_evidence(verbose, runner_results(verbose), listed, file, "shows the hint in %s") == (
+    "seen in the gate log (case passed)")
 PYTEST
 }
 

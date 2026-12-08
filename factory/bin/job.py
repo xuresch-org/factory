@@ -2023,7 +2023,10 @@ def maybe_fall_back(job, changes):
     fixes = job.get("ui_changes", 0)
     job["ui_changes"] = fixes + 1
     allowed = cfg.get("ui_fixes_before_fallback", 2)
-    last = fixes > 0 and lifecycle.rounds_left(job) == 1
+    last = fixes > 0 and lifecycle.rounds_left(job) == 1 and any(
+        set(owed_findings(job, lens)[1]) & set(open_findings(
+            job, lens, job["round"], round_dir(job) / f"review-{lens}.md"))
+        for lens in triggers)
     if fixes >= allowed or last:
         why = f"CHANGES from {', '.join(triggers)} in round {job['round']}"
         why += (f" after {allowed} fix round(s)" if fixes >= allowed
@@ -2035,13 +2038,25 @@ def maybe_escalate_builder(job):
     """Raise builder effort for the next round, after the UI fallback has had its turn."""
     cfg = CONFIG["builder"]
     escalation = cfg.get("escalate")
-    if not escalation or job["round"] < escalation["after_rounds"] or job.get("builder_pinned"):
+    builds = built_rounds(job)
+    if not escalation or builds < escalation["after_rounds"] or job.get("builder_pinned"):
         return
     builder, target = job["agents"]["builder"], escalation["to"]
     efforts = {effort: rank for rank, effort in enumerate(("minimal", "low", "medium", "high", "xhigh", "max", "ultra"))}
     if builder == cfg["fallback"] or efforts.get(builder.get("effort"), -1) >= efforts.get(target.get("effort"), -1):
         return
-    set_builder(job, target, f"builder effort escalated after {job['round']} rounds")
+    set_builder(job, target, f"builder effort escalated after {builds} rounds")
+
+
+def built_rounds(job):
+    history = job.get("history", ())
+    skipped = {h["round"] for h in history if h.get("builder_skipped")}
+    # Older spec rewinds did not mark the round they abandoned before build.
+    entered_build = {h["round"] for h in history if h["stage"] == "build"}
+    skipped.update(h["round"] for h in history if h.get("rewind")
+                   and h["stage"] in {"spec", "intake"} and 0 < h["round"] < job["round"]
+                   and h["round"] not in entered_build)
+    return job["round"] - len(skipped)
 
 
 def sync_with_base(job):
@@ -2574,7 +2589,7 @@ SCREENSHOT_REF = re.compile(
 def require_browser_screenshots(job, path):
     folder = path.parent.resolve()
     round_folder = round_dir(job).resolve()
-    for number, criterion in enumerate(report_job.acceptance_criteria(path.read_text()), 1):
+    for number, criterion in report_job.acceptance_criteria(path.read_text()):
         if not BROWSER_CHECK.search(criterion) or BROWSER_SKIPPED.search(criterion):
             continue
         candidates = [
@@ -2741,6 +2756,8 @@ def reset_after_feedback(job, round_limit, mode="rewind"):
             remember_reviewed(job)
         return
     reset_findings(job)
+    if mode == "rewind":
+        job.pop("ui_changes", None)
     job.pop("approved", None)
     if mode == "feedback" and CONFIG.get("review_skip"):
         if (job.get("review_head") and job["gate"] == "PASS" and job["reviews"]
@@ -2832,11 +2849,12 @@ def finish_transition(job, stage, reason):
     old = job["stage"]
     if stage == "needs-human" or stage in TERMINAL:
         archive_build(job)
-    after = hold_point(job, old, stage)
-    if after:
+    hold = hold_point(job, old, stage)
+    if hold:
+        after, cause = hold
         pause(job, after, stage)
         stage = "paused"
-        reason = f"paused after {after}: {spec_pause_reason(job) if after == 'spec' else reason}"
+        reason = f"paused after {after}: {cause}"
     elif stage == "build" and old in {"spec", "gate", "review", "approve", "needs-human", "merging"}:
         sync_with_base(job)  # a paused job syncs when it resumes
     if stage == "build" and old in {"spec", "paused"}:
@@ -2860,6 +2878,12 @@ def finish_transition(job, stage, reason):
         pass  # neither does a comment check
     close_overlap_waits(job)
     record_transition(job, reason)
+    if stage not in OVERLAP_STAGES and (old in OVERLAP_STAGES or stage in TERMINAL):
+        save(job)  # Make the new stage visible before rechecking the peers.
+        try:
+            wake_overlap_waiters(job)
+        except Exception:
+            pass  # A broken peer must not fail this transition.
     return job
 
 
@@ -3219,9 +3243,11 @@ def cmd_slice_done(job, k):
 def follow_ups(path):
     """Explicit `- <title>: <why>` bullets under `## Follow-ups`."""
     body = section(path, "Follow-ups") if path.is_file() else ""
+    types = "|".join(map(re.escape, CONFIG.get("commit_types") or jobfiles.COMMIT_TYPES))
+    bullet = re.compile(rf"^\s*[-*]\s+((?:(?:{types})(?:\([^)]+\))?!?:\s+)?[^:\n].*?)(?::\s+(.+))?$")
     out = []
     for line in (body or "").splitlines():
-        m = re.match(r"^\s*[-*]\s+(.+?)(?::\s+(.+))?$", line)
+        m = bullet.match(line)
         if not m:
             continue
         title = m[1].strip().rstrip(".")
@@ -3257,12 +3283,14 @@ def open_parent_follow_ups(job):
         folder = ticket_path(parent).parent
         issues = (local_issue(issue_key(str(path))) for path in folder.glob("[0-9]*.md"))
         reference = rf"(?<![\w/]){re.escape(parent)}\b"
-    existing, by_context = {}, {}
+    existing, by_context, by_number = {}, {}, {}
     for issue in issues:
         if ("pull_request" in issue or str(issue["number"]) == parent
                 or issue.get("state", "").upper() != "OPEN"):
             continue
         body = issue.get("body") or ""
+        key = str(issue["number"])
+        by_number[int(key.rsplit("/", 1)[-1])] = key
         key = re.search(r"<!-- factory:follow-up ([0-9a-f]{64}) -->", body)
         if key:
             existing[key[1]] = str(issue["number"])
@@ -3271,18 +3299,28 @@ def open_parent_follow_ups(job):
             existing[follow_up_key(parent, title)] = str(issue["number"])
             for context in follow_up_context(title, body):
                 by_context.setdefault(context, set()).add(str(issue["number"]))
-    return existing, by_context
+    return existing, by_context, by_number
 
 
 def follow_up_sources(job, include_reviews):
     folder = job_dir(job["id"])
-    yield folder / "intake.md"
+    yield folder / "intake.md", None
     if include_reviews:
+        latest = {}
+        for n in range(job["round"], job.get("findings_reset", 0), -1):
+            for path in sorted(round_dir(job, n).glob("review-*.md")):
+                if section(path, "Skipped") is not None:
+                    continue
+                if path.name not in latest:
+                    lens = path.stem.removeprefix("review-")
+                    latest[path.name] = set(open_findings(job, lens, n, path))
+                    yield path, None
+                elif latest[path.name]:
+                    yield path, latest[path.name]
         for n in range(1, job["round"] + 1):
-            rd = round_dir(job, n)
-            yield from sorted(rd.glob("review-*.md"))
-            yield from sorted(rd.glob("decision*.md"))
-        yield folder / "decision.md"
+            for path in sorted(round_dir(job, n).glob("decision*.md")):
+                yield path, None
+        yield folder / "decision.md", None
 
 
 def file_follow_up(job, title, body):
@@ -3309,24 +3347,34 @@ def create_follow_ups(job, include_reviews=False):
     done = {f.get("source_key") or follow_up_key(parent, f["title"]) for f in recorded}
     refs = {f["issue"] for f in recorded if f.get("issue")}
     pending = {}
-    for source in follow_up_sources(job, include_reviews):
+    for source, still_open in follow_up_sources(job, include_reviews):
         for title, why in follow_ups(source):
+            if still_open is not None and not still_open.intersection(re.findall(r"\bF\d+\b", f"{title} {why}".upper())):
+                continue
             key = follow_up_key(parent, title)
             if key not in done:
                 pending.setdefault(key, (title, why, source.relative_to(d)))
     if not pending:
         return []
-    existing, by_context = open_parent_follow_ups(job)
+    existing, by_context, by_number = open_parent_follow_ups(job)
     created = []
     for key, (title, why, source) in pending.items():
         contexts = follow_up_context(title, why)
+        numbers = set(re.findall(r"(?<![\w/&#])#(\d+)\b", f"{title} {why}"))
+        explicit = by_number.get(int(numbers.pop())) if len(numbers) == 1 else None
+        origin = f"Follow-up from {parent} (factory job {job['id']}, {source})."
+        if explicit:
+            TICKETS.comment(explicit, f"### {title}\n\n{origin}\n\n{why}".rstrip())
+            job.setdefault("follow_ups", []).append({"title": title, "issue": explicit, "source_key": key})
+            save(job)
+            refs.add(explicit)
+            continue
         ref = existing.get(key)
         if not ref:
             matches = {found for context in contexts for found in by_context.get(context, ())}
             if len(matches) == 1:
                 ref = matches.pop()
         if not ref:
-            origin = f"Follow-up from {parent} (factory job {job['id']}, {source})."
             why = why[:1].upper() + why[1:]
             body = f"<!-- factory:follow-up {key} -->\n\n{origin}\n\n{why}".rstrip()
             ref = file_follow_up(job, title, body)
@@ -3655,10 +3703,11 @@ def human_questions_prompt(job, items):
 
 
 def open_default_questions(job, *, record=False):
-    questions = default_questions(job)
+    all_questions = human_questions(job)
+    questions = {str(n): text for n, (text, safe) in enumerate(all_questions, 1) if safe}
     if not questions:
         return ""
-    items = needs_a_human(job)
+    items = [text for text, _ in all_questions]
     asked = job.get("human_asked") or {}
     replies = {}
     pattern = re.compile(r"^\s*(?:[-*]\s+)?(?:Q)?([1-9]\d*)[.:)]\s*(yes|no)\b", re.I)
@@ -3669,13 +3718,22 @@ def open_default_questions(job, *, record=False):
             if match := pattern.match(line):
                 replies[match[1]] = (match[2].lower(), accepted["by"])
     issue = fetch_issue(job["issue"])
+    accepted_path = job_dir(job["id"]) / "accepted.md"
+    history = accepted_path.read_text().splitlines() if accepted_path.exists() else []
+    other_open = len(questions) != len(items) or any(
+        not q.get("withdrawn") and not deviation_accepted(q["text"], history)
+        for q in (job.get("deviation_questions") or {}).values())
     if asked.get("items") == items:
         prompt = human_questions_prompt(job, items)
         asked_here = GITHUB  # local comments have no timestamp; use the question block as the boundary
+        last_factory_was_prompt = False
         for comment in issue["comments"]:
             body = comment["body"]
             if body.startswith(MARKER):
-                if not GITHUB and body.removeprefix(MARKER).lstrip().startswith(prompt + "\n"):
+                if not trusted(issue, comment):
+                    continue
+                last_factory_was_prompt = body.removeprefix(MARKER).lstrip().startswith(prompt + "\n")
+                if last_factory_was_prompt:
                     asked_here = True
                 continue
             if not asked_here or not trusted(issue, comment):
@@ -3685,8 +3743,10 @@ def open_default_questions(job, *, record=False):
             for line in answer_lines(comment["body"]):
                 if match := pattern.match(line):
                     replies[match[1]] = (match[2].lower(), comment["author"]["login"])
-    f = job_dir(job["id"]) / "accepted.md"
-    history = f.read_text().splitlines() if f.exists() else []
+                elif last_factory_was_prompt and not other_open and re.fullmatch(r"(?:yes|ja)[.!]?", line.strip(), re.I):
+                    open_numbers = [n for n in questions if replies.get(n, ("", ""))[0] != "yes"]
+                    if len(open_numbers) == 1:
+                        replies[open_numbers[0]] = ("yes", comment["author"]["login"])
     unresolved = []
     for number, text in questions.items():
         answer, author = replies.get(number, ("", ""))
@@ -3713,8 +3773,11 @@ def ask_human_early(job):
     if not default_questions(job) and any(a.get("after") == "spec" for a in job.get("accepted") or []):
         return
     at = now()
+    forms = " ".join(f"For item {n}, reply with **{n}: yes** or **{n}: no**."
+                     for n in default_questions(job))
     TICKETS.comment(job["issue"], human_questions_prompt(job, items)
-            + "\n\nReply here, numbered like the list. The build goes on meanwhile; an item still open "
+            + "\n\nReply here, numbered like the list. " + (forms + " " if forms else "")
+            + "The build goes on meanwhile. An item still open "
               "when the job is ready to merge stops it for you then.")
     job["human_asked"] = {"at": at, "items": items}
     notify(f"Factory: {job['id']} (#{job['issue']}) has {len(items)} question(s) for you",
@@ -3723,12 +3786,19 @@ def ask_human_early(job):
 
 
 DEVIATION_QUESTION = re.compile(r"^(\d+)\. Accept this deviation\? (.+)$", re.M)
+DEVIATION_WITHDRAWAL = re.compile(r"^D(\d+): withdrawn", re.M)
 DEVIATION_REPLY = re.compile(r"^D([1-9]\d*)\s*:\s*(yes|no)[.!]?$", re.I)
 DEVIATION_TEXT_REPLY = re.compile(r"^(yes|no|approved|rejected)\s*:\s*(.+)$", re.I)
 
 
 def deviation_key(text):
     return " ".join(text.split())
+
+
+def deviation_accepted(item, accepted):
+    key = deviation_key(item)
+    return any(key in deviation_key(line) for line in accepted
+               if not line.startswith("- Withdrawn deviation D"))
 
 
 def answer_lines(text):
@@ -3743,7 +3813,7 @@ def answer_lines(text):
 
 
 def record_deviation_answers(job, issue, items=()):
-    questions = job.get("deviation_questions") or {}
+    questions = {n: q for n, q in (job.get("deviation_questions") or {}).items() if not q.get("withdrawn")}
     texts = {deviation_key(item): item for item in items}
     texts.update((deviation_key(q["text"]), q["text"]) for q in questions.values())
     answers = {}
@@ -3775,29 +3845,47 @@ def record_deviation_answers(job, issue, items=()):
 
 
 def ask_deviations_early(job):
-    body = section(job_dir(job["id"]) / "build.md", "Deviations from spec") or ""
+    body = section(job_dir(job["id"]) / "build.md", "Deviations from spec")
+    if body is None:
+        return
     items = [re.sub(r"^(?:[-*+]|\d+[.)])\s+", "", line.strip()) for line in body.splitlines() if line.strip()]
     items = [item for item in items if item.rstrip(".").casefold() != "none"]
-    if not items:
+    if not items and not job.get("deviation_questions"):
         return
     issue = fetch_issue(job["issue"])
     questions = job.setdefault("deviation_questions", {})
     heading = f"### Factory: spec deviations in {job['id']}"
     for comment in issue["comments"]:
         text = comment["body"]
-        if (text.startswith(MARKER) and text.removeprefix(MARKER).lstrip().startswith(heading + "\n")
-                and trusted(issue, comment)):
-            for number, item in DEVIATION_QUESTION.findall(text):
+        if not text.startswith(MARKER) or not trusted(issue, comment):
+            continue
+        body = text.removeprefix(MARKER).lstrip()
+        if body.startswith(heading + "\n"):
+            for number, item in DEVIATION_QUESTION.findall(body):
                 questions.setdefault(number, {"text": item, "at": comment["createdAt"]})
+        elif body.startswith(f"### Factory: withdrawn spec deviations in {job['id']}\n"):
+            for number in DEVIATION_WITHDRAWAL.findall(body):
+                if number in questions:
+                    questions[number]["withdrawn"] = True
     record_deviation_answers(job, issue, items)
     path = job_dir(job["id"]) / "accepted.md"
     accepted = path.read_text().splitlines() if path.exists() else ()
-    covered = {deviation_key(q["text"]) for q in questions.values()}
+    current = {deviation_key(item) for item in items}
+    withdrawn = {n: q for n, q in questions.items() if not q.get("withdrawn")
+                 and deviation_key(q["text"]) not in current and not deviation_accepted(q["text"], accepted)}
+    if withdrawn:
+        TICKETS.comment(job["issue"], f"### Factory: withdrawn spec deviations in {job['id']}\n\n"
+                        + "\n".join(f"D{n}: withdrawn. The latest build no longer lists {q['text']}"
+                                    for n, q in withdrawn.items()))
+        for n, q in withdrawn.items():
+            q["withdrawn"] = True
+            append_acceptance(job, f"- Withdrawn deviation D{n}: {q['text']}\n")
+    covered = {deviation_key(q["text"]) for q in questions.values() if not q.get("withdrawn")}
     next_number = max(map(int, questions), default=0) + 1
     new = {}
     for item in items:
         key = deviation_key(item)
-        if key in covered or any(key in deviation_key(line) for line in accepted):
+        if key in covered or deviation_accepted(item, accepted):
             continue
         covered.add(key)
         new[str(next_number + len(new))] = {"text": item, "at": now()}
@@ -3808,6 +3896,9 @@ def ask_deviations_early(job):
                         + f"\n\nReply with `D{first}: yes` or `D{first}: no` for question {first}. "
                           "Use the number beside each item. Gate, review and CI continue meanwhile.")
         questions.update(new)
+        notify(f"Factory: {job['id']} (#{job['issue']}) has {len(new)} deviation question(s) for you",
+               f"Reply on the issue with D{first}: yes or D{first}: no. Gate, review and CI continue meanwhile.",
+               "default", link_of(job), ["question"])
 
 
 def refresh_deviation_answers(job, *, snapshot=False):
@@ -3824,8 +3915,10 @@ def refresh_deviation_answers(job, *, snapshot=False):
 
 def hold_point(job, old, stage):
     limit = CONFIG.get("max_cost_usd")
-    if limit and stage in BUDGETED and job.get("cost_usd", 0) > job.get("cost_allowance", limit):
-        return "budget"
+    allowance = job.get("cost_allowance", limit)
+    cost = job.get("cost_usd", 0)
+    if limit and stage in BUDGETED and cost > allowance:
+        return "budget", f"cost ${cost:.2f} exceeds the ${allowance:.2f} allowance"
     holds = set(job.get("holds") or [])  # the ticket asked for these: always
     hold = CONFIG.get("hold", {})
     if (job.get("intake") or {}).get("risk") in hold.get("after_spec_risk", []):
@@ -3834,13 +3927,13 @@ def hold_point(job, old, stage):
         if not hold.get("only_when_needed", True) or old != "spec" or needs_a_human(job):
             holds.add("spec")
     if old == "intake" and stage == "spec" and "intake" in holds:
-        return "intake"
+        return "intake", "ticket requests an intake hold"
     unmarked = any(not safe for _, safe in human_questions(job)) if old == "spec" and stage == "build" else False
     security = "security" in ((job.get("intake") or {}).get("surfaces") or [])
     if old == "spec" and stage == "build" and ("spec" in holds or unmarked or (security and needs_a_human(job))):
-        return "spec"
-    if old == "spec" and stage == "build" and new_dependencies(job):
-        return "dependencies"  # a human approves new dependencies before anything is built
+        return "spec", spec_pause_reason(job)
+    if old == "spec" and stage == "build" and (deps := new_dependencies(job)):
+        return "dependencies", f"new dependencies need approval: {', '.join(deps)}"
     return None
 
 
@@ -3988,6 +4081,7 @@ def cmd_resume(job, note=""):
 
 
 def cmd_rewind(job, target, text):
+    old = job["stage"]
     decision = lifecycle.decide(job, target=target, intent="rewind", max_rounds=CONFIG["max_rounds"])
     require(decision.action == "rewind", decision.reason)
     target = decision.stage
@@ -4013,6 +4107,13 @@ def cmd_rewind(job, target, text):
         job["intake"], job["agents"] = None, None
         write_issue_md(job)
     absorb_comments(job)
+    if job["round"] and (job["stage"] == "build" or
+                         (job.get("paused") or {}).get("resume") == "build"):
+        archive_build(job)
+        if not (round_dir(job) / "build.md").exists() and not any(
+                w["round"] == job["round"] for role, w in (job.get("workers") or {}).items()
+                if role == "builder" or role.startswith("builder-s")):
+            job["history"][-1]["builder_skipped"] = True
     if target in {"intake", "spec"}:
         archive_build(job)
         archive_decision(job)
@@ -4031,6 +4132,11 @@ def cmd_rewind(job, target, text):
     close_overlap_waits(job)
     record_transition(job, decision.reason, rewind=True)
     save(job)
+    if old in OVERLAP_STAGES and target not in OVERLAP_STAGES:
+        try:
+            wake_overlap_waiters(job)
+        except Exception:
+            pass  # A broken peer must not fail this rewind.
     role = {"intake": "intake", "spec": "spec", "build": "builder"}[target]
     how = (f"`job send {job['id']} builder` or `job start` it" if role == "builder" else f"`job start {job['id']} {role}`")
     if reopened:
@@ -6095,32 +6201,84 @@ def tree_path_kind(commit):
     return kinds.get
 
 
+def spec_tokens(line):
+    """Keep shell arguments out of path mentions, with inline code scoped locally."""
+    at_start = True
+    skip_segment = False
+    skip_argument = False
+    bare_git = False
+    bare_command = False
+    line = re.sub(r"^\s*(?:(?:[-*+]|\d+[.)])\s+)?(?:\[[ xX]\]\s+)?", "", line)
+    for code, bare in re.findall(r"`([^`]+)`|([^`]+)", line):
+        if code and skip_segment:
+            continue
+        start, skip, git = (True, False, False) if code else (at_start, skip_segment, bare_git)
+        command = bool(code) or bare_command
+        for token in re.findall(r"""&&|\|\||[|;]|"(?:\\.|[^"\\])*"|'[^']*'|[^\s|;&]+""", code or bare):
+            if token in {"&&", "||", "|", ";"}:
+                start, skip, skip_argument, git = True, False, False, False
+                command = bool(code)
+                continue
+            if skip:
+                continue
+            if (token == "--" and command) or (start and token in {"rg", "grep", "find"}) or (git and token == "grep"):
+                skip = True
+                continue
+            if start and token in {"git", "cd"}:
+                command = True
+            if skip_argument:
+                skip_argument = False
+            elif token in {"-C", "cd"}:
+                skip_argument = True
+            else:
+                yield token
+            git = start and token == "git"
+            start = False
+        if code:
+            at_start, bare_git = False, False
+        else:
+            at_start, skip_segment, bare_git, bare_command = start, skip, git, command
+
+
 def paths_in_spec(text, path_kind):
-    found = []
+    lines = []
     excluded = set()
     heading = ""
     for line in text.splitlines():
+        if not line.strip():
+            continue
         if line.startswith("## "):
             heading = line[3:].rstrip()
-            if heading == "Out of scope":
-                continue
-        if heading in {"Context", "Sources"}:
+            lines.append((0, False, False, ()))
+            continue
+        if heading in {"Assumptions", "Context", "Sources"} or re.match(
+                r"^\s*(?:(?:[-*+]|\d+[.)])\s+)?\**Operator prerequisites\s*\**:\**", line, re.I):
             continue
         out_of_scope = heading == "Out of scope"
-        skip_argument = False
-        for ticked, bare in re.findall(r"`([^`]+)`|([^\s`]+)", line):
-            for token in ticked.split() if ticked else [bare]:
-                if skip_argument:
-                    skip_argument = False
-                    continue
-                if token in {"-C", "cd"}:
-                    skip_argument = True
-                    continue
-                p = repo_path(token, path_kind, allow_top_level_dir=out_of_scope)
-                if p and out_of_scope:
-                    excluded.add(p)
-                elif p and p not in found:
-                    found.append(p)
+        paths = tuple(p for token in spec_tokens(line)
+                      if (p := repo_path(token, path_kind, allow_top_level_dir=out_of_scope)))
+        if out_of_scope:
+            excluded.update(paths)
+        else:
+            expanded = line.expandtabs(4)
+            indent = len(expanded) - len(expanded.lstrip())
+            bullet = bool(re.match(r"^\s*(?:[-*+]|\d+[.)])\s+", line))
+            introduces_list = not bullet and line.rstrip().endswith(":")
+            lines.append((indent, bullet, introduces_list, paths))
+    found = {}
+    for i, (indent, _, introduces_list, paths) in enumerate(lines):
+        if not any(p.endswith("/") for p in paths):
+            found.update(dict.fromkeys(paths))
+            continue
+        nearby = list(paths)
+        for child_indent, bullet, _, children in lines[i + 1:]:
+            if child_indent < indent or (child_indent == indent and not (introduces_list and bullet)):
+                break
+            if bullet:
+                nearby.extend(children)
+        for p in paths:
+            if not p.endswith("/") or not any(f.startswith(p) and not f.endswith("/") for f in nearby):
+                found[p] = None
     folders = tuple(p for p in excluded if p.endswith("/"))
     return [p for p in found if p not in excluded and not p.startswith(folders)]
 
@@ -6159,9 +6317,11 @@ def merge_after(job):
     if not spec.is_file():
         return set()
     text = spec.read_text()
-    explicit = re.findall(r"(?i)\bmerge(?: this job)?\s+after\s+#([1-9]\d*)\b", text)
-    shorthand = re.findall(r"(?im)^[ \t]*(?:[-*] +)?after\s+#([1-9]\d*)\b", text)
-    return set(explicit + shorthand)
+    issue = r"#[1-9]\d*\b"
+    separator = r"(?:[ \t]*,[ \t]*(?:and[ \t]+)?|[ \t]+(?:and|&)[ \t]+)"
+    tail = rf"{issue}(?:{separator}(?:after\s+)?{issue})*"
+    lists = re.findall(rf"(?im)(?:\bmerge(?: this job)?[ \t]+|^[ \t]*(?:[-*] +)?)after\s+({tail})", text)
+    return {match[1:] for refs in lists for match in re.findall(issue, refs)}
 
 
 def overlap_ignored(path):
@@ -6236,6 +6396,28 @@ def overlap_waits(job):
     return history[-1].get("overlap_waits", []) if history else []
 
 
+def wake_overlap_waiters(job):
+    if not CONFIG.get("overlap_wait", True):
+        return
+    for peer in peer_jobs():
+        if peer["stage"] != "build":
+            continue
+        for wait in overlap_waits(peer):
+            if "ended" in wait or wait["blocker"] != job["id"]:
+                continue
+            role = wait["role"]
+            slice_ = next((s for s in unfinished_slices(peer) if role == f"builder-s{s['n']}"), None)
+            if role != "builder" and slice_ is None:
+                continue
+            hit = overlap(peer, slice_)
+            if hit is None or hit[0] != job["id"]:
+                instruction = f"run job next {peer['id']}"
+                print(f"{job['id']}: overlap changed, {instruction}")
+                notify(f"Factory: overlap changed for {peer['id']}", instruction,
+                       "default", link_of(peer))
+                break
+
+
 def close_overlap_waits(job):
     for wait in overlap_waits(job):
         if "ended" not in wait:
@@ -6291,6 +6473,7 @@ def resume_after_ci(job, previous, head, from_merge):
         open_approval(job)
     stage = "merging" if from_merge else "approve"
     job["history"][-1]["builder_skipped"] = True
+    job["round_limit"] += 1
     finish_transition(job, stage, "CI: PASS before builder dispatch")
     save(sync(job))
     print(f"{job['id']}: CI passed on {head[:7]}; skipped the builder and moved to {job['stage']} "

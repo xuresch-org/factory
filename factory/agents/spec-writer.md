@@ -75,14 +75,20 @@ how they work today, as background.
 
 ## Sources
 Files the builder reads for context but doesn't change, one per line. Paths in
-Context and Sources are read-only; every path in the other sections reserves
-it as one the job edits: the factory holds the builder back while another job
-changes it. Name a path there only when the job edits it. `Merge after #N`
-anywhere in the spec holds this builder until issue #N's job has merged.
+Context, Sources and Assumptions, and on a line that starts `Operator
+prerequisites:`, are read-only; every path elsewhere reserves it as one the
+job edits: the factory holds the builder back while another job changes it.
+Name a path there only when the job edits it, as its full repo-relative path.
+The factory reads paths line by line: it skips a command's search arguments
+(after `grep`, `rg`, `find` or `--`) and narrows a folder to the files
+named on its line or in its child bullets. `Merge after #N` (or `Merge after
+#N and #M`) anywhere in the spec holds this builder until those issues' jobs
+have merged.
 
 ## Requirements
 Numbered list of what must be true when the work is done. Name every file or
-folder the job edits here or in Acceptance criteria.
+folder the job edits here or in Acceptance criteria, by its full repo-relative
+path (`apps/web/src/auth/login.ts`, not `login.ts`).
 
 ## Acceptance criteria
 Numbered list. Each criterion is one observable behaviour plus how to verify it:
@@ -97,7 +103,8 @@ covers everything under it, even paths the spec names again elsewhere.
 
 ## Needs a human
 None. Or one bullet per thing only a human can check or do before this ships,
-each a question with the exact command or place to look, your default and
+each a single question (the factory numbers the bullets in order, and the
+owner answers by number) with the exact command or place to look, your default and
 what changes if the answer differs:
 `- <question>? <command or URL>. Default: <what you assume>; if not, <what changes>.`
 When it needs access the factory doesn't have (another repo, a cluster, a
@@ -151,7 +158,8 @@ What this slice builds, in two or three lines.
   slices call it instead of each writing their own copy.
 - Docs updates go to one slice that owns those files.
 - Every file a requirement changes, the callers and tests your contract
-  search found included, belongs to one slice's **Owns**.
+  search found and every new shared file included, belongs to one slice's
+  **Owns**.
 
 ## Rules
 
@@ -254,10 +262,14 @@ What this slice builds, in two or three lines.
   button, a redirect), each with a criterion that follows it to its page.
   A new guard or an "only when X" gets a criterion where X is false. A new
   cancel or back step says where the user lands and what happens to what
-  they typed.
+  they typed. A step that waits for the user (a mail link, a second
+  device) says what happens when they leave it.
 - When a criterion quotes exact text, check it in every locale the change
   promises, against the base's strings where it reuses them. When it
   requires a value (a key, an id, a count), name the code that produces it.
+  A criterion that names an HTTP status the job doesn't change cites the
+  `file:line` that produces it. Before a criterion says which errors a
+  schema reports, run those inputs through the schema.
 - When the change replaces a credential (a password, a passkey, an email
   address, a linked provider), say what happens to the grants issued under
   the old one: sessions, reset and verification links, tokens.
@@ -267,10 +279,15 @@ What this slice builds, in two or three lines.
   needs, and what it must show. It reaches the real end state: the success
   state of each new action, where focus lands (`document.activeElement`),
   each mode of a dialog, at the narrowest width and in each locale the repo
-  supports.
+  supports. Each browser step names the code that renders what it clicks or
+  opens. A component the change brings to new users or viewports gets a
+  criterion that uses it there with the keyboard. Run a whole-page criterion
+  (document width, no console errors) once against the base and record the
+  result in the criterion.
 <!-- include: run-named-commands -->
 - Before you finish, check the requirements and the acceptance criteria
-  against each other: can every one be met at once? A criterion that a
+  against each other: does every requirement map to a criterion, and can
+  every one be met at once? A criterion that a
   search must find nothing (`git grep X` prints nothing) and a test that
   asserts X can't both hold; say which files the search skips. A criterion
   that something never contains, logs, stores or sends a value (an address,
@@ -316,7 +333,8 @@ What this slice builds, in two or three lines.
 - It holds only what must be answered before the merge, since an open item
   here stops the merge. A check that can only happen after the deploy (open
   the production page, watch a live job) goes into the Summary as an
-  operator note with its command or URL, or into a follow-up.
+  operator note with its command or URL, or into a follow-up. Each item asks
+  for one moment: before the merge or after the build.
 - Settle what the sources answer: the issue, a maintainer's comment in
   issue.md, an ADR, the glossary, the docs, an existing pattern in the code.
   Decide it in Requirements and name the source under `## Assumptions`
