@@ -5185,9 +5185,12 @@ t_builder_checks_use_job_base() {
   printf '{"message":{"content":"Job: %s. Branch: factory/%s-s1. Base: %s."}}\n' "$id" "$id" "$base" > "$transcript"
   printf '{"agent_transcript_path":"%s"}\n' "$transcript" | factory/bin/gate --hook || return 1
   (cd "$wt-s1" && FACTORY_JOB="$id" "$root/factory/bin/heavy" bash "$root/factory/checks.sh" &&
+    FACTORY_JOB="$id" "$root/factory/bin/heavy" bash -c 'bash "$1"' wrapped "$root/factory/checks.sh" &&
+    FACTORY_JOB="$id" FACTORY_HEAVY_SLOT=nested "$root/factory/bin/heavy" bash -c 'bash "$1"' wrapped "$root/factory/checks.sh" &&
     FACTORY_JOB="$id" FACTORY_BASE_REF=explicit FACTORY_HEAVY_SLOT=nested "$root/factory/bin/heavy" bash "$root/factory/checks.sh" &&
     "$root/factory/bin/heavy" bash "$root/factory/checks.sh") || return 1
-  diff -u <(printf '%s\n' "$wt:$base" "$wt-s1:$fork" "$wt-s1:$fork" "$wt-s1:explicit" "$wt-s1:unset") "$BASE_LOG"
+  (cd / && FACTORY_JOB="$id" FACTORY_HEAVY_SLOT=nested "$root/factory/bin/heavy" true) &&
+  diff -u <(printf '%s\n' "$wt:$base" "$wt-s1:$fork" "$wt-s1:$fork" "$wt-s1:$fork" "$wt-s1:$fork" "$wt-s1:explicit" "$wt-s1:unset") "$BASE_LOG"
 }
 
 t_readers_share_jobfiles() {  # job, gate (and --hook), route and report read job.json through jobfiles.py

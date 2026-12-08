@@ -203,11 +203,6 @@ def record_wait(repo, job, role, result, pool="heavy"):
             print(f"heavy: could not record wait: {exc}", file=sys.stderr)
 
 
-def runs_checks(argv):
-    command = argv[1:2] if Path(argv[0]).name in {"bash", "sh"} else argv[:1]
-    return bool(command and Path(command[0]).parts[-2:] == ("factory", "checks.sh"))
-
-
 def main(argv):
     if not argv or argv == ["--help"]:
         print(__doc__.strip(), file=sys.stdout if argv else sys.stderr)
@@ -222,20 +217,24 @@ def main(argv):
         env = os.environ.copy()
         job, role = env.get("FACTORY_JOB"), env.get("FACTORY_ROLE")
         nested = SLOT_ENVS[pool] in env
-        needs_base = job and "FACTORY_BASE_REF" not in env and runs_checks(argv)
+        needs_base = job and "FACTORY_BASE_REF" not in env
         if nested and not needs_base:
             os.execvpe(argv[0], argv, env)
         # Browser scripts can take heavy slots. Forbid the reverse order.
         if pool == "browser" and SLOT_ENVS["heavy"] in os.environ:
             raise ValueError("start the browser session before taking a heavy slot")
         cwd = Path.cwd()
-        repo = main_checkout(cwd)
-        if needs_base:
-            path = jobfiles.job_path(repo / "factory" / "jobs", job)
-            if path.is_file():
-                _, base_ref = jobfiles.builder_check_context(jobfiles.read_job(path), role=role, cwd=cwd)
-                if base_ref:
-                    env["FACTORY_BASE_REF"] = base_ref
+        try:
+            repo = main_checkout(cwd)
+            if needs_base:
+                path = jobfiles.job_path(repo / "factory" / "jobs", job)
+                if path.is_file():
+                    _, base_ref = jobfiles.builder_check_context(jobfiles.read_job(path), role=role, cwd=cwd)
+                    if base_ref:
+                        env["FACTORY_BASE_REF"] = base_ref
+        except (subprocess.CalledProcessError, OSError, ValueError, KeyError):
+            if not nested:
+                raise
         if nested:
             os.execvpe(argv[0], argv, env)
         config = json.loads((repo / "factory" / "config.json").read_text())
