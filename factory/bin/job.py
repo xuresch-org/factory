@@ -2878,6 +2878,9 @@ def finish_transition(job, stage, reason):
         pass  # neither does a comment check
     close_overlap_waits(job)
     record_transition(job, reason)
+    if stage not in OVERLAP_STAGES and (old in OVERLAP_STAGES or stage in TERMINAL):
+        save(job)  # Make the new stage visible before rechecking the peers.
+        wake_overlap_waiters(job)
     return job
 
 
@@ -4008,6 +4011,7 @@ def cmd_resume(job, note=""):
 
 
 def cmd_rewind(job, target, text):
+    old = job["stage"]
     decision = lifecycle.decide(job, target=target, intent="rewind", max_rounds=CONFIG["max_rounds"])
     require(decision.action == "rewind", decision.reason)
     target = decision.stage
@@ -4058,6 +4062,8 @@ def cmd_rewind(job, target, text):
     close_overlap_waits(job)
     record_transition(job, decision.reason, rewind=True)
     save(job)
+    if old in OVERLAP_STAGES and target not in OVERLAP_STAGES:
+        wake_overlap_waiters(job)
     role = {"intake": "intake", "spec": "spec", "build": "builder"}[target]
     how = (f"`job send {job['id']} builder` or `job start` it" if role == "builder" else f"`job start {job['id']} {role}`")
     if reopened:
@@ -6122,32 +6128,78 @@ def tree_path_kind(commit):
     return kinds.get
 
 
+def spec_tokens(line):
+    """Keep shell arguments out of path mentions, with inline code scoped locally."""
+    at_start = True
+    skip_segment = False
+    skip_argument = False
+    bare_git = False
+    line = re.sub(r"^\s*(?:(?:[-*+]|\d+[.)])\s+)?(?:\[[ xX]\]\s+)?", "", line)
+    for code, bare in re.findall(r"`([^`]+)`|([^`]+)", line):
+        if code and skip_segment:
+            continue
+        start, skip, git = (True, False, False) if code else (at_start, skip_segment, bare_git)
+        for token in re.findall(r"""&&|\|\||[|;]|"(?:\\.|[^"\\])*"|'[^']*'|[^\s|;&]+""", code or bare):
+            if token in {"&&", "||", "|", ";"}:
+                start, skip, skip_argument, git = True, False, False, False
+                continue
+            if skip:
+                continue
+            if token == "--" or (start and token in {"rg", "grep", "find"}) or (git and token == "grep"):
+                skip = True
+                continue
+            if skip_argument:
+                skip_argument = False
+            elif token in {"-C", "cd"}:
+                skip_argument = True
+            else:
+                yield token
+            git = start and token == "git"
+            start = False
+        if code:
+            at_start, bare_git = False, False
+        else:
+            at_start, skip_segment, bare_git = start, skip, git
+
+
 def paths_in_spec(text, path_kind):
-    found = []
+    lines = []
     excluded = set()
     heading = ""
     for line in text.splitlines():
+        if not line.strip():
+            continue
         if line.startswith("## "):
             heading = line[3:].rstrip()
-            if heading == "Out of scope":
-                continue
-        if heading in {"Context", "Sources"}:
+            lines.append((0, False, ()))
+            continue
+        if heading in {"Assumptions", "Context", "Sources"} or re.match(
+                r"^\s*(?:(?:[-*+]|\d+[.)])\s+)?\**Operator prerequisites\s*\**:\**", line, re.I):
             continue
         out_of_scope = heading == "Out of scope"
-        skip_argument = False
-        for ticked, bare in re.findall(r"`([^`]+)`|([^\s`]+)", line):
-            for token in ticked.split() if ticked else [bare]:
-                if skip_argument:
-                    skip_argument = False
-                    continue
-                if token in {"-C", "cd"}:
-                    skip_argument = True
-                    continue
-                p = repo_path(token, path_kind, allow_top_level_dir=out_of_scope)
-                if p and out_of_scope:
-                    excluded.add(p)
-                elif p and p not in found:
-                    found.append(p)
+        paths = tuple(p for token in spec_tokens(line)
+                      if (p := repo_path(token, path_kind, allow_top_level_dir=out_of_scope)))
+        if out_of_scope:
+            excluded.update(paths)
+        else:
+            expanded = line.expandtabs(4)
+            indent = len(expanded) - len(expanded.lstrip())
+            bullet = bool(re.match(r"^\s*(?:[-*+]|\d+[.)])\s+", line))
+            lines.append((indent, bullet, paths))
+    found = {}
+    for i, (indent, _, paths) in enumerate(lines):
+        if not any(p.endswith("/") for p in paths):
+            found.update(dict.fromkeys(paths))
+            continue
+        nearby = list(paths)
+        for child_indent, bullet, children in lines[i + 1:]:
+            if child_indent <= indent:
+                break
+            if bullet:
+                nearby.extend(children)
+        for p in paths:
+            if not p.endswith("/") or not any(f.startswith(p) and not f.endswith("/") for f in nearby):
+                found[p] = None
     folders = tuple(p for p in excluded if p.endswith("/"))
     return [p for p in found if p not in excluded and not p.startswith(folders)]
 
@@ -6186,9 +6238,10 @@ def merge_after(job):
     if not spec.is_file():
         return set()
     text = spec.read_text()
-    explicit = re.findall(r"(?i)\bmerge(?: this job)?\s+after\s+#([1-9]\d*)\b", text)
-    shorthand = re.findall(r"(?im)^[ \t]*(?:[-*] +)?after\s+#([1-9]\d*)\b", text)
-    return set(explicit + shorthand)
+    issue = r"#[1-9]\d*\b"
+    tail = rf"{issue}(?:(?:[ \t]*,[ \t]*(?:and[ \t]+)?|[ \t]+(?:and|&)[ \t]+){issue})*"
+    lists = re.findall(rf"(?im)(?:\bmerge(?: this job)?[ \t]+|^[ \t]*(?:[-*] +)?)after[ \t]+({tail})", text)
+    return {match[1:] for refs in lists for match in re.findall(issue, refs)}
 
 
 def overlap_ignored(path):
@@ -6261,6 +6314,28 @@ def overlap(job, slice_=None):
 def overlap_waits(job):
     history = job.get("history") or []
     return history[-1].get("overlap_waits", []) if history else []
+
+
+def wake_overlap_waiters(job):
+    if not CONFIG.get("overlap_wait", True):
+        return
+    for peer in peer_jobs():
+        if peer["stage"] != "build":
+            continue
+        for wait in overlap_waits(peer):
+            if "ended" in wait or wait["blocker"] != job["id"]:
+                continue
+            role = wait["role"]
+            slice_ = next((s for s in unfinished_slices(peer) if role == f"builder-s{s['n']}"), None)
+            if role != "builder" and slice_ is None:
+                continue
+            hit = overlap(peer, slice_)
+            if hit is None or hit[0] != job["id"]:
+                instruction = f"run job next {peer['id']}"
+                print(f"{job['id']}: overlap changed, {instruction}")
+                notify(f"Factory: overlap changed for {peer['id']}", instruction,
+                       "default", link_of(peer))
+                break
 
 
 def close_overlap_waits(job):

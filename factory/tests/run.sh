@@ -4049,13 +4049,39 @@ t_overlap_clears_when_merged() {
     "$(field "$B" "[(w['blocker'], w['path'], 'ended' in w) for w in d['history'][-1]['overlap_waits']]")" \
     "[('$A', 'src/a.ts', False)]" || return 1
   J advance "$A" approve >/dev/null; printf 'APPROVE\n\n## Why\nok\n' > "factory/jobs/$A/decision.md"
-  check "A merges" "$(J merge "$A")" "merged factory/$A" &&
+  local out
+  out=$(J merge "$A") &&
+  check "A merges" "$out" "merged factory/$A" &&
+  check "merging wakes B" "$out" "run job next $B" &&
   check "B starts after A merged" "$(J next "$B")" "$B: start: factory/bin/job start $B builder" &&
   check "start works" "$(J start "$B" builder)" "started builder" &&
   check "start keeps the closed wait with its timestamps" \
     "$(field "$B" "[(w['blocker'], w['path'], w['ended'] >= w['started']) for w in d['history'][-1]['overlap_waits']]")" \
     "[('$A', 'src/a.ts', True)]" &&
   check "B starts with the file A merged" "$(cat ".worktrees/$B/src/a.ts")" "a2"
+}
+
+t_overlap_wakes_after_escalation_or_rewind() {
+  local A B out inbox case
+  for case in escalation rewind pause; do
+    overlap_setup "overlap-wake-$case" || return 1
+    inbox="$PWD/../notifications"
+    notify_to "[{\"command\":\"cat >> $inbox\"}]"
+    check "records the wait" "$(J next "$B")" "wait: overlaps $A" || return 1
+    if [[ $case == escalation ]]; then
+      printf 'STATUS: BLOCKED\n\n## Blocked\nNeeds human input.\n' > "factory/jobs/$A/build.md"
+      out=$(J advance "$A" needs-human) || return 1
+    elif [[ $case == pause ]]; then
+      ready "$A"
+      set_config max_cost_usd -1
+      out=$(J advance "$A" gate) || return 1
+    else
+      out=$(printf 'Rewrite the spec\n' | J rewind "$A" spec) || return 1
+    fi
+    check "prints what to run after $case" "$out" "run job next $B" &&
+    check "notifies after $case" "$(cat "$inbox")" "run job next $B" &&
+    check "the waiter can start after $case" "$(J next "$B")" "$B: start:" || return 1
+  done
 }
 
 t_overlap_ignores_command_directories_and_sources() {
@@ -4087,7 +4113,36 @@ MD
   check "directories and sources don't cause a wait" "$(J next "$B")" "$B: start:" || return 1
   sed -i 's/^- Update .*$/- Verify the result./' "factory/jobs/$B/spec.md"
   build_commit "$A" sample.ts changed &&
-  check "a path after -- does cause a wait" "$(J next "$B")" "$B: wait: overlaps $A (sample.ts)"
+  check "a path after -- does not cause a wait" "$(J next "$B")" "$B: start:"
+}
+
+t_overlap_reserves_edit_paths_instead_of_search_roots() {
+  new_repo overlap-roots
+  jobpy '
+spec = """# Spec
+## Acceptance criteria
+11. `git grep -n "for now we just show pending" -- apps/web/src` prints nothing.
+- `rg --glob package.json example packages/api`
+- `find ignored/root -name foo && touch src/created.ts`
+- **Operator prerequisites:** Edit `outside/example.ts` by hand.
+grep "a | b" ignored/here.ts
+git grep word ignored/as-well.ts
+rg word `ignored/backticked.ts`
+## Changes
+- `apps/web/src`
+  - `apps/web/src/real.ts`
+- `same/line`: `same/line/real.ts`
+- Whole directory `keep/dir`.
+- `keep/dir/file.ts`
+- Update grep usage in `src/usage.ts`.
+## Assumptions
+- `assumed/other.ts`
+"""
+dirs = {"apps/web/src", "packages/api", "ignored/root", "same/line", "keep/dir"}
+assert j.paths_in_spec(spec, lambda p: "tree" if p in dirs else None) == [
+    "src/created.ts", "apps/web/src/real.ts", "same/line/real.ts",
+    "keep/dir/", "keep/dir/file.ts", "src/usage.ts"]
+'
 }
 
 t_overlap_ignores_context_and_excluded_paths() {
@@ -6333,7 +6388,7 @@ t_overlap_ignores_docs_and_honors_merge_order() {
   printf '# Spec\n\nEdit `src/shared.ts` and `src/other.ts`.\n' > "$spec"
   check "both shared paths are shown" "$(J next "$second")" "overlaps $first (src/other.ts, src/shared.ts)" &&
   check "both shared paths are saved" "$(field "$second" "d['history'][-1]['overlap_waits'][-1]['paths']")"     "['src/other.ts', 'src/shared.ts']" || return 1
-  printf '\n- #2: merge this job after #2.\n' >> "factory/jobs/$first/spec.md"
+  printf '\n- #2: merge this job after #99, #98, and #2 (see #5).\n- After #7 & #8 and #9 and before #10.\n' >> "factory/jobs/$first/spec.md"
   check "the predecessor can start despite overlap" "$(J next "$second")" "start: factory/bin/job start $second builder" &&
   (
     PYTHONDONTWRITEBYTECODE=1 python3 - "$first" <<'PY'
@@ -6341,6 +6396,7 @@ import sys
 sys.path.insert(0, "factory/bin")
 import job
 data = job.load(sys.argv[1])
+assert job.merge_after(data) == {"2", "7", "8", "9", "98", "99"}
 assert job.overlap(data) == ("002-two", ())
 PY
   )
