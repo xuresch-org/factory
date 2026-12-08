@@ -4124,6 +4124,20 @@ t_overlap_wakes_after_escalation_or_rewind() {
   done
 }
 
+t_overlap_wake_failure_keeps_transition_output() {
+  local A B out
+  overlap_setup overlap-wake-broken || return 1
+  printf 'STATUS: BLOCKED\n\n## Blocked\nNeeds human input.\n' > "factory/jobs/$A/build.md"
+  local broken='def bad_peers():
+    raise ValueError("unreadable peer")
+j.peer_jobs = bad_peers'
+  out=$(jobpy "$broken"$'\n'"j.main(['advance', '$A', 'needs-human'])") || return 1
+  check "advance reports the new stage" "$out" "$A: needs-human" || return 1
+  out=$(printf 'Rewrite the spec\n' | jobpy "$broken"$'\n'"j.main(['rewind', '$B', 'spec'])") || return 1
+  check "rewind reports the new stage" "$out" "$B: back to spec" &&
+  [[ $(field "$A" "d['stage']") == needs-human && $(field "$B" "d['stage']") == spec ]]
+}
+
 t_overlap_ignores_command_directories_and_sources() {
   new_repo overlap-sources; ticket 01 One; ticket 02 Two
   mkdir -p apps/web packages/api docs
@@ -4175,13 +4189,17 @@ rg word `ignored/backticked.ts`
 - Whole directory `keep/dir`.
 - `keep/dir/file.ts`
 - Update grep usage in `src/usage.ts`.
+- Update the login form -- `apps/web/src/login.tsx`.
+Files in `other/forms/`:
+- `other/forms/form.tsx`
+git diff -- `ignored/pathspec.ts`
 ## Assumptions
 - `assumed/other.ts`
 """
 dirs = {"apps/web/src", "packages/api", "ignored/root", "same/line", "keep/dir"}
 assert j.paths_in_spec(spec, lambda p: "tree" if p in dirs else None) == [
     "src/created.ts", "apps/web/src/real.ts", "same/line/real.ts",
-    "keep/dir/", "keep/dir/file.ts", "src/usage.ts"]
+    "keep/dir/", "keep/dir/file.ts", "src/usage.ts", "apps/web/src/login.tsx", "other/forms/form.tsx"]
 '
 }
 
@@ -4656,7 +4674,11 @@ t_deviation_is_withdrawn_and_can_be_asked_again() {
   check "unanswered deviation notifies" "$(cat "$inbox")" "1 deviation question(s)" &&
   factory/bin/gate "$id" >/dev/null && J advance "$id" review >/dev/null || return 1
   review "$id" 1 code CHANGES
-  J advance "$id" build >/dev/null && ready "$id" && J advance "$id" gate >/dev/null &&
+  J advance "$id" build >/dev/null && ready "$id" || return 1
+  jobpy "data = j.load('$id'); j.ask_deviations_early(data); assert not data['deviation_questions']['1'].get('withdrawn')" &&
+  ! grep -q 'D1: withdrawn' "$issue" || return 1
+  printf '\n## Deviations from spec\nNone.\n' >> "$jd/build.md"
+  J advance "$id" gate >/dev/null &&
   check "withdraws the unanswered question" "$(cat "$issue")" "D1: withdrawn" &&
   check "records the withdrawal for approval" "$(cat "$jd/accepted.md")" "Withdrawn deviation D1" &&
   factory/bin/gate "$id" >/dev/null && J advance "$id" review >/dev/null || return 1

@@ -2880,7 +2880,10 @@ def finish_transition(job, stage, reason):
     record_transition(job, reason)
     if stage not in OVERLAP_STAGES and (old in OVERLAP_STAGES or stage in TERMINAL):
         save(job)  # Make the new stage visible before rechecking the peers.
-        wake_overlap_waiters(job)
+        try:
+            wake_overlap_waiters(job)
+        except Exception:
+            pass  # A broken peer must not fail this transition.
     return job
 
 
@@ -3842,7 +3845,9 @@ def record_deviation_answers(job, issue, items=()):
 
 
 def ask_deviations_early(job):
-    body = section(job_dir(job["id"]) / "build.md", "Deviations from spec") or ""
+    body = section(job_dir(job["id"]) / "build.md", "Deviations from spec")
+    if body is None:
+        return
     items = [re.sub(r"^(?:[-*+]|\d+[.)])\s+", "", line.strip()) for line in body.splitlines() if line.strip()]
     items = [item for item in items if item.rstrip(".").casefold() != "none"]
     if not items and not job.get("deviation_questions"):
@@ -4128,7 +4133,10 @@ def cmd_rewind(job, target, text):
     record_transition(job, decision.reason, rewind=True)
     save(job)
     if old in OVERLAP_STAGES and target not in OVERLAP_STAGES:
-        wake_overlap_waiters(job)
+        try:
+            wake_overlap_waiters(job)
+        except Exception:
+            pass  # A broken peer must not fail this rewind.
     role = {"intake": "intake", "spec": "spec", "build": "builder"}[target]
     how = (f"`job send {job['id']} builder` or `job start` it" if role == "builder" else f"`job start {job['id']} {role}`")
     if reopened:
@@ -6199,20 +6207,25 @@ def spec_tokens(line):
     skip_segment = False
     skip_argument = False
     bare_git = False
+    bare_command = False
     line = re.sub(r"^\s*(?:(?:[-*+]|\d+[.)])\s+)?(?:\[[ xX]\]\s+)?", "", line)
     for code, bare in re.findall(r"`([^`]+)`|([^`]+)", line):
         if code and skip_segment:
             continue
         start, skip, git = (True, False, False) if code else (at_start, skip_segment, bare_git)
+        command = bool(code) or bare_command
         for token in re.findall(r"""&&|\|\||[|;]|"(?:\\.|[^"\\])*"|'[^']*'|[^\s|;&]+""", code or bare):
             if token in {"&&", "||", "|", ";"}:
                 start, skip, skip_argument, git = True, False, False, False
+                command = bool(code)
                 continue
             if skip:
                 continue
-            if token == "--" or (start and token in {"rg", "grep", "find"}) or (git and token == "grep"):
+            if (token == "--" and command) or (start and token in {"rg", "grep", "find"}) or (git and token == "grep"):
                 skip = True
                 continue
+            if start and token in {"git", "cd"}:
+                command = True
             if skip_argument:
                 skip_argument = False
             elif token in {"-C", "cd"}:
@@ -6224,7 +6237,7 @@ def spec_tokens(line):
         if code:
             at_start, bare_git = False, False
         else:
-            at_start, skip_segment, bare_git = start, skip, git
+            at_start, skip_segment, bare_git, bare_command = start, skip, git, command
 
 
 def paths_in_spec(text, path_kind):
@@ -6236,7 +6249,7 @@ def paths_in_spec(text, path_kind):
             continue
         if line.startswith("## "):
             heading = line[3:].rstrip()
-            lines.append((0, False, ()))
+            lines.append((0, False, False, ()))
             continue
         if heading in {"Assumptions", "Context", "Sources"} or re.match(
                 r"^\s*(?:(?:[-*+]|\d+[.)])\s+)?\**Operator prerequisites\s*\**:\**", line, re.I):
@@ -6250,15 +6263,16 @@ def paths_in_spec(text, path_kind):
             expanded = line.expandtabs(4)
             indent = len(expanded) - len(expanded.lstrip())
             bullet = bool(re.match(r"^\s*(?:[-*+]|\d+[.)])\s+", line))
-            lines.append((indent, bullet, paths))
+            introduces_list = not bullet and line.rstrip().endswith(":")
+            lines.append((indent, bullet, introduces_list, paths))
     found = {}
-    for i, (indent, _, paths) in enumerate(lines):
+    for i, (indent, _, introduces_list, paths) in enumerate(lines):
         if not any(p.endswith("/") for p in paths):
             found.update(dict.fromkeys(paths))
             continue
         nearby = list(paths)
-        for child_indent, bullet, children in lines[i + 1:]:
-            if child_indent <= indent:
+        for child_indent, bullet, _, children in lines[i + 1:]:
+            if child_indent < indent or (child_indent == indent and not (introduces_list and bullet)):
                 break
             if bullet:
                 nearby.extend(children)
