@@ -3676,10 +3676,11 @@ def human_questions_prompt(job, items):
 
 
 def open_default_questions(job, *, record=False):
-    questions = default_questions(job)
+    all_questions = human_questions(job)
+    questions = {str(n): text for n, (text, safe) in enumerate(all_questions, 1) if safe}
     if not questions:
         return ""
-    items = needs_a_human(job)
+    items = [text for text, _ in all_questions]
     asked = job.get("human_asked") or {}
     replies = {}
     pattern = re.compile(r"^\s*(?:[-*]\s+)?(?:Q)?([1-9]\d*)[.:)]\s*(yes|no)\b", re.I)
@@ -3690,13 +3691,22 @@ def open_default_questions(job, *, record=False):
             if match := pattern.match(line):
                 replies[match[1]] = (match[2].lower(), accepted["by"])
     issue = fetch_issue(job["issue"])
+    accepted_path = job_dir(job["id"]) / "accepted.md"
+    history = accepted_path.read_text().splitlines() if accepted_path.exists() else []
+    other_open = len(questions) != len(items) or any(
+        not q.get("withdrawn") and not deviation_accepted(q["text"], history)
+        for q in (job.get("deviation_questions") or {}).values())
     if asked.get("items") == items:
         prompt = human_questions_prompt(job, items)
         asked_here = GITHUB  # local comments have no timestamp; use the question block as the boundary
+        last_factory_was_prompt = False
         for comment in issue["comments"]:
             body = comment["body"]
             if body.startswith(MARKER):
-                if not GITHUB and body.removeprefix(MARKER).lstrip().startswith(prompt + "\n"):
+                if not trusted(issue, comment):
+                    continue
+                last_factory_was_prompt = body.removeprefix(MARKER).lstrip().startswith(prompt + "\n")
+                if last_factory_was_prompt:
                     asked_here = True
                 continue
             if not asked_here or not trusted(issue, comment):
@@ -3706,8 +3716,10 @@ def open_default_questions(job, *, record=False):
             for line in answer_lines(comment["body"]):
                 if match := pattern.match(line):
                     replies[match[1]] = (match[2].lower(), comment["author"]["login"])
-    f = job_dir(job["id"]) / "accepted.md"
-    history = f.read_text().splitlines() if f.exists() else []
+                elif last_factory_was_prompt and not other_open and line.strip().casefold() in {"yes", "ja"}:
+                    open_numbers = [n for n in questions if replies.get(n, ("", ""))[0] != "yes"]
+                    if len(open_numbers) == 1:
+                        replies[open_numbers[0]] = ("yes", comment["author"]["login"])
     unresolved = []
     for number, text in questions.items():
         answer, author = replies.get(number, ("", ""))
@@ -3734,8 +3746,11 @@ def ask_human_early(job):
     if not default_questions(job) and any(a.get("after") == "spec" for a in job.get("accepted") or []):
         return
     at = now()
+    forms = " ".join(f"For item {n}, reply with **{n}: yes** or **{n}: no**."
+                     for n in default_questions(job))
     TICKETS.comment(job["issue"], human_questions_prompt(job, items)
-            + "\n\nReply here, numbered like the list. The build goes on meanwhile; an item still open "
+            + "\n\nReply here, numbered like the list. " + (forms + " " if forms else "")
+            + "The build goes on meanwhile. An item still open "
               "when the job is ready to merge stops it for you then.")
     job["human_asked"] = {"at": at, "items": items}
     notify(f"Factory: {job['id']} (#{job['issue']}) has {len(items)} question(s) for you",
@@ -3744,12 +3759,19 @@ def ask_human_early(job):
 
 
 DEVIATION_QUESTION = re.compile(r"^(\d+)\. Accept this deviation\? (.+)$", re.M)
+DEVIATION_WITHDRAWAL = re.compile(r"^D(\d+): withdrawn", re.M)
 DEVIATION_REPLY = re.compile(r"^D([1-9]\d*)\s*:\s*(yes|no)[.!]?$", re.I)
 DEVIATION_TEXT_REPLY = re.compile(r"^(yes|no|approved|rejected)\s*:\s*(.+)$", re.I)
 
 
 def deviation_key(text):
     return " ".join(text.split())
+
+
+def deviation_accepted(item, accepted):
+    key = deviation_key(item)
+    return any(key in deviation_key(line) for line in accepted
+               if not line.startswith("- Withdrawn deviation D"))
 
 
 def answer_lines(text):
@@ -3764,7 +3786,7 @@ def answer_lines(text):
 
 
 def record_deviation_answers(job, issue, items=()):
-    questions = job.get("deviation_questions") or {}
+    questions = {n: q for n, q in (job.get("deviation_questions") or {}).items() if not q.get("withdrawn")}
     texts = {deviation_key(item): item for item in items}
     texts.update((deviation_key(q["text"]), q["text"]) for q in questions.values())
     answers = {}
@@ -3799,26 +3821,42 @@ def ask_deviations_early(job):
     body = section(job_dir(job["id"]) / "build.md", "Deviations from spec") or ""
     items = [re.sub(r"^(?:[-*+]|\d+[.)])\s+", "", line.strip()) for line in body.splitlines() if line.strip()]
     items = [item for item in items if item.rstrip(".").casefold() != "none"]
-    if not items:
+    if not items and not job.get("deviation_questions"):
         return
     issue = fetch_issue(job["issue"])
     questions = job.setdefault("deviation_questions", {})
     heading = f"### Factory: spec deviations in {job['id']}"
     for comment in issue["comments"]:
         text = comment["body"]
-        if (text.startswith(MARKER) and text.removeprefix(MARKER).lstrip().startswith(heading + "\n")
-                and trusted(issue, comment)):
-            for number, item in DEVIATION_QUESTION.findall(text):
+        if not text.startswith(MARKER) or not trusted(issue, comment):
+            continue
+        body = text.removeprefix(MARKER).lstrip()
+        if body.startswith(heading + "\n"):
+            for number, item in DEVIATION_QUESTION.findall(body):
                 questions.setdefault(number, {"text": item, "at": comment["createdAt"]})
+        elif body.startswith(f"### Factory: withdrawn spec deviations in {job['id']}\n"):
+            for number in DEVIATION_WITHDRAWAL.findall(body):
+                if number in questions:
+                    questions[number]["withdrawn"] = True
     record_deviation_answers(job, issue, items)
     path = job_dir(job["id"]) / "accepted.md"
     accepted = path.read_text().splitlines() if path.exists() else ()
-    covered = {deviation_key(q["text"]) for q in questions.values()}
+    current = {deviation_key(item) for item in items}
+    withdrawn = {n: q for n, q in questions.items() if not q.get("withdrawn")
+                 and deviation_key(q["text"]) not in current and not deviation_accepted(q["text"], accepted)}
+    if withdrawn:
+        TICKETS.comment(job["issue"], f"### Factory: withdrawn spec deviations in {job['id']}\n\n"
+                        + "\n".join(f"D{n}: withdrawn. The latest build no longer lists {q['text']}"
+                                    for n, q in withdrawn.items()))
+        for n, q in withdrawn.items():
+            q["withdrawn"] = True
+            append_acceptance(job, f"- Withdrawn deviation D{n}: {q['text']}\n")
+    covered = {deviation_key(q["text"]) for q in questions.values() if not q.get("withdrawn")}
     next_number = max(map(int, questions), default=0) + 1
     new = {}
     for item in items:
         key = deviation_key(item)
-        if key in covered or any(key in deviation_key(line) for line in accepted):
+        if key in covered or deviation_accepted(item, accepted):
             continue
         covered.add(key)
         new[str(next_number + len(new))] = {"text": item, "at": now()}
@@ -3829,6 +3867,9 @@ def ask_deviations_early(job):
                         + f"\n\nReply with `D{first}: yes` or `D{first}: no` for question {first}. "
                           "Use the number beside each item. Gate, review and CI continue meanwhile.")
         questions.update(new)
+        notify(f"Factory: {job['id']} (#{job['issue']}) has {len(new)} deviation question(s) for you",
+               f"Reply on the issue with D{first}: yes or D{first}: no. Gate, review and CI continue meanwhile.",
+               "default", link_of(job), ["question"])
 
 
 def refresh_deviation_answers(job, *, snapshot=False):

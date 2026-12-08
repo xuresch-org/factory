@@ -4535,6 +4535,7 @@ t_gh_needs_a_human_asked_early() {
   J advance "$id" build >/dev/null || return 1
   check "posted when the build starts" "$(grep -A1 '^issue comment 1' "$GH_LOG" | tail -1)" "### Factory: questions for a human while $id builds" &&
   check "with the item" "$(cat "$GH_LOG")" "1. Is the flag on in production?" &&
+  check "with numbered reply forms" "$(cat "$GH_LOG")" "**1: yes** or **1: no**" &&
   check "recorded" "$(field "$id" "d['human_asked']['items'][0]")" "Is the flag on" || return 1
   local n; n=$(grep -c '^issue comment 1' "$GH_LOG")
   printf 'STATUS: BLOCKED\n\n## Summary\n- x\n' > "factory/jobs/$id/build.md"
@@ -4600,6 +4601,48 @@ t_local_spec_deviations_are_asked_early() {
   review "$id" 1 code PASS
   J advance "$id" approve >/dev/null &&
   check "an explicit no stays a no in accepted.md" "$(cat "$jd/accepted.md")" 'answered D1: no for R1: The flag defaults to off.'
+}
+
+t_deviation_is_withdrawn_and_can_be_asked_again() {
+  new_repo deviation-withdrawn; ticket 01 One; commit_all
+  local id jd inbox="$PWD/../notifications" issue=.scratch/f/issues/01-t.md
+  notify_to "[{\"command\":\"cat >> $inbox\"}]"
+  id=$(to_build 01 low none) && build_commit "$id" y.txt change || return 1
+  jd="factory/jobs/$id"
+  ready "$id"
+  printf '\n## Deviations from spec\n- Changed the default.\n' >> "$jd/build.md"
+  J advance "$id" gate >/dev/null &&
+  check "issue shows the numbered reply" "$(cat "$issue")" "D1: yes" &&
+  check "unanswered deviation notifies" "$(cat "$inbox")" "1 deviation question(s)" &&
+  factory/bin/gate "$id" >/dev/null && J advance "$id" review >/dev/null || return 1
+  review "$id" 1 code CHANGES
+  J advance "$id" build >/dev/null && ready "$id" && J advance "$id" gate >/dev/null &&
+  check "withdraws the unanswered question" "$(cat "$issue")" "D1: withdrawn" &&
+  check "records the withdrawal for approval" "$(cat "$jd/accepted.md")" "Withdrawn deviation D1" &&
+  factory/bin/gate "$id" >/dev/null && J advance "$id" review >/dev/null || return 1
+  review "$id" 2 code CHANGES
+  J advance "$id" build >/dev/null && ready "$id" || return 1
+  printf '\n## Deviations from spec\n- Changed the default.\n' >> "$jd/build.md"
+  J advance "$id" gate >/dev/null &&
+  check "returning deviation receives a fresh number" "$(cat "$issue")" "D2: yes"
+}
+
+t_lone_default_answer_needs_one_open_question_and_its_prompt() {
+  new_repo lone-default; ticket 01 One; commit_all
+  local id dir
+  id=$(J create f/01) || return 1
+  dir="factory/jobs/$id"
+  printf '# Spec\n\n## Needs a human\n- First? Default builds: yes\n- Second? Default builds: yes\n' > "$dir/spec.md"
+  jobpy "data = j.load('$id'); j.ask_human_early(data); j.save(data)" &&
+  printf 'yes\n' | J reply f/01 >/dev/null &&
+  jobpy "assert j.open_default_questions(j.load('$id')).count('(unanswered)') == 2" &&
+  printf '1: yes\nja\n' | J reply f/01 >/dev/null &&
+  jobpy "assert not j.open_default_questions(j.load('$id'))" &&
+  printf '2: no\n' | J reply f/01 >/dev/null &&
+  jobpy "assert '(default declined)' in j.open_default_questions(j.load('$id'))" &&
+  jobpy "j.TICKETS.comment('f/01', '### Factory: unrelated prompt')" &&
+  printf 'yes\n' | J reply f/01 >/dev/null &&
+  jobpy "assert '(default declined)' in j.open_default_questions(j.load('$id'))"
 }
 
 t_gh_no_pr_ci_skips_grace() {
