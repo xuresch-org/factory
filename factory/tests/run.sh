@@ -1042,6 +1042,46 @@ MD
   check "the marker found the retitled issue" "$(field "$id" "[f['issue'] for f in d['follow_ups']]")" "['3', '5', '6']"
 }
 
+t_follow_ups_keep_titles_and_skip_resolved_reviews() {
+  new_gh_repo followups-filtered; gh_issue 1 Parent; gh_issue 8 Existing
+  local id dir
+  id=$(J create 1) || return 1
+  dir="factory/jobs/$id"
+  mkdir "$dir/round-1" "$dir/round-2"
+  cat > "$dir/round-1/review-code.md" <<'MD'
+VERDICT: CHANGES
+
+## Findings
+F1 [should] A bug.
+F2 [should] Another bug.
+
+## Follow-ups
+- fix(web): Already fixed: This was F1.
+- fix(web): Still open: F2 asks for this.
+MD
+  cat > "$dir/round-2/review-code.md" <<'MD'
+VERDICT: CHANGES
+
+## Earlier findings
+F1 resolved: Fixed.
+F2 still open: Still a bug.
+
+## Follow-ups
+- fix(web): Keep the title: Explain why.
+- fix(api): Add the missing case to #8: Please use the shared fixture.
+MD
+  job_set "$id" "d['round'] = 2"
+  jobpy "j.create_follow_ups(j.load('$id'), include_reviews=True)" &&
+  jobpy "j.create_follow_ups(j.load('$id'), include_reviews=True)" &&
+  check "the prefix stays in the title" "$(cat "$GH/issue-9.json")" '"title": "fix(web): Keep the title"' &&
+  check "earlier follow-up survives for an open finding" "$(cat "$GH/issue-10.json")" '"title": "fix(web): Still open"' &&
+  check "only two issues created" "$(grep -c '^issue create' "$GH_LOG")" "2" &&
+  check "comments on the unrelated open issue once" "$(grep -c '^issue comment 8 ' "$GH_LOG")" "1" &&
+  check "records the reused issue" \
+    "$(field "$id" "[(f['title'], f['issue']) for f in d['follow_ups']]")" \
+    "('fix(api): Add the missing case to #8', '8')"
+}
+
 t_hold_resume_rewind_route() {
   new_repo steer; ticket 01 Risky; commit_all
   local id; id=$(J create f/01); intake "$id" high none

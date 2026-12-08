@@ -3240,9 +3240,11 @@ def cmd_slice_done(job, k):
 def follow_ups(path):
     """Explicit `- <title>: <why>` bullets under `## Follow-ups`."""
     body = section(path, "Follow-ups") if path.is_file() else ""
+    types = "|".join(map(re.escape, CONFIG.get("commit_types") or jobfiles.COMMIT_TYPES))
+    bullet = re.compile(rf"^\s*[-*]\s+((?:(?:{types})\([^)]+\)!?:\s+)?[^:\n].*?)(?::\s+(.+))?$")
     out = []
     for line in (body or "").splitlines():
-        m = re.match(r"^\s*[-*]\s+(.+?)(?::\s+(.+))?$", line)
+        m = bullet.match(line)
         if not m:
             continue
         title = m[1].strip().rstrip(".")
@@ -3278,12 +3280,14 @@ def open_parent_follow_ups(job):
         folder = ticket_path(parent).parent
         issues = (local_issue(issue_key(str(path))) for path in folder.glob("[0-9]*.md"))
         reference = rf"(?<![\w/]){re.escape(parent)}\b"
-    existing, by_context = {}, {}
+    existing, by_context, by_number = {}, {}, {}
     for issue in issues:
         if ("pull_request" in issue or str(issue["number"]) == parent
                 or issue.get("state", "").upper() != "OPEN"):
             continue
         body = issue.get("body") or ""
+        key = str(issue["number"])
+        by_number[int(key.rsplit("/", 1)[-1])] = key
         key = re.search(r"<!-- factory:follow-up ([0-9a-f]{64}) -->", body)
         if key:
             existing[key[1]] = str(issue["number"])
@@ -3292,18 +3296,28 @@ def open_parent_follow_ups(job):
             existing[follow_up_key(parent, title)] = str(issue["number"])
             for context in follow_up_context(title, body):
                 by_context.setdefault(context, set()).add(str(issue["number"]))
-    return existing, by_context
+    return existing, by_context, by_number
 
 
 def follow_up_sources(job, include_reviews):
     folder = job_dir(job["id"])
-    yield folder / "intake.md"
+    yield folder / "intake.md", None
     if include_reviews:
+        latest = {}
+        for n in range(job["round"], job.get("findings_reset", 0), -1):
+            for path in sorted(round_dir(job, n).glob("review-*.md")):
+                if section(path, "Skipped") is not None:
+                    continue
+                if path.name not in latest:
+                    lens = path.stem.removeprefix("review-")
+                    latest[path.name] = set(open_findings(job, lens, n, path))
+                    yield path, None
+                elif latest[path.name]:
+                    yield path, latest[path.name]
         for n in range(1, job["round"] + 1):
-            rd = round_dir(job, n)
-            yield from sorted(rd.glob("review-*.md"))
-            yield from sorted(rd.glob("decision*.md"))
-        yield folder / "decision.md"
+            for path in sorted(round_dir(job, n).glob("decision*.md")):
+                yield path, None
+        yield folder / "decision.md", None
 
 
 def file_follow_up(job, title, body):
@@ -3330,24 +3344,34 @@ def create_follow_ups(job, include_reviews=False):
     done = {f.get("source_key") or follow_up_key(parent, f["title"]) for f in recorded}
     refs = {f["issue"] for f in recorded if f.get("issue")}
     pending = {}
-    for source in follow_up_sources(job, include_reviews):
+    for source, still_open in follow_up_sources(job, include_reviews):
         for title, why in follow_ups(source):
+            if still_open is not None and not still_open.intersection(re.findall(r"\bF\d+\b", f"{title} {why}".upper())):
+                continue
             key = follow_up_key(parent, title)
             if key not in done:
                 pending.setdefault(key, (title, why, source.relative_to(d)))
     if not pending:
         return []
-    existing, by_context = open_parent_follow_ups(job)
+    existing, by_context, by_number = open_parent_follow_ups(job)
     created = []
     for key, (title, why, source) in pending.items():
         contexts = follow_up_context(title, why)
+        numbers = set(re.findall(r"(?<![\w/&#])#(\d+)\b", f"{title} {why}"))
+        explicit = by_number.get(int(numbers.pop())) if len(numbers) == 1 else None
+        origin = f"Follow-up from {parent} (factory job {job['id']}, {source})."
+        if explicit:
+            TICKETS.comment(explicit, f"### {title}\n\n{origin}\n\n{why}".rstrip())
+            job.setdefault("follow_ups", []).append({"title": title, "issue": explicit, "source_key": key})
+            save(job)
+            refs.add(explicit)
+            continue
         ref = existing.get(key)
         if not ref:
             matches = {found for context in contexts for found in by_context.get(context, ())}
             if len(matches) == 1:
                 ref = matches.pop()
         if not ref:
-            origin = f"Follow-up from {parent} (factory job {job['id']}, {source})."
             why = why[:1].upper() + why[1:]
             body = f"<!-- factory:follow-up {key} -->\n\n{origin}\n\n{why}".rstrip()
             ref = file_follow_up(job, title, body)

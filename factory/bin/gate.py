@@ -116,13 +116,12 @@ def strip_trailers(worktree, base_ref, branch, push):
     return len(dirty)
 
 
-COMMIT_TYPES = ["feat", "fix", "docs", "style", "refactor", "perf", "test", "build", "ci", "chore", "revert"]
 MAX_SUBJECT = 72
 
 
 def subject_problem(subject):
     """Why a commit subject or PR title isn't a Conventional Commits line, or None."""
-    types = CONFIG.get("commit_types") or COMMIT_TYPES
+    types = CONFIG.get("commit_types") or jobfiles.COMMIT_TYPES
     if not re.match(rf"^({'|'.join(map(re.escape, types))})(\([^)]+\))?!?: \S.*", subject):
         return f"isn't `<type>(<scope>): <summary>` with a type from {', '.join(types)}"
     if len(subject) > MAX_SUBJECT:
