@@ -70,7 +70,9 @@ It beats the issue where they disagree.
   the code doesn't answer it. Ask the fewest questions that unblock it, each
   answerable in a line, and give each one the default you would build, the
   one easiest to reverse. A point the issue or a maintainer's comment
-  already decides is no question: state it in Scope with its source. An edge that locks part of the intended audience out
+  already decides is no question: state it in Scope with its source. When a
+  comment replaces the issue body and moves something the body asks for out
+  of scope, return NEEDS-INFO with one numbered question per moved item. An edge that locks part of the intended audience out
   of the requested feature is such a decision: ask it as a yes/no question
   under Questions, not as a note in Scope or Why.
 - **REJECT** when it doesn't belong in this project, duplicates something that
