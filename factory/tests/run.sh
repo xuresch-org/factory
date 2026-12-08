@@ -6026,7 +6026,7 @@ t_report_parameterized_failed_and_unreadable_evidence() {
   printf "test('only in the source', () => {})\n" > web/src/unknown.test.ts
   printf "test('has a failure', () => {})\n" > web/src/broken.test.ts
   cat >> factory/checks.sh <<'SH'
-printf '%s\n' ' ✓ src/panels.test.ts (2 tests)' ' ✓ src/editor.test.ts (1 test)' \
+printf '%s\n' ' ✓ src/panels.test.ts > Panels > opens in en 12ms' ' ✓ src/editor.test.ts > Editor > can edit in de 5ms' \
   ' FAIL  src/broken.test.ts > has a failure' 'Discovered src/unknown.test.ts'
 exit 1
 SH
@@ -6040,8 +6040,8 @@ SH
 - `web/src/panels.ts`
 
 ## Acceptance criteria
-1. [x] Open the panel. Test `web/src/panels.test.ts::opens in en`
-   - Test web/src/editor.test.ts::can edit in de
+7. [x] Open the panel. Test `web/src/panels.test.ts::opens in %s`
+   - Test web/src/editor.test.ts::can edit in $locale
 2. [x] Unknown evidence. Test: `web/src/unknown.test.ts::only in the source`
 3. [x] Failed file. Test: `web/src/broken.test.ts::has a failure`
 4. [x] Bad reference. Test: `unknown`
@@ -6050,9 +6050,9 @@ MD
   factory/bin/gate "$id" >/dev/null
   [[ $? == 1 ]] || return 1
   report=$(cat "factory/jobs/$id/round-1/report.md") || return 1
-  check "both rendered templates match their source and package-relative passes" "$report" 'REPORT: 0 contradictions' &&
-  check "reference without a colon" "$report" 'Criterion 1, `web/src/panels.test.ts::opens in en`. file exists on branch, name found in file, file unchanged, seen in the gate log (file passed).' &&
-  check "nested bare reference" "$report" 'Criterion 1, `web/src/editor.test.ts::can edit in de`. file exists on branch, name found in file, file unchanged, seen in the gate log (file passed).' &&
+  check "both templates match their source and package-relative passes" "$report" 'REPORT: 0 contradictions' &&
+  check "uses the explicit numeral and the expanded result" "$report" 'Criterion 7, `web/src/panels.test.ts::opens in %s`. file exists on branch, name found in file, file unchanged, seen in the gate log (case passed).' &&
+  check "nested bare reference" "$report" 'Criterion 7, `web/src/editor.test.ts::can edit in $locale`. file exists on branch, name found in file, file unchanged, seen in the gate log (case passed).' &&
   check "a missing result remains unknown" "$report" "file listed in the gate log (result unknown)" &&
   check "a failed case is reported separately" "$report" 'case failed in the gate log' &&
   check "the malformed reference is a warning" "$report" 'criterion 4 has an unreadable `Test` reference'
@@ -6073,7 +6073,7 @@ t_report_directory_changes_and_grouped_criteria() {
   cat >> "factory/jobs/$id/build.md" <<'MD'
 
 ## Changes
-- `server/src/`, `messages`: Change the server and add translations for `4.1.3`.
+- `server/src/`, `messages`: Change the server and mention `server/src-extra/extra.py` for context.
 - stable: Claimed change to an untouched directory.
 
 ## Acceptance criteria
@@ -6582,8 +6582,10 @@ t_browser_checked_criterion_requires_screenshot() {
   id=$(to_build 01 low none) || return 1
   d="factory/jobs/$id"
   build_commit "$id" change.py change && ready "$id" || return 1
-  printf '\n## Acceptance criteria\n1. [x] In isolated browser QA the verification link opened.\n' >> "$d/build.md"
-  check "READY refuses missing screenshot reference" "$(J advance "$id" gate 2>&1)" "cites no existing screenshot" || return 1
+  printf '\n## Acceptance criteria\n7. [x] In isolated browser QA the verification link opened.\n' >> "$d/build.md"
+  local error
+  error=$(J advance "$id" gate 2>&1)
+  check "READY names the numbered criterion" "$error" "criterion 7 was checked in a browser but cites no existing screenshot" || return 1
   printf '   - Screenshot: `round-1/screenshots/open link.png`\n' >> "$d/build.md"
   check "READY refuses reference to missing file" "$(J advance "$id" gate 2>&1)" "cites no existing screenshot" || return 1
   mkdir -p "$d/round-1/screenshots"
@@ -6592,10 +6594,11 @@ t_browser_checked_criterion_requires_screenshot() {
 }
 
 t_report_runner_lines_only() {
-  python3 - "$FACTORY_SRC/bin" <<'PYTEST'
+  python3 - "$FACTORY_SRC/bin" "$FACTORY_SRC/tests/fixtures/nerdround-140-repeat.log" <<'PYTEST'
 import sys
+from pathlib import Path
 sys.path.insert(0, sys.argv[1])
-from report_job import gate_log_evidence, runner_results
+from report_job import WEB_TEST_PATH, gate_log_evidence, runner_results
 log = """Repeat header: a.test.ts named check
 bun test b.test.ts
 b.test.ts:
@@ -6612,6 +6615,14 @@ assert evidence("b.test.ts", "named check") == "seen in the gate log (case passe
 assert evidence("b.test.ts", "other check") == "case failed in the gate log"
 assert evidence("c.test.ts", "named check") == "seen in the gate log (file passed)"
 assert evidence("d.test.ts", "named check") == "seen in the gate log (case passed)"
+archived = Path(sys.argv[2]).read_text()
+file = "apps/web/src/tests/profile-email-change-hint.test.tsx"
+listed = set(WEB_TEST_PATH.findall(archived))
+assert gate_log_evidence(archived, runner_results(archived), listed, file, "shows the hint in %s") == (
+    "file listed in the gate log (result unknown)")
+verbose = archived + "\n ✓ src/tests/profile-email-change-hint.test.tsx > Profile > shows the hint in de 5ms\n"
+assert gate_log_evidence(verbose, runner_results(verbose), listed, file, "shows the hint in %s") == (
+    "seen in the gate log (case passed)")
 PYTEST
 }
 

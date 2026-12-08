@@ -2589,7 +2589,7 @@ SCREENSHOT_REF = re.compile(
 def require_browser_screenshots(job, path):
     folder = path.parent.resolve()
     round_folder = round_dir(job).resolve()
-    for number, criterion in enumerate(report_job.acceptance_criteria(path.read_text()), 1):
+    for number, criterion in report_job.acceptance_criteria(path.read_text()):
         if not BROWSER_CHECK.search(criterion) or BROWSER_SKIPPED.search(criterion):
             continue
         candidates = [
