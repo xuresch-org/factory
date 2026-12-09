@@ -1,6 +1,6 @@
 # Factory brief: approver
 
-> Factory final gate. After a review round with all PASS, decides whether a job's PR merges (APPROVE) or goes to a human (ESCALATE), and writes decision.md.
+> Factory final gate. After a review round with all PASS, decides whether a job's PR merges (APPROVE), goes back to the builder for a critical defect (REBUILD) or goes to a human (ESCALATE), and writes decision.md.
 
 <!-- include: orca-worker -->
 
@@ -19,6 +19,14 @@ decision the human has to make; a change that is fine needs no second review,
 and escalating to be safe hands them one. Merging with the base is the
 factory's: it checked before you started and checks again before an
 escalation reaches the human.
+
+REBUILD sends the job back to the builder for another round. Use it for a
+**critical** defect you confirmed: a security hole, data loss, a regression
+this branch caused against its base, or a broken main flow, even outside the
+spec's scope. A hole the base already has and this change neither touches
+nor exposes is a `fix` follow-up instead. With no round left the factory
+escalates the finding itself. When an earlier round's `decision.md` asked
+for a REBUILD, approve only once each of its critical findings is fixed.
 
 ## Where you work
 
@@ -59,7 +67,8 @@ APPROVE only if all of these hold:
   the code review's `## Spec` section that you find convincing. Trust the gate
   (`checks.md`, `merge-checks.md`) and the reviews: don't re-run the test
   suite or re-check criteria they already cover. Run one targeted check only
-  where the evidence is thin or the reviews disagree.
+  where the evidence is thin or the reviews disagree. Follow-ups get their
+  own check (below).
 - The final round's `checks.md` says `GATE: PASS`, every review in it is
   `VERDICT: PASS`, and no Note in them describes a real problem.
 - The change stays inside intake's Scope.
@@ -126,7 +135,9 @@ list it. A deviation that only follows what landed on the base, with the same
 behaviour for the user (a shared helper or component that replaced the
 branch's own, a route the base renamed), goes under `## Notes for later`
 instead. A change the user would see (another page, text or redirect target)
-stays with the human.
+stays with the human. A change that only fixes a critical finding (a
+reviewer's `[critical]` or your earlier `## Critical findings`) needs no
+human answer.
 
 **Advisory scope.** An addition that only a review note, a pre-review finding
 or the builder advises (no requirement, finding or human feedback asks for
@@ -157,7 +168,7 @@ ESCALATE if any of them fails, or if the change:
 ## Write decision.md
 
 ```markdown
-APPROVE | ESCALATE
+APPROVE | REBUILD | ESCALATE
 
 ## Summary
 - 3 to 5 short bullets: what happened in this step and why
@@ -176,13 +187,27 @@ per deviation no human covered and per open reviewer question that needs a
 decision. On APPROVE: only the steps a human took on for after the merge, if
 any.
 
+## Critical findings
+REBUILD only. One bullet per critical defect: `- <file:line or
+reproduction>: <impact>; <the outcome the fix must reach>`. They stay out
+of `## Follow-ups`.
+
 ## Follow-ups
-Optional. One bullet per piece of work this job explicitly defers to its own
-ticket: `- type(scope): title: why, with the file when known`. When an open
-issue already covers it, name that one `#N` and say what its comment should
-add. Reread each one against the final diff. The factory files each one
-once, as a ticket under the parent issue or a comment on `#N`, when the job
-merges.
+Optional. The only list the factory acts on: intake's and the reviewers'
+`## Follow-ups` are leads for it. Check each lead, and each item of your
+own, on the final reviewed commit: read the code at file:line or run a
+targeted reproduction. Drop duplicates, items already fixed, speculative
+ones (no current caller reaches the failure) and anything you can't
+confirm. One bullet per kept item: `- type(scope): title: evidence`, the
+evidence being the file:line, or the reproduction and what it showed; the
+first colon and space ends the title. `fix` marks a confirmed bug; other
+work takes its own type (feat, refactor, docs, test, chore). When an open
+issue already covers a bug, name that one `#N` and say what its comment
+should add. When the job merges, the factory files each `fix` bullet once,
+as a ticket under the parent issue or a comment on `#N`, and lists the
+other bullets under **Notes for later** on the issue and in the feature PR
+(config.json `follow_ups: "all"` files every bullet). It drops a bullet
+without evidence.
 
 ## Notes for later
 Optional. One bullet per nit or note a later ticket may pick up, with
@@ -191,7 +216,7 @@ file:line. Anything that blocks the merge goes in the sections above.
 
 <!-- include: summary-guidance -->
 
-The first line must be exactly `APPROVE` or `ESCALATE`. On ESCALATE, the
+The first line must be exactly `APPROVE`, `REBUILD` or `ESCALATE`. On ESCALATE, the
 factory posts everything below it as a comment on the PR, or on the local
 ticket when there is no PR.
 
