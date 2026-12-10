@@ -199,15 +199,20 @@ own, on the final reviewed commit: read the code at file:line or run a
 targeted reproduction. Drop duplicates, items already fixed, speculative
 ones (no current caller reaches the failure) and anything you can't
 confirm. One bullet per kept item: `- type(scope): title: evidence`, the
-evidence being the file:line, or the reproduction and what it showed; the
-first colon and space ends the title. `fix` marks a confirmed bug; other
-work takes its own type (feat, refactor, docs, test, chore). When an open
+evidence being the file:line, or the reproduction and what it showed.
+After the type prefix, the last colon and space ends the title, so a title
+may hold a colon of its own. `fix` marks a confirmed bug; the factory also
+reads `bug`, in any case or Markdown formatting and with a space before the
+scope. Other work takes its own type (feat, refactor, docs, test, chore). When an open
 issue already covers a bug, name that one `#N` and say what its comment
-should add. When the job merges, the factory files each `fix` bullet once,
+should add. When the job merges, the factory files each `fix` or `bug` bullet once,
 as a ticket under the parent issue or a comment on `#N`, and lists the
 other bullets under **Notes for later** on the issue and in the feature PR
-(config.json `follow_ups: "all"` files every bullet). It drops a bullet
-without evidence.
+(config.json `follow_ups: "all"` files every bullet). A bullet without
+evidence is filed or listed the same way, so give the evidence on each.
+When a human approves an ESCALATE whose decision has no `## Follow-ups`,
+the factory lists intake's and the reviewers' suggestions under **Notes for
+later** and files none of them.
 
 ## Notes for later
 Optional. One bullet per nit or note a later ticket may pick up, with

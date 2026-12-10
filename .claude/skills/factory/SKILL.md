@@ -621,9 +621,13 @@ ticket of the feature is open.
 On `merged` the script posts a summary on the issue (what changed, why it was
 approved, what a human accepted, follow-ups, and any problems on the way) and
 closes it, also when a human approved the merge or merged the PR by hand.
-Follow-ups come only from the approver's `## Follow-ups`: each `fix` bullet
-becomes an issue (config.json `follow_ups: "all"`: every bullet), and the
-rest appear under Notes for later in that summary and the feature PR.
+Follow-ups come only from the approver's `## Follow-ups`: each `fix` or
+`bug` bullet becomes an issue or a comment on the open issue it names
+(config.json `follow_ups: "all"`: every bullet), and the rest appear under
+Notes for later in that summary and the feature PR. When a human approves an
+escalation whose decision has no `## Follow-ups`, intake's and the
+reviewers' suggestions appear under Notes for later in either mode, and
+none is filed.
 The gate strips `Co-Authored-By` and "Generated with" lines from the job's
 commits; nobody co-authors a factory job.
 
