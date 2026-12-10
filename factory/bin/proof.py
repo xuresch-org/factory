@@ -158,9 +158,10 @@ class EvidenceBranch:
 
 def render(path, record, captions, links):
     fields = jobfiles.header(path)
-    lines = ["## Proof", "", f"**{record['state']}** — {record['why']}"]
+    lines = ["## Proof", "", f"**{record['state']}** on `{record['head'][:7]}` — {record['why']}"]
     before = fields.get("BEFORE")
-    if before and fields.get("KIND") == "changed":
+    changed = fields.get("KIND", "").lower() == "changed"
+    if before and changed:
         lines += [f"Before: {before} ({fields.get('BASE', 'unknown')})."]
     if steps := jobfiles.section(path, "Steps"):
         lines += ["", "### Steps", "", steps]
@@ -179,7 +180,7 @@ def render(path, record, captions, links):
             paired.setdefault(int(match[2]), {}).setdefault(match[1], []).append(item)
         else:
             other.append(item)
-    if paired and fields.get("KIND") == "changed":
+    if paired and changed:
         lines += ["", "| Before | After |", "| --- | --- |"]
         for _, row in sorted(paired.items()):
             cells = ["<br>".join(row.get(side, [])) or "—" for side in ("before", "after")]

@@ -504,6 +504,7 @@ live on the orphan branch `factory-evidence` (config.json `proof_evidence:
 "off"` posts text only); `proof_max_minutes` caps the prover. The
 `factory/proof` status is the factory's own, never a CI check: don't read it
 as CI or make it a required check.
+See `factory/bin/job evidence-prune <days>` in INSTALL.md when the evidence branch needs pruning.
 
 **approve.** `job start <id> approver`, and `advance <id> needs-human` after an
 ESCALATE, first check that the branch merges with the base. On a conflict they

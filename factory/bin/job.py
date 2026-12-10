@@ -2433,9 +2433,9 @@ def publish_proof(job, path, record):
     state, head = record["state"], record["head"]
     if not GITHUB:
         TICKETS.comment(job["issue"], f"### Factory proof\n\n**{state}** — {record['why']}")
-        return
+        return True
     if not job.get("pr"):
-        return
+        return True
     captions = proof.evidence(path)
     links = {}
     if CONFIG.get("proof_evidence", "branch") == "branch":
@@ -2448,16 +2448,20 @@ def publish_proof(job, path, record):
         except (OSError, ValueError, Refused, RuntimeError, subprocess.SubprocessError) as e:
             print(f"{job['id']}: couldn't publish proof evidence, posting text: {e}", file=sys.stderr)
     marker = "<!-- factory:proof -->"
+    posted = True
     try:
         update_pr_block(job, marker, "<!-- /factory:proof -->", proof.render(path, record, captions, links))
     except (OSError, ValueError, Refused) as e:
         print(f"{job['id']}: couldn't update the PR's Proof section: {e}", file=sys.stderr)
+        posted = False
     description = {"PROVEN": "proven", "BLOCKED": "blocked: not proven", "FAILED": "main claim failed"}[state]
     try:
         gh("api", f"repos/{{owner}}/{{repo}}/statuses/{head}", "-f", f"context={proof.CONTEXT}",
            "-f", f"state={'failure' if state == 'FAILED' else 'success'}", "-f", f"description={description}")
     except (OSError, Refused) as e:
         print(f"{job['id']}: couldn't post the proof status: {e}", file=sys.stderr)
+        posted = False
+    return posted
 
 
 def record_proof(job):
@@ -2465,12 +2469,11 @@ def record_proof(job):
     cleanup_proof_base(job)
     if not record or record == job.get("proof"):
         return
-    job["proof"] = record
-    if record["state"] != "skipped":
-        try:
-            publish_proof(job, proof_path(job), record)
-        except (OSError, ValueError, Refused) as e:
-            print(f"{job['id']}: couldn't post proof: {e}", file=sys.stderr)
+    try:
+        if record["state"] == "skipped" or publish_proof(job, proof_path(job), record):
+            job["proof"] = record
+    except (OSError, ValueError, Refused) as e:
+        print(f"{job['id']}: couldn't post proof: {e}", file=sys.stderr)
 
 
 def cmd_evidence_prune(value):
@@ -2588,12 +2591,12 @@ def observe_transition(job, target=None, *, reading=None, review_ci=None):
         return facts(reviews=verdicts, dirty=dirty, head=head, disputes=disputes, review_ci=review_ci)
     if stage == "approve":
         record = proof_record(job)
-        if record is None:
-            return facts(proof=jobfiles.PENDING)
-        if record["state"] != "skipped" and (job.get("workers") or {}).get("prover"):
+        if (record is None or record["state"] != "skipped") and (job.get("workers") or {}).get("prover"):
             state, _ = step_report(job, "prover", proof_path(job), entered(job))
             if state == "running":
                 return facts(problem="the prover is still running")
+        if record is None:
+            return facts(proof=jobfiles.PENDING)
         if record["state"] == "FAILED":
             return facts(proof="FAILED", dirty=bool(git(job, "status", "--porcelain").stdout.strip()),
                          head=git(job, "rev-parse", "HEAD").stdout.strip())
@@ -4425,6 +4428,11 @@ def cmd_rewind(job, target, text):
     target = decision.stage
     if not text.strip():
         die("say why on stdin: it goes to the agent as feedback")
+    if old == "approve" and (job.get("workers") or {}).get("prover"):
+        state, worker = step_report(job, "prover", proof_path(job), entered(job))
+        if state == "running":
+            print(f"{job['id']}: rewinding while the prover is still running (dispatch {worker['dispatch']})",
+                  file=sys.stderr)
     if job["stage"] in WAITING | {"paused"}:
         try:
             require_slot(job["id"])
@@ -6980,9 +6988,9 @@ def start_worker(job, role, extra):
         kind, skipped = proof_requirement(job)
         require(kind, f"proof skipped: {skipped}")
         path = proof_path(job)
-        _, worker = step_report(job, "prover", path, entered(job))
-        require(not worker and not proof.result(path, job.get("review_head")),
-                f"proof already started or reported; see `job next {job['id']}`")
+        state, _ = step_report(job, "prover", path, entered(job))
+        require(state != "running" and not proof.result(path, job.get("review_head")),
+                f"proof is running or already reported; see `job next {job['id']}`")
         path.parent.mkdir(parents=True, exist_ok=True)
         base_where, base_head = prepare_proof_base(job) if kind == "changed" else (None, None)
         lines.append(proof_environment(job, base_where, base_head))
@@ -7244,7 +7252,8 @@ def build_message(job):
         msg = f"Finish the slice leftovers in round-{n}/slice-leftovers.md and record slice evidence in build.md."
     elif (rd / "merge-back.md").exists():
         msg = f"Read round-{n}/merge-back.md and base-sync.md, fix it, and update build.md."
-    elif first_line(round_dir(job, n - 1) / "proof" / "proof.md") == "PROOF: FAILED":
+    elif (before.get("stage") == "approve"
+          and first_line(round_dir(job, n - 1) / "proof" / "proof.md") == "PROOF: FAILED"):
         msg = (f"Fix the failure in round-{n - 1}/proof/proof.md under `## Failure`, "
                "push, and update build.md.")
     elif before.get("stage") == "approve" and first_line(d / "decision.md") == "REBUILD":

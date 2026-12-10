@@ -174,8 +174,12 @@ if args[:2] == ["pr", "view"]:
             {"name": "tests", "status": "COMPLETED", "conclusion": "SUCCESS"},
         ]}))
 elif args[:2] == ["pr", "edit"]:
+    if (root / "reject-pr-edit").exists():
+        sys.exit("temporary PR edit error")
     body.write_text(args[-1])
 elif args[0] == "api":
+    if (root / "reject-status").exists():
+        sys.exit("temporary status error")
     with (root / "statuses").open("a") as out:
         print(" ".join(args), file=out)
 else:
@@ -216,6 +220,48 @@ else:
     def next(self):
         return factory.next_approve(self.job, 1)[0]
 
+    @staticmethod
+    def finish(job, stage, _reason):
+        job["stage"] = stage
+        job["history"].append({"stage": stage, "round": job["round"], "t": 2})
+        return job
+
+    def test_proof_gates_approval_and_records_result_before_merging(self):
+        self.spec("new")
+        (self.folder / "decision.md").write_text("APPROVE\n")
+        facts = factory.observe_transition(self.job, "merging")
+        self.assertEqual(facts.proof, factory.jobfiles.PENDING)
+        decision = decide(self.job, facts, target="merging")
+        self.assertEqual(decision.action, "refuse")
+        self.assertIn("needs a proof report", decision.reason)
+        factory.note_worker(self.job, "prover", "test-dispatch", "started")
+        with patch.object(factory, "dispatch_state", return_value="running"):
+            for has_report in (False, True):
+                if has_report:
+                    self.report("PROVEN")
+                facts = factory.observe_transition(self.job, "merging")
+                decision = decide(self.job, facts, target="merging")
+                self.assertEqual((decision.action, decision.reason), ("refuse", "the prover is still running"))
+        facts = factory.observe_transition(self.job, "merging")
+        self.assertEqual(facts.proof, "PROVEN")
+        decision = decide(self.job, facts, target="merging")
+        self.assertEqual(decision.stage, "merging")
+        self.assertEqual(decision.effects[:2], (Effect("record_proof"), Effect("record_approval", ("approver",))))
+
+    def test_prover_can_restart_after_settling_without_a_valid_report(self):
+        self.spec("new")
+        factory.note_worker(self.job, "prover", "test-dispatch", "started")
+        with patch.object(factory, "dispatch_state", return_value="running"):
+            with self.assertRaisesRegex(factory.Refused, "proof is running"):
+                factory.start_worker(self.job, "prover", "")
+        self.report("PROVEN", head=self.base)
+        with patch.object(factory, "job_brief", return_value=self.folder / "prover.md"):
+            factory.start_worker(self.job, "prover", "")
+        self.assertTrue((self.root / "prompt").is_file())
+        self.report("PROVEN")
+        with self.assertRaisesRegex(factory.Refused, "already reported"):
+            factory.start_worker(self.job, "prover", "")
+
     def test_missing_claim_none_opt_out_and_path_skip(self):
         for kind, flags, expected in [
             (None, {}, "no Main claim"), ("none", {}, "Kind: none"),
@@ -241,24 +287,38 @@ else:
         factory.round_dir(self.job).joinpath("ci.md").touch()
         self.assertEqual(self.next(), ("advance", "factory/bin/job advance 17-proof build"))
 
-        def finish(job, stage, _reason):
-            job["stage"] = stage
-            job["history"].append({"stage": stage, "round": job["round"], "t": 2})
-            return job
-
-        with patch.object(factory, "finish_transition", side_effect=finish):
+        with patch.object(factory, "finish_transition", side_effect=self.finish):
             factory.advance(self.job, "build")
         self.assertEqual((self.job["stage"], self.job["round"]), ("build", 2))
         self.assertTrue((self.folder / "round-1/proof/proof.md").is_file())
         self.assertFalse(factory.proof_path(self.job).exists())
         self.assertIn("round-1/proof/proof.md", factory.build_message(self.job))
         self.assertIn("state=failure", (self.root / "statuses").read_text())
+        (self.worktree / "index.html").write_text("Fixed page")
+        self.git("commit", "-qam", "fix the main claim", cwd=self.worktree)
+        head = self.git("rev-parse", "HEAD", cwd=self.worktree)
+        self.job.update(review_head=head)
+        self.finish(self.job, "approve", "round two reviewed")
+        self.assertEqual(self.next(), ("start", "factory/bin/job start 17-proof prover"))
+        with patch.object(factory, "job_brief", return_value=self.folder / "prover.md"):
+            factory.start_worker(self.job, "prover", "")
+        self.assertIn(f"Head: {head}.", (self.root / "prompt").read_text())
 
     def test_failed_proof_at_round_limit_escalates(self):
         self.spec("new")
         self.report("FAILED")
         self.job["round_limit"] = 1
         self.assertEqual(self.next(), ("advance", "factory/bin/job advance 17-proof needs-human"))
+        with patch.object(factory, "finish_transition", side_effect=self.finish), patch.multiple(
+                factory, request_human=lambda _: None, resume_ticket=lambda _: None,
+                sync=lambda job: job, operator=lambda: "operator", absorb_comments=lambda _: None):
+            factory.advance(self.job, "needs-human")
+            factory.round_dir(self.job).joinpath("ci.md").touch()
+            self.config["review_skip"] = {}
+            factory.cmd_feedback(self.job, "Use the title specified by the operator.")
+        self.assertEqual(self.job["stage"], "build")
+        self.assertTrue((self.folder / "round-1/proof/proof.md").is_file())
+        self.assertIn("feedback-1.md", factory.build_message(self.job))
 
     def test_blocked_and_proven_let_the_approver_start(self):
         self.spec("New")
@@ -299,7 +359,7 @@ else:
 
     def test_publishes_orphan_evidence_pr_block_and_status_outside_ci(self):
         self.spec("changed")
-        folder = self.report("PROVEN", kind="changed", evidence=
+        folder = self.report("PROVEN", kind="Changed", evidence=
                              "- `before-1-home.png` — Old page\n- `after-1-home.png`: New page\n"
                              "- `after-2-phone.png` - Phone\n- `after-contact.png` — Contact sheet\n"
                              "- `after.webm` — Video\n- `secret.png` — Linked file\n")
@@ -321,6 +381,7 @@ else:
         self.assertEqual(self.git("diff", "--cached", "--name-only"), staged)
         body = (self.root / "pr-body").read_text()
         self.assertIn("Existing PR description", body)
+        self.assertIn(f"**PROVEN** on `{self.head[:7]}`", body)
         self.assertIn(f"Before: differs ({self.base})", body)
         self.assertIn("| Before | After |", body)
         self.assertIn(f"![New page](https://github.com/acme/demo/blob/{tip}/{prefix}/after-1-home.png?raw=true)", body)
@@ -349,6 +410,32 @@ else:
         self.assertEqual(body.count("<!-- factory:proof -->"), 1)
         self.assertIn("`proof/after-1-home.png` (local only)", body)
         self.assertEqual((self.root / "pushes").read_text().count("push "), 1)
+
+    def test_failed_publication_is_eligible_for_retry(self):
+        self.spec("new")
+        self.report("PROVEN")
+        for failure in ("reject-pr-edit", "reject-status"):
+            with self.subTest(failure=failure):
+                self.job.pop("proof", None)
+                marker = self.root / failure
+                marker.touch()
+                factory.record_proof(self.job)
+                self.assertNotIn("proof", self.job)
+                marker.unlink()
+                factory.record_proof(self.job)
+                self.assertEqual(self.job["proof"]["state"], "PROVEN")
+                self.assertEqual((self.root / "pr-body").read_text().count("<!-- factory:proof -->"), 1)
+
+    def test_evidence_image_count_and_total_size_caps(self):
+        folder = self.report("PROVEN")
+        names = [f"after-{n}-page.png" for n in range(13)]
+        for name in names:
+            (folder / name).write_bytes(b"x")
+        self.assertEqual([path.name for path in proof.uploadable(folder, names)], names[:12])
+        for name in names:
+            with (folder / name).open("wb") as file:
+                file.truncate(proof.MB)
+        self.assertEqual([path.name for path in proof.uploadable(folder, names)], names[:6])
 
     def test_prune_keeps_recent_jobs_and_writes_an_orphan(self):
         folder = self.report("PROVEN")
