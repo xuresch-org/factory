@@ -188,6 +188,7 @@ Leave the section out otherwise.
 For ACCEPT with RESCOPED: yes: one bullet per piece of what the issue asked
 for that this job won't build, as
 `- <what was asked>: <why cut>: <open question>`.
+Use no colon followed by a space in the reason or question.
 
 ## Follow-ups
 Observations only: separate work you noticed that the issue didn't ask for,

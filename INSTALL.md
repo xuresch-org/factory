@@ -361,11 +361,12 @@ stack caches per checkout is rebuilt per job unless it is shared here. See
   `## Left out of scope` becomes a `needs-triage` issue with its reason and
   open question. GitHub links it as a sub-issue. If the link fails or the
   tracker is local, the child has a `Part of` reference and the parent gets a
-  comment. For a feature, the new issue inherits the `Branch:` directive,
-  the parent's matching branch label if present, and its GitHub milestone.
+  comment. For a feature, the new issue inherits the `Branch:` directive
+  and the parent's GitHub milestone if assigned.
   `job finish` reports `FINISH: OPEN SCOPE` while a cut issue still targets
   the feature and waits in triage. Move it to the build queue or backlog, or
-  close it as not planned. `job finish <branch> --accept-open-scope` records
+  close it as not planned. Clear its branch assignment when moving it to
+  backlog. `job finish <branch> --accept-open-scope` records
   the outstanding issues in the feature PR body. Work already queued for
   the feature still has to finish.
 - `feature_review` (default `true`): `job finish` has a reviewer read the

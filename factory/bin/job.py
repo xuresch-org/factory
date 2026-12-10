@@ -125,6 +125,7 @@ import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import quote as url_quote
 
 sys.dont_write_bytecode = True  # no __pycache__ in factory/bin of the repos the factory runs in
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -3267,11 +3268,22 @@ def cmd_slice_done(job, k):
 
 
 def cut_scope_items(path):
+    bullets = []
+    current = None
     for line in (section(path, "Left out of scope") or "").splitlines():
-        if not line.startswith("- ") or line[2:].strip().casefold() in {"none", "none."}:
+        if match := re.match(r"^\s*[-*]\s+(.+)$", line):
+            current = [match[1].strip()]
+            bullets.append(current)
+        elif not line.strip():
+            current = None
+        elif current is not None:
+            current.append(line.strip())
+    for parts in bullets:
+        text = " ".join(parts)
+        if text.casefold() in {"none", "none."}:
             continue
-        fields = [part.strip() for part in line[2:].split(": ", 2)]
-        require(len(fields) == 3 and all(fields), f"{path}: expected a cut-scope title, reason and open question: {line}")
+        fields = [part.strip() for part in text.rsplit(": ", 2)]
+        require(len(fields) == 3 and all(fields), f"{path}: expected a cut-scope title, reason and open question: {text}")
         yield fields
 
 
@@ -3296,21 +3308,47 @@ def ticket_ref(ref):
     return f"#{ref}" if GITHUB else str(ref)
 
 
+def close_removed_cut(job, ref):
+    comment = f"Factory intake no longer cuts this work from {ticket_ref(job['issue'])}."
+    if GITHUB:
+        if gh_json("issue", "view", str(ref), "--json", "state")["state"] == "OPEN":
+            gh("issue", "close", str(ref), "--reason", "not planned", "--comment", f"{MARKER}\n{comment}")
+    elif ticket_path(ref, missing_ok=True) is not None and local_issue(ref)["state"] == "OPEN":
+        TICKETS.reject(ref, comment)
+        commit_ticket(ref, f"chore(factory): close {ref} as no longer cut")
+
+
+def cut_scope_key(parent, title):
+    normalized = re.sub(r"[^\w]+", " ", title.casefold()).strip()
+    return hashlib.sha256(f"{parent}\0{normalized}".encode()).hexdigest()
+
+
 def file_cut_scope(job):
     path = job_dir(job["id"]) / "intake.md"
-    recorded = {item["source_key"] for item in job.get("cut_scope", [])}
-    pending = {hashlib.sha256("\0".join(fields).encode()).hexdigest(): fields for fields in cut_scope_items(path)}
-    for key in recorded:
-        pending.pop(key, None)
+    parent, branch = job["issue"], jbase(job)
+    pending = {cut_scope_key(parent, fields[0]): fields for fields in cut_scope_items(path)}
+    if not pending and header(path).get("RESCOPED") == "yes":
+        warning = "RESCOPED: yes but intake.md has no bullets under ## Left out of scope"
+        print(f"{job['id']}: warning: {warning}", file=sys.stderr)
+        if job["history"][-1]["reason"] != warning:
+            record_transition(job, warning)
+            save(job)
+    for item in list(job.get("cut_scope", [])):
+        # Older records keyed the entire bullet. Their saved title still identifies the issue.
+        key = cut_scope_key(parent, item["title"])
+        if key in pending:
+            continue
+        close_removed_cut(job, item["issue"])
+        job["cut_scope"].remove(item)
+        save(job)
+    for item in job.get("cut_scope", []):
+        pending.pop(cut_scope_key(parent, item["title"]), None)
     if not pending:
         return
-    parent, branch = job["issue"], jbase(job)
     labels = [FACTORY_LABEL] if FACTORY_LABEL else []
     feature_flags = []
-    if branch != BASE:
-        issue = gh_json("issue", "view", str(parent), "--json", "labels,milestone") if GITHUB else local_issue(parent)
-        if branch not in {FACTORY_LABEL, *LABELS.values()} and branch in {label["name"] for label in issue["labels"]}:
-            labels.append(branch)
+    if GITHUB and branch != BASE:
+        issue = gh_json("issue", "view", str(parent), "--json", "milestone")
         if milestone := (issue.get("milestone") or {}).get("title"):
             feature_flags = ["--milestone", milestone]
     for key, (title, why, question) in pending.items():
@@ -4358,7 +4396,8 @@ def feature_cut_scope(branch):
 def untriaged_cut_scope(branch, cut_scope):
     if not cut_scope:
         return []
-    issues = (gh_api_list("repos/{owner}/{repo}/issues?state=open&per_page=100") if GITHUB else
+    issues = (gh_api_list(f"repos/{{owner}}/{{repo}}/issues?state=open&per_page=100&labels={url_quote(LABELS['returned'])}")
+              if GITHUB else
               (local_issue(ref) for ref in cut_scope if ticket_path(ref, missing_ok=True) is not None))
     pending = []
     for issue in issues:

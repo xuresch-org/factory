@@ -350,14 +350,14 @@ comment on the issue, a notification, a red mark on the dashboard, and a
 `tell` line in `job next` until a later merge brings the base back to green.
 A skipped check is listed, not failed: a skipped deploy is the thing to see.
 
-**Every job keeps a timeline and its follow-ups.** `job advance` appends each
-stage with its round and time to `history`; the dashboard's overview shows how
-long each stage took. When intake leaves work out, it lists it under
-`## Follow-ups`, and the factory files each one once as a `needs-triage`
-ticket (or GitHub issue), so nothing intake cut is lost. An accepted job
-files them when it merges, not at intake: until then they stand in the
-intake comment, and a human who wants one in this ticket after all says so
-before it becomes an issue (a rejected or protected job files them at once).
+**Every job keeps a timeline, cut scope and follow-ups.** `job advance` records
+each stage, round and time in `history`. On acceptance, intake's
+`## Left out of scope` bullets become `needs-triage` sub-issues (linked
+tickets locally). A rerun keeps issues for cuts it still lists and closes
+cuts it takes back. Open cuts awaiting triage block feature finish unless
+the owner uses `--accept-open-scope`. Review observations go under
+`## Follow-ups`. At merge the verified ones become issues or release notes
+according to the `follow_ups` setting.
 
 **Questions for a human go out when the build starts.** When the spec lists
 `## Needs a human` items and no hold already put them to a human, the factory

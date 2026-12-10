@@ -610,17 +610,19 @@ When a human already merged that PR, `job finish` says `the branch is done`
 `needs-triage` sub-issue of the original issue as soon as intake ends,
 carrying the open question; the factory never builds one unasked. While any
 of them for one of the feature's jobs is still open with `needs-triage`,
-`job finish` refuses with `FINISH: OPEN SCOPE` and lists them. Show the
-user each one with its open question, and apply the owner's choice per
-issue:
+`job finish` refuses with `FINISH: OPEN SCOPE` and lists them. This includes
+cuts from jobs that were later rejected. Show the user each issue with
+its open question and apply the owner's choice:
 
 - **Build it**: swap `needs-triage` for `ready-for-agent`, then
   **/factory run <n>** on the feature, where it runs as its own job.
-- **Backlog**: swap `needs-triage` for `backlog` and drop the feature's
-  label or milestone.
+- **Backlog**: swap `needs-triage` for `backlog`, remove the `**Branch:**`
+  line from the issue body, and drop its feature milestone if assigned.
 - **Not planned**: `gh issue close <n> --reason "not planned"`.
 
-Locally, set the ticket's `Status:` line instead of labels. Then run
+Locally, set the ticket's `Status:` line instead of labels. If a local
+feature spec supplies `Branch:`, set the backlog ticket's `Branch:` to the
+configured base branch to override it. Then run
 `job finish <branch>` again. Only when the user says to finish with them
 still open, run `job finish <branch> --accept-open-scope`: it goes on and
 lists them in the feature PR body.
