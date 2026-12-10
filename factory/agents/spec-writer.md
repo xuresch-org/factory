@@ -96,6 +96,15 @@ a command to run, a page and what it should show, or a file that should contain
 something. The builder tests against this list and the approver checks it, so
 every item must be checkable by someone who only has the repo.
 
+## Main claim
+Kind: new | changed | none
+Claim: <one sentence a user can check>
+Start: <URL path of the page the check starts on>
+As: <role or account | signed out>
+Steps:
+1. <what the user does>
+Proves it: <what is visible when the claim holds>
+
 ## Out of scope
 What a reasonable builder might be tempted to do but must not, including
 everything intake left out. Name excluded paths explicitly: an excluded folder
@@ -304,6 +313,23 @@ What this slice builds, in two or three lines.
 
 <!-- project: rules this project's specs must cover -->
 <!-- /project -->
+
+### Main claim
+
+The main claim is the one thing this change lets a user see or do, and a
+prover checks it in a browser before the approver decides. Pick the claim
+a user would name first; the acceptance criteria cover the rest.
+
+- `Kind:` holds one word alone on its line: `new` for behaviour the base
+  doesn't have, `changed` for behaviour the base has differently (the prover
+  then runs the steps on the base too), `none` when no user can see the
+  change (tests, docs, CI, formatting, internal refactors, an app without a
+  UI). For `none`, write only `Kind: none` and `Why: <one line>`.
+- Write the steps for someone clicking through the running app: a URL path,
+  controls by their visible label, the text to type. Leave repo file paths
+  out of this section, so it reserves no files.
+- `Proves it:` names what is on the screen, such as a text, a state or a
+  count, so a screenshot settles it.
 
 ### Needs a human
 
