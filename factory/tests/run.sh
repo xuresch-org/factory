@@ -41,7 +41,16 @@ if [[ "$1 $2" == "orchestration worker-start" && " $* " == *" structure r"* && -
   echo 'structure worker unavailable' >&2; exit 1
 fi
 if [[ "$1 $2" == "orchestration worker-show" ]]; then  # FAKE_WORKER=running|settled (default)
-  echo "{\"ok\":true,\"result\":{\"stage\":\"${FAKE_WORKER:-settled}\"}}"; exit 0
+  echo "{\"ok\":true,\"result\":{\"stage\":\"${FAKE_WORKER:-settled}\"${FAKE_WORKER_DETAILS:-}}}"; exit 0
+fi
+if [[ "$1 $2" == "orchestration worker-read" ]]; then
+  if [[ ${FAKE_TERMINAL_STATUS:-} == unsupported ]]; then
+    echo 'unknown flag: --source' >&2
+    exit 1
+  fi
+  printf '{"ok":true,"result":{"terminal":{"status":"%s","tail":%s}}}\n' \
+    "${FAKE_TERMINAL_STATUS:-running}" "${FAKE_WORKER_TAIL:-[\"› Ask Codex to do anything\"]}"
+  exit 0
 fi
 if [[ "$1 $2" == "orchestration send" ]]; then  # FAKE_SEND_NEW=1: the worker was gone, Orca starts a follow-up
   to="${*#*--to dispatch:}"; to="${to%% *}"
@@ -57,7 +66,7 @@ EOF
   chmod +x "$dir/bin/orca"
   export ORCA_CLI_COMMAND="$dir/bin/orca" CALLS="$dir/bin/calls.log" SPECS="$dir/bin/specs.log"
   # No orchestrator session unless a test plays one (as A, B ... with a live CLAUDE_PID).
-  unset CLAUDE_CODE_SESSION_ID CLAUDECODE CLAUDE_PID ORCA_TERMINAL_HANDLE FAKE_WORKER
+  unset CLAUDE_CODE_SESSION_ID CLAUDECODE CLAUDE_PID ORCA_TERMINAL_HANDLE FAKE_WORKER FAKE_WORKER_TAIL FAKE_WORKER_DETAILS FAKE_TERMINAL_STATUS
   cd "$dir/repo" || exit 1
   git init -q -b master && git config user.email t@t && git config user.name t
   mkdir -p factory && cp -r "$FIXTURE_SOURCE/bin" "$FIXTURE_SOURCE/agents" "$FIXTURE_SOURCE/config.json" factory/
@@ -387,6 +396,10 @@ elif cmd == ["run", "rerun"]:  # the rerun's results replace the PR's checks (an
     if load("commit-rerun.json") is not None:
         save("commit-checks.json", {**(load("commit-checks.json") or {}), **load("commit-rerun.json")})
 elif cmd == ["pr", "ready"]:
+    fail = load("ready-fail.json")
+    if fail and fail["count"] > 0:
+        fail["count"] -= 1; save("ready-fail.json", fail)
+        sys.exit(fail["stderr"])
     pr["isDraft"] = "--undo" in args; save("pr.json", pr)
 elif cmd == ["pr", "edit"]:  # --body and/or --title
     pr.update({k: opt(f"--{k}") for k in ("body", "title") if f"--{k}" in args}); save("pr.json", pr)
@@ -2466,7 +2479,7 @@ t_next_through_the_stages() {
   check "intake: start" "$(J next "$id")" "$id: start: $J_ start $id intake" || return 1
   J start "$id" intake >/dev/null
   check "intake: wait" "$(FAKE_WORKER=running J next "$id")" "$id: wait: intake running (started" &&
-  check "settled without a file: nudge" "$(J next "$id")" "$id: send: $J_ send $id intake 'You stopped without writing intake.md" || return 1
+  check "settled without a file: nudge" "$(J next "$id")" "$id: send: $J_ send $id intake --nudge intake.md" || return 1
   intake "$id" low none
   check "intake: route" "$(J next "$id")" "run: factory/bin/route $id" || return 1
   factory/bin/route "$id" >/dev/null
@@ -3500,6 +3513,81 @@ EOF
   check "the next send goes to the follow-up" "$(J send "$id" builder again >/dev/null; grep 'orchestration send' "$CALLS" | tail -1)" "--to dispatch:$d2"
 }
 
+t_codex_background_terminal_keeps_the_worker_running() {
+  new_repo codex-background; ticket 01 One; commit_all
+  local id tail
+  id=$(to_build 01 low none) && J start "$id" builder >/dev/null || return 1
+  export FAKE_WORKER_DETAILS=',"liveness":"live","stopReason":"finished"'
+  local background='["• Waiting for background terminal (6m 28s)","› Ask Codex to do anything"]'
+  for tail in "$background" '["• Working (2m • esc to interrupt)","› Ask Codex to do anything"]'; do
+    check "a finished turn can have active tools" "$(FAKE_WORKER_TAIL="$tail" J next "$id")" "$id: wait: builder running" || return 1
+  done
+  check "terminal lookup uses the dispatch" "$(grep 'worker-read' "$CALLS" | tail -1)" \
+    "--dispatch $(J dispatch "$id" builder) --source terminal" || return 1
+  jobpy '
+from unittest.mock import patch
+from subprocess import TimeoutExpired
+shown = j.orca_worker_result("worker-show", "test-dispatch")
+with patch.object(j.subprocess, "run", side_effect=[
+    j.subprocess.CompletedProcess([], 0, stdout=j.json.dumps({"ok": True, "result": shown})),
+    TimeoutExpired("worker-read", 5),
+]):
+    assert j.dispatch_state("test-dispatch", codex=True) == "settled"
+' || return 1
+  local nudge="send: factory/bin/job send $id builder --nudge build.md"
+  check "an idle prompt with a lingering server is idle" \
+    "$(FAKE_WORKER_TAIL='["2m elapsed · 1 background terminal running · /ps to view","› Ask Codex to do anything"]' J next "$id")" "$nudge" &&
+  check "unrecognized output falls back to the stopped dispatch" "$(FAKE_WORKER_TAIL='[]' J next "$id")" "$nudge" &&
+  check "an older Orca falls back to the stopped dispatch" "$(FAKE_TERMINAL_STATUS=unsupported J next "$id")" "$nudge" &&
+  check "an idle worker can be nudged" "$(J next "$id")" "$nudge" &&
+  check "an exited terminal's captured output cannot keep the worker running" \
+    "$(FAKE_TERMINAL_STATUS=exited FAKE_WORKER_TAIL="$background" J next "$id")" "send: factory/bin/job send $id builder --nudge build.md" &&
+  check "recheck the terminal before sending" "$(FAKE_WORKER_TAIL="$background" J send "$id" builder --nudge build.md)" \
+    "wait: builder running" || return 1
+  if grep -q '^orchestration send' "$CALLS"; then return 1; fi
+  FAKE_TERMINAL_STATUS=unsupported FAKE_SEND_NEW=1 J send "$id" builder --nudge build.md >/dev/null &&
+  check "a second stop is reported even when the terminal is unreadable" "$(FAKE_TERMINAL_STATUS=unsupported J next "$id")" \
+    "tell: builder stopped again without writing build.md" &&
+  check "the nudge reached Orca" "$(grep '^orchestration send' "$CALLS")" "You stopped without writing build.md" &&
+  J send "$id" builder --nudge build.md >/dev/null &&
+  [[ $(grep -c '^orchestration send' "$CALLS") == 1 ]] || return 1
+  build_commit "$id" y.txt built && ready "$id" || return 1
+  : > "$CALLS"
+  check "a fresh report advances even with a background terminal" "$(FAKE_WORKER_TAIL="$background" J next "$id")" \
+    "advance: factory/bin/job advance $id gate" &&
+  ! grep -q '^orchestration worker-read' "$CALLS"
+}
+
+t_stall_watchdog_checks_codex_background_wait() {
+  new_repo stalled-codex; ticket 01 One; commit_all
+  local id; id=$(to_build 01 low none) && J start "$id" builder >/dev/null || return 1
+  export FAKE_WORKER_TAIL='["• Waiting for background terminal (10m 13s)","› Ask Codex to do anything"]'
+  jobpy "
+import time
+job = j.load('$id')
+future = time.time() + 3600
+assert j.stall_step(job, future) is None
+j.os.environ['FAKE_WORKER_TAIL'] = '[\"› Ask Codex to do anything\"]'
+assert j.stall_step(job, future) == 'build has no running step'
+"
+}
+
+t_worker_step_nudge_keeps_nested_report_path() {
+  new_repo nested-nudge; ticket 01 One; commit_all
+  local id; id=$(to_build 01 low none) && J start "$id" builder >/dev/null || return 1
+  jobpy "
+job = j.load('$id')
+report = j.job_dir('$id') / 'reports' / 'slice-1.md'
+assert j.worker_step(job, 'builder', report, j.entered(job)) == (
+    'send', 'factory/bin/job send $id builder --nudge reports/slice-1.md')
+report.parent.mkdir()
+report.write_text('STATUS: READY\\n')
+" &&
+  check "recheck sees the report at its nested path" "$(J send "$id" builder --nudge reports/slice-1.md)" \
+    'check: see `factory/bin/job next '"$id"'`' &&
+  ! grep -q '^orchestration send' "$CALLS"
+}
+
 t_read_only_commands_skip_a_merge() {
   new_repo busy; ticket 01 One; commit_all
   local id; id=$(to_build 01 low none)
@@ -3516,6 +3604,8 @@ EOF
   q=$(J queue); local t2=$(date +%s)
   s=$(J summary); local t3=$(date +%s)
   err=$(timeout 4 factory/bin/job advance "$id" gate 2>&1 >/dev/null)
+  printf '{"command":"merge","pid":2147483647,"since":1}\n' > "factory/jobs/$id/.lock"
+  local stale; stale=$(J next "$id")
   kill "$holder"; wait "$holder" 2>/dev/null
   check "next reports the merge" "$out" "$id: wait: merge in progress since " &&
   check "with the holder's pid" "$out" "(pid $holder)" &&
@@ -3524,9 +3614,54 @@ EOF
   check "queue returns promptly" "[$(( t2 - t1 < 5 ))]" "[1]" &&
   check "summary notes it" "$s" "$id: merge in progress since " &&
   check "summary returns promptly" "[$(( t3 - t2 < 5 ))]" "[1]" &&
+  check "dead pid is ignored" "$stale" "$id: wait: lock held by another job command" &&
   check "a mutating command says why it waits" "$err" "job: $id: merge in progress since " &&
   check "job.json untouched by the readers" "$(field "$id" "d['stage']")" "build" &&
   check "once free, next works again" "$(J next "$id")" "$id: start: factory/bin/job start $id builder"
+}
+
+t_approvals_and_create_do_not_wait_on_peer_locks() {
+  new_repo approval-lock-order
+  ticket 01 First
+  ticket 02 Second '**Branch:** feature/second'
+  ticket 03 Third '**Branch:** feature/third'
+  ticket 04 New
+  set_config heavy_parallel 2
+  set_config concurrency 4
+  export APPROVAL_TEST_DIR="$TMP_ROOT/approval-lock-order"
+  cat >> factory/checks.sh <<'SH'
+if [[ $FACTORY_GATE == merge ]]; then
+  echo entered > "$APPROVAL_TEST_DIR/entered-${PWD##*/}"
+  while [[ ! -e "$APPROVAL_TEST_DIR/release-${PWD##*/}" ]]; do sleep .05; done
+fi
+SH
+  commit_all || return 1
+  local second third p2 p3 out
+  J create f/01 >/dev/null && second=$(to_build 02 low none) && third=$(to_build 03 low none) || return 1
+  local id
+  for id in "$second" "$third"; do
+    build_commit "$id" y.txt "$id" && to_review "$id" || return 1
+    review "$id" 1 code PASS
+    J advance "$id" approve >/dev/null || return 1
+    printf 'ESCALATE\n\n## Why\nHuman decision needed.\n' > "factory/jobs/$id/decision.md"
+    J advance "$id" needs-human >/dev/null || return 1
+  done
+  timeout 20 factory/bin/job approve "$second" > "$APPROVAL_TEST_DIR/second.log" 2>&1 & p2=$!
+  timeout 20 factory/bin/job approve "$third" > "$APPROVAL_TEST_DIR/third.log" 2>&1 & p3=$!
+  trap "touch \"$APPROVAL_TEST_DIR/release-$second\" \"$APPROVAL_TEST_DIR/release-$third\"; wait $p2 $p3" EXIT
+  await_event "$APPROVAL_TEST_DIR/entered-$second" entered && await_event "$APPROVAL_TEST_DIR/entered-$third" entered || return 1
+  timeout 8 factory/bin/job create f/04 > "$APPROVAL_TEST_DIR/create.log" 2>&1 &
+  local create=$!
+  # Create must complete while both approve commands still own their locks.
+  wait "$create" || { cat "$APPROVAL_TEST_DIR/create.log"; return 1; }
+  check "lookup by issue skips busy peers" "$(timeout 3 factory/bin/job next f/04 2>&1)" "skipped $third" || return 1
+  touch "$APPROVAL_TEST_DIR/release-$second"
+  wait "$p2" || { cat "$APPROVAL_TEST_DIR/second.log"; return 1; }
+  check "the post-merge scan names the busy peer" "$(cat "$APPROVAL_TEST_DIR/second.log")" "skipped $third" || return 1
+  touch "$APPROVAL_TEST_DIR/release-$third"
+  wait "$p3" || { cat "$APPROVAL_TEST_DIR/third.log"; return 1; }
+  out=$(cat "$APPROVAL_TEST_DIR/create.log")
+  check "both approvals and create finished" "$(field "$second" "d['stage']") $(field "$third" "d['stage']") $out" "merged merged 004-04-new"
 }
 
 t_sync_skips_a_real_merge_lock() {
@@ -3782,6 +3917,23 @@ t_gh_merge_waits_for_ci() {
                check "pending: not merged" "[$(grep -c '^pr merge' "$GH_LOG")]" "[0]" ;;
     esac || return 1
   done
+}
+
+t_gh_transient_merge_errors_keep_approval() {
+  new_gh_repo transient-merge; gh_issue 1 One
+  local id out rc
+  id=$(gh_to_merging 1) || return 1
+  gh_pr_set 'pr["isDraft"] = True'
+  printf '{"count":1,"stderr":"GraphQL: Something went wrong"}\n' > "$GH/ready-fail.json"
+  printf '{"count":3,"stderr":"HTTP 503: Service Unavailable"}\n' > "$GH/merge-fail.json"
+  out=$(J merge "$id" 2>&1); rc=$?
+  check "the transient failure is reported" "[$rc] $out" '[1]' &&
+  check "marking ready was retried" "[$(grep -c '^pr ready' "$GH_LOG")]" '[2]' &&
+  check "merging was retried" "[$(grep -c '^pr merge' "$GH_LOG")]" '[3]' &&
+  check "approval survives exhausted retries" "$(head -1 "factory/jobs/$id/decision.md")" APPROVE &&
+  check "job stays in merging" "$(field "$id" "d['stage']")" merging &&
+  check "next offers a merge retry" "$(J next "$id")" "run: factory/bin/job merge $id" &&
+  check "the next invocation can finish" "$(J merge "$id")" "merged PR #7"
 }
 
 t_gh_ci_wait_frees_the_job() {
@@ -6293,6 +6445,32 @@ t_lifecycle_advice_checks_intake_slot() {
   check "intake is advised once a slot opens" "$(J next "$id")" "advance: factory/bin/job advance $id intake" &&
   J advance "$id" intake >/dev/null &&
   check "stage persisted" "$(field "$id" "d['stage']")" "intake"
+}
+
+t_advance_shares_admission_lock_with_create() {
+  new_repo intake-admission; ticket 01 One; ticket 02 Two; set_config concurrency 1; commit_all
+  local id; id=$(J create f/01) || return 1
+  needs_info "$id"; echo 'The start page.' | J reply f/01 >/dev/null || return 1
+  jobpy "
+import subprocess
+
+j.lock_admission()
+child = subprocess.Popen(['factory/bin/job', 'advance', '$id', 'intake'],
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+try:
+    try:
+        output, _ = child.communicate(timeout=1)
+    except subprocess.TimeoutExpired:
+        pass
+    else:
+        raise AssertionError(f'advance bypassed the admission lock: {output}')
+    j.cmd_create('f/02')
+finally:
+    j._admission_lock.close()
+output, _ = child.communicate(timeout=5)
+assert child.returncode == 1 and 'concurrency 1 reached' in output, output
+assert j.jobfiles.load_job(j.JOBS, '$id')['stage'] == 'needs-info'
+"
 }
 
 t_lifecycle_advises_the_inline_spec_destination() {
