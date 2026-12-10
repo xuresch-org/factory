@@ -177,8 +177,8 @@ What this slice builds, in two or three lines.
 - Keep spec.md under about 20 KB: the builder reads it whole before it starts.
   In Context, point at code with `file:line` instead of copying it or listing
   every function and test by name; the builder reads the code anyway. When
-  intake rescoped the ticket, name what was left out in one line under Out of
-  scope and nothing more.
+  intake rescoped the ticket, name what was left out (intake's
+  `## Left out of scope`) in one line under Out of scope and nothing more.
 - Make every remaining call yourself and list it under Assumptions. Intake
   already asked the author everything only they could answer, so you never
   stop to ask.
