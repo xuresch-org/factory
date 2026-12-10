@@ -196,6 +196,15 @@ checkout is never touched. Before merging, the branch is synced with `main` and
 gated again, because another job may have merged since it was tested, and
 `job merge` waits for the PR's CI on that head before `gh pr merge`.
 
+**A proof shows the main claim working.** The spec names one claim a user
+could check, with its steps. Once the reviews pass, a prover runs it in a
+browser on the reviewed head, and for changed behaviour on the base too, and
+the PR shows the before and after. It runs locally with the factory's own
+browser tooling, not a hosted service. The images sit on an orphan
+`factory-evidence` branch because GitHub has no upload API for PR comments
+and committing them to the PR branch would move the reviewed head. FAILED
+goes back to the builder; BLOCKED only tells the approver.
+
 **You approve by merging.** The approver merges what it would merge itself and
 escalates the rest with a specific question. An escalated PR is ready for
 review and its issue is labeled `ready-for-human`. Merge it to approve, or

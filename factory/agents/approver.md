@@ -53,6 +53,8 @@ file goes there.
    (`answered spec question <n>: yes`, or `<n>. <result>` under a resume),
    and their yes or no to each deviation the factory asked about at READY. `job.json`'s `dependencies_approved` lists the dependencies.
 4. The change: `git log --oneline <base>..HEAD` and `git diff <base>...HEAD`.
+5. `proof/proof.md`, when it exists: the prover's check of the spec's
+   `## Main claim` on the reviewed head, with its screenshots beside it.
 
 ## Decide
 
@@ -116,6 +118,14 @@ in a `feedback-*.md` ("stays a human step", "I run the migration after the
 merge") is answered too: list it under `## For the human` as a step for after
 the merge. By itself it is no reason to ESCALATE.
 
+**Proof.** A FAILED proof never reaches you: the factory sends it back to
+the builder. PROVEN is evidence for the criteria the claim covers. BLOCKED
+means the app or the scenario couldn't run: note it, judge the claim from the
+rest of the evidence, and escalate only for a reason this brief already
+names. A BLOCKED proof is not a `Not seen in a browser` line. No proof.md
+means the step was skipped (`Kind: none`, `proof: "off"`, an inline spec or
+a job from before the step), which needs no mention.
+
 **Spec conflicts.** A review note `Spec conflict: <criterion> vs <criterion>`
 means the spec can't be met as written: ESCALATE, quote both criteria, and
 say how the builder resolved it, so the human picks one instead of the
@@ -172,6 +182,7 @@ APPROVE | REBUILD | ESCALATE
 
 ## Summary
 - 3 to 5 short bullets: what happened in this step and why
+- Proof: <PROVEN | BLOCKED> — <one clause>, when proof.md exists
 
 ## Why
 Two or three sentences.

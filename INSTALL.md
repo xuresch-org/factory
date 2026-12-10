@@ -180,7 +180,7 @@ stack caches per checkout is rebuilt per job unless it is shared here. See
   paths in the main checkout with `{name}` for the worktree's folder, such as
   `"target/factory-jobs/{name}"` for Rust. The factory deletes them with the
   worktree. Leave it `[]` when builds don't keep a directory per worktree.
-- `worktree_setup`: a shell script run in every new job and slice worktree,
+- `worktree_setup`: a shell script run in new job, slice, and proof base worktrees,
   for what a fresh checkout needs (env files, dependency install, indexes).
   The factory creates its worktrees itself, so a setup hook configured in Orca
   (`<orca> repo list --json`, `hookSettings.scripts.setup`) never runs for
@@ -188,11 +188,27 @@ stack caches per checkout is rebuilt per job unless it is shared here. See
   point at the main checkout. A failing setup is logged in the job folder
   (`worktree-setup.log`) and doesn't stop the job. This hook no longer needs
   `codegraph init`. If the hook already created an index, the factory syncs it.
-- `worktree_teardown`: its counterpart, run in a job or slice worktree just
+- `worktree_teardown`: its counterpart, run in a job, slice, or proof base worktree just
   before the factory removes it (the job merged or was rejected, a slice
   merged). Use it to stop what `worktree_setup` or the builder started and the
   removal won't: dev servers, containers, port forwards. Same variables; the
   output goes to `worktree-teardown.log` in the job folder.
+- `proof` defaults to `"auto"`. After review, the prover tries the spec's
+  `## Main claim` on the reviewed commit. For `Kind: changed` it also tries
+  the merge base in a second worktree with its own port. Use `"off"` to skip
+  proof for this installation, or set `proof_skip` to fnmatch patterns that
+  must cover every changed path to skip a job. Specs without a Main claim and
+  specs with `Kind: none` skip proof. `proof_max_minutes` defaults to 15.
+- `proof_evidence` defaults to `"branch"`. The factory pushes proof images
+  and optional video to the orphan `factory-evidence` branch, then links to
+  the committed files from the PR. The PR head stays at the reviewed commit.
+  The factory needs permission to push the branch and publish a commit status.
+  Use `"off"` for a text-only Proof section, which also applies if the push
+  fails. Evidence stays in the job folder on the local tracker. Keep
+  `factory/proof` out of the repository's required status checks.
+  To remove evidence for jobs whose last upload is older than a given number
+  of days, run `factory/bin/job evidence-prune <days>`. This rewrites the
+  evidence branch, so old PR links may break.
 - `hold.after_spec_risk` with `hold.only_when_needed` (default `true`): a job
   of that risk pauses after the spec only when the spec's `## Needs a human`
   lists something for the human to check or do; set it `false` to hold every

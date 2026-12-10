@@ -35,6 +35,8 @@ gate (script)          → checks.sh, commit subjects and PR title; FAIL → bui
 reviewers (routed)     → parallel, WAIT FOR ALL; CHANGES → builder → gate → reviewers
                          code and security never run on the builder's agent
                          repeated CHANGES from ux or ui → the next round's builder is claude
+prover (claude)        → the spec's Main claim in a browser on the reviewed head (and the base) → proof/proof.md
+                         PROVEN | BLOCKED → approver; FAILED → builder; skipped for Kind none
 approver (claude/opus) → APPROVE: sync with the base, gate, wait for CI (GitHub), merge (gh pr merge, or locally)
                          a round that only merged the base carries its reviews and APPROVE
                          REBUILD: a critical defect → builder for another round (needs-human with no round left)
@@ -103,6 +105,7 @@ through the scripts. `factory/jobs/` is gitignored runtime state.
 <repo>/factory/jobs/<job-id>/round-<N>/ci.prev.md       a failing CI reading a later one replaced (`ci.prev-2.md` and on for more)
 <repo>/factory/jobs/<job-id>/round-<N>/merge-ci.md      the PR's CI on the head `job merge` merged
 <repo>/factory/jobs/<job-id>/round-<N>/main-ci.md       the base branch's CI on the merge commit (`job main-ci`)
+<repo>/factory/jobs/<job-id>/proof/proof.md            PROVEN, FAILED or BLOCKED, with its screenshots beside it
 <repo>/factory/jobs/<job-id>/decision.md                APPROVE, REBUILD or ESCALATE
 <repo>/factory/jobs/<job-id>/approval.md                `job approve`: who approved, quoting the question in `decision.md` they answered
 <repo>/factory/jobs/<job-id>/feedback-<k>.md            the user's feedback on an escalated job
@@ -480,6 +483,28 @@ With `ci_at: merge`, `CI: DEFERRED` means the PR stays draft through approval an
   CHANGES. `max_rounds` still applies.
   A rewind resets that count.
   When `builder.escalate` is set, the next round after `after_rounds` builds raises builder effort to `to` if the builder has lower effort and is neither pinned nor the fallback. Round numbers name folders, not builds: a round a rewind abandoned before its build, or one CI passed without the builder, isn't counted. If `advance` announces the change, use `job start <id> builder` for the new route.
+
+**proof.** At approve, before the approver, `job next <id>` prints
+`start: … prover` when the job needs a proof: config.json `proof` is `"auto"`
+(the default; `"off"` turns the step off), spec.md's `## Main claim` has
+`Kind: new` or `changed`, and some changed file is outside the
+`proof_skip` globs. A spec without that section, including the inline spec
+of a `skip_spec_when` job, skips the proof. Run what `job next` prints, and
+when the prover returns, `job next` again:
+
+- `PROOF: PROVEN` or `PROOF: BLOCKED`: start the approver. BLOCKED blocks
+  nothing; the approver notes it.
+- `PROOF: FAILED`: the claim doesn't hold on the head. It goes back to
+  **build** like a CHANGES review (`needs-human` with no round left); `job
+  send` the builder the message `job next` prints.
+
+On GitHub the factory posts the verdict, the steps and the before and after
+images in the PR body and as the commit status `factory/proof`. The images
+live on the orphan branch `factory-evidence` (config.json `proof_evidence:
+"off"` posts text only); `proof_max_minutes` caps the prover. The
+`factory/proof` status is the factory's own, never a CI check: don't read it
+as CI or make it a required check.
+See `factory/bin/job evidence-prune <days>` in INSTALL.md when the evidence branch needs pruning.
 
 **approve.** `job start <id> approver`, and `advance <id> needs-human` after an
 ESCALATE, first check that the branch merges with the base. On a conflict they
