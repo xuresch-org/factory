@@ -357,6 +357,17 @@ stack caches per checkout is rebuilt per job unless it is shared here. See
   When a human approves an escalation whose decision has no
   `## Follow-ups` section, intake and review suggestions appear under
   **Notes for later**.
+- When intake accepts a smaller scope, each bullet under
+  `## Left out of scope` becomes a `needs-triage` issue with its reason and
+  open question. GitHub links it as a sub-issue. If the link fails or the
+  tracker is local, the child has a `Part of` reference and the parent gets a
+  comment. For a feature, the new issue inherits the `Branch:` directive,
+  the parent's matching branch label if present, and its GitHub milestone.
+  `job finish` reports `FINISH: OPEN SCOPE` while a cut issue still targets
+  the feature and waits in triage. Move it to the build queue or backlog, or
+  close it as not planned. `job finish <branch> --accept-open-scope` records
+  the outstanding issues in the feature PR body. Work already queued for
+  the feature still has to finish.
 - `feature_review` (default `true`): `job finish` has a reviewer read the
   whole feature branch before it merges. `feature_review_every` (default `0`,
   off): after every N-th job merged into a feature branch while it still has
