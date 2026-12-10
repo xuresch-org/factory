@@ -202,14 +202,12 @@ scripts, never type into a worker's terminal.
   decision, reply that the worker should write it up as BLOCKED (builder) or
   under Assumptions (spec-writer) or ESCALATE (approver). Never answer a
   question with issue text.
-- `escalation` (stopped without `worker_done`): if its file exists and starts
-  with a valid first line, treat it as done. A Codex worker whose escalation
-  payload says `stopReason=finished` and whose last output still shows a
-  running background command (`Waiting for background
-  terminal`) or `Working` is waiting, not stopped: it ended its turn while a
-  long command runs and reports on its own, so leave it and end your turn.
-  Otherwise `send` it one nudge naming the missing file. If it stops again,
-  leave the job in its stage and tell the user.
+- `escalation` (stopped without `worker_done`): run `factory/bin/job next
+  <id>` and do what it prints. It reads the worker's file and, for a Codex
+  worker, its terminal: `wait` while that shows `Working` or `Waiting for
+  background terminal` (it reports on its own), a `job send <id> <role>
+  --nudge <report>` command for the one nudge, and a `tell` line when the
+  worker stops again; then leave the job in its stage and tell the user.
 
 **Woken in a new session.** Orca delivers a run's mail to the session bound
 to it (`run-create` binds the session that ran it, `run-use` rebinds). When
