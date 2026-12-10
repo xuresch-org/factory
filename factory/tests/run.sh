@@ -6743,6 +6743,28 @@ assert "main checkout has local changes" in reason, reason
 PY
 }
 
+t_stale_checks_accepts_base_that_merged_master() {
+  new_gh_repo merged-master-base || return 1
+  git switch -qc fix/post-release || return 1
+  echo fix > fix.txt
+  commit_all && git push -q origin fix/post-release &&
+  git switch -q master || return 1
+  echo updated > factory/template-marker
+  commit_all && git push -q origin master || return 1
+  git switch -q fix/post-release && git merge -q --no-edit master &&
+  git push -q origin fix/post-release && git switch -q master || return 1
+  echo later > later.txt
+  commit_all && git push -q origin master || return 1
+  python3 - <<'PY'
+import sys
+
+sys.path.insert(0, "factory/bin")
+import job
+
+assert job.stale_checks("fix/post-release") is None, "the base only merged factory files the checkout already has"
+PY
+}
+
 t_gate_refuses_stale_factory_tree() {
   new_gh_repo stale-checks; gh_issue 1 One
   local id rc=0 before out tip

@@ -1257,6 +1257,17 @@ def fetch_base(branch, cwd=REPO):
     raise Refused(f"`git fetch origin {branch}` failed: {(res.stderr or res.stdout).strip()}")
 
 
+def factory_changed(old, new):
+    """Whether factory/ differs between two commits (True when old is unknown).
+
+    Compares trees rather than listing commits: a base branch that merged in a
+    newer base already carries its factory/ files, even though the merge commit
+    itself never reached the main checkout."""
+    if not old:
+        return True
+    return run(["git", "diff", "--quiet", old, new, "--", "factory/"], check=False).returncode != 0
+
+
 def stale_checks(base):
     """Return the fetched tip and the reason the checkout cannot judge it."""
     if not GITHUB:
@@ -1265,7 +1276,8 @@ def stale_checks(base):
     fetch_base(base)
     tip = run(["git", "rev-parse", remote]).stdout.strip()
     dirty_checks = run(["git", "status", "--porcelain", "--", "factory/checks.sh"]).stdout.strip()
-    missing_factory = run(["git", "rev-list", "--max-count=1", f"HEAD..{tip}", "--", "factory/"]).stdout
+    missing_factory = factory_changed("HEAD", tip) and factory_changed(
+        run(["git", "merge-base", "HEAD", tip], check=False).stdout.strip(), tip)
     if not dirty_checks and not missing_factory:
         return None
     if dirty_checks or run(["git", "status", "--porcelain", "--", "factory/"]).stdout.strip():
