@@ -685,6 +685,7 @@ def job_dir(job_id):
 # commands say whom they wait for, then wait.
 
 _locks = {}
+_admission_lock = None
 _busy = {}  # job id -> the lock holder, for jobs this process read without the lock
 COMMAND = "job"  # this process's command, for the lock file (main sets it)
 NO_WAIT = False  # main sets it for read-only commands and sync
@@ -694,15 +695,21 @@ LOCK_WAIT_SECONDS = 2
 def lock_holder(job_id):
     """{command, pid, since} as the job lock's holder wrote it, or {}."""
     try:
-        return json.loads((job_dir(job_id) / ".lock").read_text())
+        info = json.loads((job_dir(job_id) / ".lock").read_text())
+        pid = info.get("pid") if isinstance(info, dict) else None
+        if type(pid) is int and pid > 0 and pid_alive(pid, info.get("start")):
+            return info
     except (OSError, ValueError):
-        return {}
+        pass
+    return {}
 
 
 def busy_note(info):
     """What holds a job's lock: "merge in progress since 14:02 (pid 4711)"."""
     cmd = info.get("command")
-    what = "merge" if cmd == "merge" else f"`job {cmd}`" if cmd else "another job command"
+    if not cmd:
+        return "lock held by another job command"
+    what = "merge" if cmd == "merge" else f"`job {cmd}`"
     since = clock(info["since"]) if info.get("since") else "?"
     return f"{what} in progress since {since}" + (f" (pid {info['pid']})" if info.get("pid") else "")
 
@@ -737,20 +744,25 @@ def take_lock(job_id, *, wait=True):
               file=sys.stderr, flush=True)
         fcntl.flock(f, fcntl.LOCK_EX)
         break
-    f.seek(0)
-    f.truncate()
-    f.write(json.dumps({"command": COMMAND, "pid": os.getpid(), "since": time.time()}) + "\n")
-    f.flush()
+    write_lock_holder(f)
     _locks[job_id] = f
     return True
 
 
-def load(job_id):
+def write_lock_holder(lock):
+    pid = os.getpid()
+    lock.seek(0)
+    lock.truncate()
+    lock.write(json.dumps({"command": COMMAND, "pid": pid, "start": proc_start(pid), "since": time.time()}) + "\n")
+    lock.flush()
+
+
+def load(job_id, *, wait=True):
     """Read a job, holding its lock until this process exits (see take_lock)."""
     path = job_dir(job_id) / "job.json"
     if not path.exists():
         die(f"no job {job_id}")
-    if job_id not in _locks and job_id not in _busy and not take_lock(job_id):
+    if job_id not in _locks and job_id not in _busy and not take_lock(job_id, wait=wait):
         _busy[job_id] = lock_holder(job_id)
     return jobfiles.read_job(path)  # save() replaces it whole: safe to read without the lock
 
@@ -819,9 +831,20 @@ def history_run(job, command):
 
 
 def all_jobs():
-    if not JOBS.exists():
-        return []
-    return [load(p.name) for p in sorted(JOBS.iterdir()) if (p / "job.json").exists()]
+    """Lock jobs in ID order for commands that may update several of them."""
+    return [load(path.parent.name, wait=False) for path in sorted(JOBS.glob("*/job.json"))]
+
+
+def scan_job(path):
+    """Skip a busy peer's lock and use its atomically replaced job.json."""
+    job_id = path.parent.name
+    if not take_lock(job_id, wait=False):
+        print(f"job: skipped {job_id}: {busy_note(lock_holder(job_id))}", file=sys.stderr)
+        return jobfiles.read_job(path)
+    try:
+        return jobfiles.read_job(path)
+    finally:
+        _locks.pop(job_id).close()
 
 
 def running(jobs):
@@ -830,31 +853,43 @@ def running(jobs):
 
 
 def slot_problem(job_id):
-    busy = [j["id"] for j in running(all_jobs()) if j["id"] != job_id]
+    busy = [j["id"] for j in running(peer_jobs()) if j["id"] != job_id]
     if len(busy) >= CONCURRENCY:
         return f"concurrency {CONCURRENCY} reached; running: {', '.join(busy)}"
     return None
 
 
+def lock_admission():
+    """Serialize slot checks through the save without locking any peer jobs."""
+    global _admission_lock
+    if _admission_lock is None:
+        git_dir = Path(run(["git", "rev-parse", "--absolute-git-dir"]).stdout.strip())
+        lock = (git_dir / "factory-admission.lock").open("a")
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        _admission_lock = lock
+
+
 def require_slot(job_id):
+    lock_admission()
     problem = slot_problem(job_id)
     require(problem is None, problem)
 
 
-def resolve(arg, *, lock_others=True):
+def resolve_id(arg, *, lock_others=True):
     if (job_dir(arg) / "job.json").exists():
-        return load(arg)
+        return arg
     key = issue_key(arg)
-    if not lock_others:
-        for path in sorted(JOBS.glob("*/job.json")):
-            snapshot, _ = jobfiles.job_snapshot(path)
-            if snapshot and snapshot.get("issue") == key:
-                return load(path.parent.name)
-        die(f"no job for issue {key}")
-    matches = [j for j in all_jobs() if j["issue"] == key]
-    if not matches:
-        die(f"no job for issue {key}")
-    return matches[0]
+    for path in sorted(JOBS.glob("*/job.json")):
+        snapshot, _ = jobfiles.job_snapshot(path)
+        if snapshot and snapshot.get("issue") == key:
+            return path.parent.name
+        if lock_others:
+            scan_job(path)
+    die(f"no job for issue {key}")
+
+
+def resolve(arg, *, lock_others=True):
+    return load(resolve_id(arg, lock_others=lock_others))
 
 
 def round_dir(job, n=None):
@@ -2999,6 +3034,8 @@ def apply_transition(job, decision):
 
 
 def advance(job, stage):
+    if job["stage"] == "needs-info" and stage == "intake":
+        lock_admission()
     return apply_transition(job, transition_decision(job, stage))
 
 
@@ -4536,9 +4573,10 @@ def cmd_route_set(job, assignments):
 # ---- Feature branches: finish ---------------------------------------------
 
 
-def open_work_for(branch, *, cut_scope=()):
+def open_work_for(branch, *, cut_scope=(), jobs=None):
     """Jobs and tickets that still target <branch>."""
-    jobs = [f"job {j['id']} ({j['stage']})" for j in all_jobs() if jbase(j) == branch and j["stage"] not in TERMINAL]
+    jobs = [f"job {j['id']} ({j['stage']})" for j in (peer_jobs() if jobs is None else jobs)
+            if jbase(j) == branch and j["stage"] not in TERMINAL]
     tickets = []
     if GITHUB:
         for name in (LABELS["queue"], LABELS["needs_info"], LABELS["needs_human"], LABELS["returned"]):
@@ -4580,11 +4618,11 @@ def untriaged_cut_scope(branch, cut_scope):
     return sorted(pending)
 
 
-def feature_hint(job):
+def feature_hint(job, peers):
     if jbase(job) != BASE:
         branch = jbase(job)
         cut_scope = feature_cut_scope(branch)
-        jobs, tickets = open_work_for(branch, cut_scope=cut_scope)
+        jobs, tickets = open_work_for(branch, cut_scope=cut_scope, jobs=peers)
         if not jobs and not tickets and not untriaged_cut_scope(branch, cut_scope):
             print(f"{job['id']}: every ticket for {jbase(job)} is done; "
                   f"run `factory/bin/job finish {jbase(job)}` to merge it into {BASE}")
@@ -4970,9 +5008,9 @@ def cmd_feature_review(branch):
     print(f"{branch}: feature review started on {describe(entry)}, dispatch {dispatch}")
 
 
-def merged_into(branch):
+def merged_into(branch, jobs=None):
     """How many jobs have merged into <branch>."""
-    return sum(1 for j in all_jobs() if jbase(j) == branch and j["stage"] == "merged")
+    return sum(1 for j in (peer_jobs() if jobs is None else jobs) if jbase(j) == branch and j["stage"] == "merged")
 
 
 def cmd_mid_review(branch):
@@ -5011,7 +5049,7 @@ def cmd_mid_review(branch):
           f"{notes.relative_to(REPO)}, which later jobs for {branch} read")
 
 
-def mid_review_due(job):
+def mid_review_due(job, peers):
     """After a job merged into a feature branch: start a mid-feature review on
     every `feature_review_every`-th merge since the last one, while the feature
     still has open tickets (when it has none, `job finish` reviews it)."""
@@ -5019,12 +5057,12 @@ def mid_review_due(job):
     branch = jbase(job)
     if not every or branch == BASE:
         return
-    jobs, tickets = open_work_for(branch)
+    jobs, tickets = open_work_for(branch, jobs=peers)
     if not jobs and not tickets:
         return
     state_file = feature_file(branch, "-mid.json")
     last = json.loads(state_file.read_text()).get("merged", 0) if state_file.exists() else 0
-    count = merged_into(branch) - last
+    count = merged_into(branch, peers) - last
     if count < every:
         return
     print(f"{branch}: {count} jobs merged since the last feature review (feature_review_every: {every})")
@@ -5083,7 +5121,8 @@ def cmd_create(number):
     if only is not None and number not in only:
         die(f"issue {number} is outside this run's selection ({' '.join(map(str, only))}); "
             "`factory/bin/job queue --clear` drops the selection")
-    existing = [j for j in all_jobs() if j["issue"] == number]
+    lock_admission()
+    existing = [j for j in peer_jobs() if j["issue"] == number]
     if existing:
         die(f"issue #{number} already has job {existing[0]['id']} ({existing[0]['stage']})")
     try:
@@ -5494,7 +5533,7 @@ def cmd_queue(args=()):
                 other_rows.append(("skip", n, "-", "-", f"not labeled {LABELS['queue']}{state}"))
     for row in rows + other_rows:
         print("\t".join(str(c) for c in row))
-    every = all_jobs()
+    every = peer_jobs()
     try:
         announce_idle(bool(rows) or bool(running(every)), every)
     except Exception:
@@ -5713,7 +5752,7 @@ def merge_job(job):
     if w:
         die(f"{job['id']}: another `job merge` (pid {w['pid']}) has been waiting for CI on "
             f"{w['head'][:7]} since {w['since']}; let it finish")
-    if is_merged(job):
+    if retry_merge_github(lambda: is_merged(job)):
         diff = ""
         if not GITHUB and structure_review_interval(job):
             tip = run(["git", "rev-parse", job["branch"]]).stdout.strip()
@@ -5764,21 +5803,23 @@ def merge_job(job):
             if GITHUB:
                 # --force-with-lease: the gate may have rewritten commit messages (trailers)
                 git(job, "push", "--force-with-lease", "origin", job["branch"])
-                set_pr_draft(job, draft=False)
-                blocked = merge_ci(job)
+                retry_merge_github(lambda: set_pr_draft(job, draft=False))
+                blocked = retry_merge_github(lambda: merge_ci(job))
                 if blocked and blocked[0] == "gone":
                     return print(f"{job['id']}: {blocked[1]}")
                 if blocked:
                     return finish_failure(blocked[0], blocked[1])
                 if why := open_default_questions(job, record=True):
                     return finish_failure("escalate", why)
-                gh("pr", "merge", str(job["pr"]), f"--{CONFIG['merge_method']}")
+                retry_merge_github(lambda: merge_pr(job))
             else:
                 diff = merge_locally(job["branch"], jbase(job),
                                      f"{spec_title(job)}\n\nMerge {job['branch']} ({job['issue']})", job["id"],
                                      record_diff=bool(structure_review_interval(job)))
             break
         except Refused as e:
+            if transient_github_error(e):
+                raise
             if base_moved(str(e)) and attempt < MERGE_ATTEMPTS:
                 print(f"{job['id']}: {jbase(job)} moved during the merge; syncing and trying again "
                       f"({attempt + 1}/{MERGE_ATTEMPTS})")
@@ -5801,11 +5842,42 @@ def merge_job(job):
     elif CONFIG.get("retro_after_merge"):
         print(f"{job['id']}: no retro: the job went through without friction")
     structure_review_due(load(job["id"]), diff)
-    feature_hint(job)
-    mid_review_due(job)
+    if jbase(job) != BASE:
+        # Release our lock before the sorted peer scan, then reacquire it alone.
+        with unlocked(job):
+            peers = [scan_job(path) for path in sorted(JOBS.glob("*/job.json"))
+                     if path.parent.name != job["id"]]
+        peers.append(job)
+        feature_hint(job, peers)
+        mid_review_due(job, peers)
 
 
 MERGE_ATTEMPTS = 3
+
+
+def transient_github_error(error):
+    message = str(error).lower()
+    return message.startswith("`gh ") and (
+        re.search(r"\bhttp(?: status)? 5\d\d\b", message)
+        or any(f"graphql: {reason}" in message for reason in ("something went wrong", "internal server error")))
+
+
+def retry_merge_github(action):
+    for attempt in range(MERGE_ATTEMPTS):
+        try:
+            return action()
+        except Refused as error:
+            if not transient_github_error(error) or attempt + 1 == MERGE_ATTEMPTS:
+                raise
+            delay = 2 ** attempt
+            print(f"job: {error}; retrying in {delay}s", file=sys.stderr, flush=True)
+            time.sleep(delay)
+
+
+def merge_pr(job):
+    # A previous attempt can have merged the PR before GitHub reported a 5xx.
+    if not is_merged(job):
+        gh("pr", "merge", str(job["pr"]), f"--{CONFIG['merge_method']}")
 
 
 @contextlib.contextmanager
@@ -5821,6 +5893,7 @@ def unlocked(job):
     finally:
         if lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
+            write_lock_holder(lock)
         fresh = jobfiles.load_job(JOBS, job["id"])
         job.clear()
         job.update(fresh)
@@ -7633,7 +7706,12 @@ def elapsed(job):
 
 
 def cmd_summary(args):
-    jobs = [resolve(a) for a in args] if args else all_jobs()
+    if args:
+        ids = [resolve_id(a) for a in args]
+        loaded = {job_id: load(job_id, wait=False) for job_id in sorted(set(ids))}
+        jobs = [loaded[job_id] for job_id in ids]
+    else:
+        jobs = all_jobs()
     rows = [("job", "issue", "stage", "round", "pr", "claude", "codex", "cost", "time")]
     for j in jobs:
         sync(j)  # for display only; the orchestrator owns the saved state

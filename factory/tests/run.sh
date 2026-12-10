@@ -387,6 +387,10 @@ elif cmd == ["run", "rerun"]:  # the rerun's results replace the PR's checks (an
     if load("commit-rerun.json") is not None:
         save("commit-checks.json", {**(load("commit-checks.json") or {}), **load("commit-rerun.json")})
 elif cmd == ["pr", "ready"]:
+    fail = load("ready-fail.json")
+    if fail and fail["count"] > 0:
+        fail["count"] -= 1; save("ready-fail.json", fail)
+        sys.exit(fail["stderr"])
     pr["isDraft"] = "--undo" in args; save("pr.json", pr)
 elif cmd == ["pr", "edit"]:  # --body and/or --title
     pr.update({k: opt(f"--{k}") for k in ("body", "title") if f"--{k}" in args}); save("pr.json", pr)
@@ -3523,6 +3527,8 @@ EOF
   q=$(J queue); local t2=$(date +%s)
   s=$(J summary); local t3=$(date +%s)
   err=$(timeout 4 factory/bin/job advance "$id" gate 2>&1 >/dev/null)
+  printf '{"command":"merge","pid":2147483647,"since":1}\n' > "factory/jobs/$id/.lock"
+  local stale; stale=$(J next "$id")
   kill "$holder"; wait "$holder" 2>/dev/null
   check "next reports the merge" "$out" "$id: wait: merge in progress since " &&
   check "with the holder's pid" "$out" "(pid $holder)" &&
@@ -3531,9 +3537,54 @@ EOF
   check "queue returns promptly" "[$(( t2 - t1 < 5 ))]" "[1]" &&
   check "summary notes it" "$s" "$id: merge in progress since " &&
   check "summary returns promptly" "[$(( t3 - t2 < 5 ))]" "[1]" &&
+  check "dead pid is ignored" "$stale" "$id: wait: lock held by another job command" &&
   check "a mutating command says why it waits" "$err" "job: $id: merge in progress since " &&
   check "job.json untouched by the readers" "$(field "$id" "d['stage']")" "build" &&
   check "once free, next works again" "$(J next "$id")" "$id: start: factory/bin/job start $id builder"
+}
+
+t_approvals_and_create_do_not_wait_on_peer_locks() {
+  new_repo approval-lock-order
+  ticket 01 First
+  ticket 02 Second '**Branch:** feature/second'
+  ticket 03 Third '**Branch:** feature/third'
+  ticket 04 New
+  set_config heavy_parallel 2
+  set_config concurrency 4
+  export APPROVAL_TEST_DIR="$TMP_ROOT/approval-lock-order"
+  cat >> factory/checks.sh <<'SH'
+if [[ $FACTORY_GATE == merge ]]; then
+  echo entered > "$APPROVAL_TEST_DIR/entered-${PWD##*/}"
+  while [[ ! -e "$APPROVAL_TEST_DIR/release-${PWD##*/}" ]]; do sleep .05; done
+fi
+SH
+  commit_all || return 1
+  local second third p2 p3 out
+  J create f/01 >/dev/null && second=$(to_build 02 low none) && third=$(to_build 03 low none) || return 1
+  local id
+  for id in "$second" "$third"; do
+    build_commit "$id" y.txt "$id" && to_review "$id" || return 1
+    review "$id" 1 code PASS
+    J advance "$id" approve >/dev/null || return 1
+    printf 'ESCALATE\n\n## Why\nHuman decision needed.\n' > "factory/jobs/$id/decision.md"
+    J advance "$id" needs-human >/dev/null || return 1
+  done
+  timeout 20 factory/bin/job approve "$second" > "$APPROVAL_TEST_DIR/second.log" 2>&1 & p2=$!
+  timeout 20 factory/bin/job approve "$third" > "$APPROVAL_TEST_DIR/third.log" 2>&1 & p3=$!
+  trap "touch \"$APPROVAL_TEST_DIR/release-$second\" \"$APPROVAL_TEST_DIR/release-$third\"; wait $p2 $p3" EXIT
+  await_event "$APPROVAL_TEST_DIR/entered-$second" entered && await_event "$APPROVAL_TEST_DIR/entered-$third" entered || return 1
+  timeout 8 factory/bin/job create f/04 > "$APPROVAL_TEST_DIR/create.log" 2>&1 &
+  local create=$!
+  # Create must complete while both approve commands still own their locks.
+  wait "$create" || { cat "$APPROVAL_TEST_DIR/create.log"; return 1; }
+  check "lookup by issue skips busy peers" "$(timeout 3 factory/bin/job next f/04 2>&1)" "skipped $third" || return 1
+  touch "$APPROVAL_TEST_DIR/release-$second"
+  wait "$p2" || { cat "$APPROVAL_TEST_DIR/second.log"; return 1; }
+  check "the post-merge scan names the busy peer" "$(cat "$APPROVAL_TEST_DIR/second.log")" "skipped $third" || return 1
+  touch "$APPROVAL_TEST_DIR/release-$third"
+  wait "$p3" || { cat "$APPROVAL_TEST_DIR/third.log"; return 1; }
+  out=$(cat "$APPROVAL_TEST_DIR/create.log")
+  check "both approvals and create finished" "$(field "$second" "d['stage']") $(field "$third" "d['stage']") $out" "merged merged 004-04-new"
 }
 
 t_sync_skips_a_real_merge_lock() {
@@ -3789,6 +3840,23 @@ t_gh_merge_waits_for_ci() {
                check "pending: not merged" "[$(grep -c '^pr merge' "$GH_LOG")]" "[0]" ;;
     esac || return 1
   done
+}
+
+t_gh_transient_merge_errors_keep_approval() {
+  new_gh_repo transient-merge; gh_issue 1 One
+  local id out rc
+  id=$(gh_to_merging 1) || return 1
+  gh_pr_set 'pr["isDraft"] = True'
+  printf '{"count":1,"stderr":"GraphQL: Something went wrong"}\n' > "$GH/ready-fail.json"
+  printf '{"count":3,"stderr":"HTTP 503: Service Unavailable"}\n' > "$GH/merge-fail.json"
+  out=$(J merge "$id" 2>&1); rc=$?
+  check "the transient failure is reported" "[$rc] $out" '[1]' &&
+  check "marking ready was retried" "[$(grep -c '^pr ready' "$GH_LOG")]" '[2]' &&
+  check "merging was retried" "[$(grep -c '^pr merge' "$GH_LOG")]" '[3]' &&
+  check "approval survives exhausted retries" "$(head -1 "factory/jobs/$id/decision.md")" APPROVE &&
+  check "job stays in merging" "$(field "$id" "d['stage']")" merging &&
+  check "next offers a merge retry" "$(J next "$id")" "run: factory/bin/job merge $id" &&
+  check "the next invocation can finish" "$(J merge "$id")" "merged PR #7"
 }
 
 t_gh_ci_wait_frees_the_job() {
