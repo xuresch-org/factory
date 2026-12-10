@@ -348,12 +348,15 @@ stack caches per checkout is rebuilt per job unless it is shared here. See
 - `builder.ui_fixes_before_fallback` (default 2): how many rounds the default
   builder gets to carry out the UX/UI reviewers' findings before the fallback
   builder takes over. The last round a job has always goes to the fallback.
-- `follow_ups` (default `"bugs"`): file verified `fix` bullets from the
+- `follow_ups` (default `"bugs"`): file verified `fix` and `bug` bullets from the
   approver's final `## Follow-ups` as issues. Other verified bullets go under
   **Notes for later** on the merged ticket and in the feature PR body.
   `"all"` files every verified bullet from that same section. New jobs
   record the setting at creation. Jobs already underway when the update
   lands finish with the filing rules they started with.
+  When a human approves an escalation whose decision has no
+  `## Follow-ups` section, intake and review suggestions appear under
+  **Notes for later**.
 - `feature_review` (default `true`): `job finish` has a reviewer read the
   whole feature branch before it merges. `feature_review_every` (default `0`,
   off): after every N-th job merged into a feature branch while it still has

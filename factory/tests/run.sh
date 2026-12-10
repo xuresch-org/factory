@@ -14,7 +14,10 @@ set -uo pipefail
 
 FACTORY_SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TMP_ROOT="${FACTORY_TEST_TMP:-$(mktemp -d)}"
-mkdir -p "$TMP_ROOT"
+# Keep the installed fixtures consistent if the working tree changes mid-run.
+FIXTURE_SOURCE="$TMP_ROOT/.factory-source"
+mkdir -p "$FIXTURE_SOURCE" &&
+  cp -r "$FACTORY_SRC/bin" "$FACTORY_SRC/agents" "$FACTORY_SRC/config.json" "$FIXTURE_SOURCE/" || exit 1
 PASS=0
 FAIL=0
 FAILED=()
@@ -57,7 +60,7 @@ EOF
   unset CLAUDE_CODE_SESSION_ID CLAUDECODE CLAUDE_PID ORCA_TERMINAL_HANDLE FAKE_WORKER
   cd "$dir/repo" || exit 1
   git init -q -b master && git config user.email t@t && git config user.name t
-  mkdir -p factory && cp -r "$FACTORY_SRC/bin" "$FACTORY_SRC/agents" "$FACTORY_SRC/config.json" factory/
+  mkdir -p factory && cp -r "$FIXTURE_SOURCE/bin" "$FIXTURE_SOURCE/agents" "$FIXTURE_SOURCE/config.json" factory/
   rm -rf factory/bin/__pycache__
   printf '#!/usr/bin/env bash\nset -e\ntest ! -f FAIL\n' > factory/checks.sh
   python3 - <<'EOF'
@@ -1013,7 +1016,8 @@ t_final_decision_follow_ups() {
 - fix(web): Show the missing state: confirmed at `web.ts:12`.
 - fix(api): Add the missing case to #8: reproduced with the empty fixture.
 - refactor(web): Share the status wrapper: duplicate wrappers at `ui.ts:8` and `web.ts:20`.
-- fix(web): Missing evidence
+- fix(web): Error: null shown: reproduced by opening an empty record.
+- refactor(web): Simplify the empty state
 
 ## Notes for later
 - Keep the support runbook nearby.
@@ -1024,17 +1028,80 @@ MD
     comment=$(cat "$GH_LOG")
     check "original notes still appear" "$comment" 'Keep the support runbook nearby.' || return 1
     if [[ $mode == bugs ]]; then
-      check "only the fix creates an issue" "[$(grep -c '^issue create' "$GH_LOG")]" "[1]" &&
+      check "only the fixes create issues" "[$(grep -c '^issue create' "$GH_LOG")]" "[2]" &&
+      check "the title keeps its interior colon" "$(cat "$GH/issue-10.json")" '"title": "fix(web): Error: null shown"' &&
       check "the refactor appears under notes with evidence" "$comment" \
         $'**Notes for later**\n\n- Keep the support runbook nearby.\n\n- refactor(web): Share the status wrapper: duplicate wrappers at `ui.ts:8` and `web.ts:20`.' &&
       check "feature release notes carry the same item" "$(jobpy "print(j.feature_pr_body('master'))")" \
         'refactor(web): Share the status wrapper: duplicate wrappers at `ui.ts:8` and `web.ts:20`.' || return 1
     else
-      check "all files the two new issues from the final decision" "[$(grep -c '^issue create' "$GH_LOG")]" "[2]" &&
+      check "all files the four new issues from the final decision" "[$(grep -c '^issue create' "$GH_LOG")]" "[4]" &&
       check "the refactor is now filed" "$(cat "$GH/issue-10.json")" 'Share the status wrapper' &&
       [[ $comment != *$'**Notes for later**\n\n- Keep the support runbook nearby.\n\n- refactor(web):'* ]] || return 1
     fi
   done
+}
+
+t_follow_up_prefixes_and_missing_evidence() {
+  new_gh_repo followup-prefixes; gh_issue 1 Parent
+  local id decision notes
+  id=$(gh_to_merging 1) || return 1
+  decision="factory/jobs/$id/decision.md"
+  cat >> "$decision" <<'MD'
+
+## Follow-ups
+- fix(web): Preserve the whole title
+- **FIX (web):** Restore the empty state
+- `fix(api)`: Reject empty ids
+- bug: Show the error
+- prefix: Match the whole word
+- fixture: Use a new sample
+- hotfix: Refresh the release notes
+- docs(web): Describe the empty state
+
+## Notes for later
+None.
+MD
+  J merge "$id" >/dev/null || return 1
+  notes=$(field "$id" "d['follow_up_notes']")
+  check "the whole fix title is filed without evidence" "$(cat "$GH/issue-2.json")" '"title": "fix(web): Preserve the whole title"' &&
+  check "bold uppercase fix with a spaced scope files" "$(cat "$GH/issue-3.json")" '"title": "**FIX (web):** Restore the empty state"' &&
+  check "a code-formatted prefix files" "$(cat "$GH/issue-4.json")" '"title": "`fix(api)`: Reject empty ids"' &&
+  check "bug is a fix alias" "$(cat "$GH/issue-5.json")" '"title": "bug: Show the error"' &&
+  [[ $notes == $'- prefix: Match the whole word\n- fixture: Use a new sample\n- hotfix: Refresh the release notes\n- docs(web): Describe the empty state' ]] &&
+  check "None is omitted from the merge comment" "$(cat "$GH_LOG")" $'**Notes for later**\n\n- prefix:' || return 1
+
+  job_set "$id" "d['stage'] = 'merging'" && J merge "$id" >/dev/null &&
+  [[ $(field "$id" "d['follow_up_notes']") == "$notes" ]] || return 1
+  sed -i '/^## Follow-ups/,$d' "$decision"
+  job_set "$id" "d['stage'] = 'merging'" && J merge "$id" >/dev/null &&
+  check "the rerun does not file the fixes again" "[$(grep -c '^issue create' "$GH_LOG")]" "[4]" &&
+  check "the rerun clears removed notes in saved state" "[$(field "$id" "d['follow_up_notes']")]" "[]"
+}
+
+t_human_approval_preserves_suggestions_as_notes() {
+  new_gh_repo human-approval-followups; gh_issue 1 Parent
+  set_config follow_ups '"all"'
+  local id dir
+  id=$(gh_to_approve 1) || return 1
+  dir="factory/jobs/$id"
+  add_follow_up "$id"
+  printf '\n## Follow-ups\n- fix(web): Restore state: reproduced at y.txt:1.\n' >> "$dir/round-1/review-code.md"
+  J advance "$id" approve >/dev/null || return 1
+  printf 'ESCALATE\n\n## Why\nConfirm the rollout.\n' > "$dir/decision.md"
+  J advance "$id" needs-human >/dev/null && J approve "$id" >/dev/null &&
+  check "no unverified suggestion is filed, even in all mode" "[$(grep -c '^issue create' "$GH_LOG")]" "[0]" &&
+  check "suggestions are included as notes on the parent" "$(cat "$GH_LOG")" \
+    $'**Notes for later**\n\n- Do the other half: it was too big.\n- fix(web): Restore state: reproduced at y.txt:1.' &&
+  check "the feature PR has the fallback notes" "$(jobpy "print(j.feature_pr_body('master'))")" 'fix(web): Restore state: reproduced at y.txt:1.'
+}
+
+t_invalid_follow_up_mode_refuses_job_creation() {
+  new_repo invalid-followups; ticket 01 One; commit_all
+  set_config follow_ups '"everything"'
+  if J create f/01 > "$TMP_ROOT/invalid-followups-output" 2>&1; then return 1; fi
+  check "invalid filing mode is reported" "$(cat "$TMP_ROOT/invalid-followups-output")" 'follow_ups must be "bugs" or "all"' &&
+  [[ ! -d factory/jobs ]]
 }
 
 t_legacy_intake_follow_ups_filed_once() {
@@ -1153,6 +1220,9 @@ t_approver_critical_findings_go_back_to_build() {
   check "the decision is archived" "$(cat "$jd/round-1/decision.md")" 'y.txt:1 breaks the main flow' || return 1
   build_commit "$id" y.txt fixed && to_review "$id" || return 1
   review "$id" 2 code PASS && J advance "$id" approve >/dev/null || return 1
+  check "the second round asks for a fresh approval" "$(J next "$id")" "start: factory/bin/job start $id approver" &&
+  check "an earlier REBUILD does not allow advancing to build" "$(J advance "$id" build 2>&1)" 'decision.md must start with' &&
+  check "the second round is still in approve" "$(field "$id" "d['stage'], d['round']")" "('approve', 2)" || return 1
   printf 'APPROVE\n\n## Why\nThe main flow works with an empty input.\n' > "$jd/decision.md"
   J merge "$id" >/dev/null &&
   check "the fixed job merges" "$(field "$id" "d['stage']")" "merged" &&
