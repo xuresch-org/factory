@@ -53,6 +53,8 @@ class Facts:
     merge_reason: str | None = None
     critical_findings: str | None = None
     proof: str | None = None
+    nits: dict = field(default_factory=dict)
+    nit_notes: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -138,17 +140,21 @@ def _review(job, facts):
               Effect("record_round_ci", (facts.head, facts.review_ci)))
     pr = Effect("update_pr_review")
     if not changes:
+        remaining_nits = tuple(facts.nits.values()) if not rounds_left(job) else ()
+        notes = Effect("record_nit_notes", (facts.nit_notes + remaining_nits,))
         if facts.review_ci and facts.review_ci.startswith("CI: FAIL\n"):
             rerun = ((job.get("ci_reruns") or {}).get(facts.head) or {}).get("runs")
             state = "CI: FAIL after rerun" if rerun else "CI: FAIL"
             reason = f'{state} on PR #{job["pr"]}. See round-{job["round"]}/ci.md.'
             if rounds_left(job):
-                return _transition("build", reason, *record, Effect("remember_reviewed", (True,)),
+                return _transition("build", reason, *record, notes, Effect("remember_reviewed", (True,)),
                                    Effect("next_round"), pr, legacy_target="approve")
             reason += " The job has reached its round limit."
-            return _transition("needs-human", reason, *record, Effect("escalate", (reason,)), pr,
+            return _transition("needs-human", reason, *record, notes, Effect("escalate", (reason,)), pr,
                                legacy_target="approve")
-        return _transition("approve", "every review passed", *record, Effect("open_approval"), pr)
+        if rounds_left(job) and facts.nits:
+            return _nit_round(facts, *record, pr, legacy_target="approve")
+        return _transition("approve", "every review passed", *record, notes, Effect("open_approval"), pr)
     if facts.disputes:
         keys = ", ".join(dispute["key"] for dispute in facts.disputes)
         return _transition("needs-human", f"{keys} stayed disputed", *record,
@@ -161,6 +167,12 @@ def _review(job, facts):
               f'from: {", ".join(changes)}.')
     return _transition("needs-human", f"review rounds exhausted ({', '.join(changes)})",
                        *record, Effect("escalate", (reason,)), pr)
+
+
+def _nit_round(facts, *effects, legacy_target):
+    return _transition("build", "address small findings in this job", *effects,
+                       Effect("record_nit_notes", (facts.nit_notes,)), Effect("remember_reviewed"),
+                       Effect("next_round"), Effect("open_nit_round", (facts.nits,)), legacy_target=legacy_target)
 
 
 def _merge_failure(job, facts):
@@ -263,6 +275,8 @@ def _progression(job, facts, target, max_rounds):
             return Decision("refuse", "the branch changed after review; the approver only writes decision.md")
         proof = (Effect("record_proof"),)
         if report == "APPROVE":
+            if rounds_left(job) and facts.nits:
+                return _nit_round(facts, *proof, legacy_target="merging")
             return _transition("merging", "the approver approved", *proof, Effect("record_approval", ("approver",)))
         if report == "REBUILD":
             if not facts.critical_findings:

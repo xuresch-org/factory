@@ -1678,6 +1678,34 @@ EARLIER_RE = re.compile(r"^[ \t]*(?:[-*][ \t]+|\d+[.)][ \t]+)?\**(F\d+)\**[ \t]*
                         re.I | re.M)
 ANSWER_RE = re.compile(r"^[ \t]*(?:[-*][ \t]+|\d+[.)][ \t]+)?\**([a-z]+)[ \t]+(F\d+)\**[ \t]*[:-]?[ \t]*\**(fixed|disagree|declined)\b\**[: \t]*(.*)$",
                        re.I | re.M)
+NIT_ANSWER_RE = re.compile(r"^\s*[-*]\s+(.+?):\s*(fixed|disagree):\s*(\S.*)$", re.I)
+
+
+def addresses_diff(job, text, *, location=False):
+    """Match a cited repo-relative path against the files on the reviewed diff."""
+    end = r"`?:\d+\b" if location else r"(?![\w/-]|\.\w)"
+    return any(re.search(rf"(?<![\w./-])(?:\./)?{re.escape(path)}{end}", text)
+               for path in job.get("review_paths", ()))
+
+
+def active_nits(job):
+    round_ = job.get("nit_round") or {}
+    return round_["items"] if round_.get("round") == job["round"] else {}
+
+
+def review_nits(job):
+    items, notes = {}, []
+    for lens in reviewers(job):
+        path = round_dir(job) / f"review-{lens}.md"
+        findings, _ = review_findings(path)
+        for fid, (severity, text) in findings.items():
+            if severity != "nit":
+                continue
+            if addresses_diff(job, text, location=True):
+                items[f"{lens} {fid}"] = text
+            else:
+                notes.append(text)
+    return items, tuple(notes)
 
 
 def review_findings(path):
@@ -1744,6 +1772,14 @@ def validated_builder_answers(job):
     """Before the gate: build.md answers every finding the last reviews left
     open. Return the answers to record for the dispute count."""
     answers, owed = builder_answers(job), {}
+    nits = active_nits(job)
+    if nits:
+        build = job_dir(job["id"]) / "build.md"
+        body = section(build, "Nits") if newer_report(build, round_dir(job) / "nits.md") else None
+        addressed = {m[1].casefold() for line in (body or "").splitlines() if (m := NIT_ANSWER_RE.match(line))}
+        missing = [key for key in nits if key.casefold() not in addressed]
+        require(not missing, f"build.md doesn't answer {', '.join(missing)} under `## Nits`: "
+                "write `- <item>: fixed: <reason>` or `- <item>: disagree: <reason>`")
     for lens in reviewers(job):
         n, ids = owed_findings(job, lens)
         owed.update({f"{lens} {i}": n for i in ids})
@@ -1975,7 +2011,7 @@ def rerun_lenses(job):
     return set(CONFIG.get("rerun_every_round", {}).get(risk, ["code", "security"]))
 
 
-def skip_unchanged_reviews(job):
+def skip_unchanged_reviews(job, *, only=None):
     """From round 2 on, a lens that passed carries its PASS forward instead of
     running again, unless it reviews every round at this risk
     (`rerun_every_round`) or the diff since it last looked touches its
@@ -1991,13 +2027,16 @@ def skip_unchanged_reviews(job):
     skipped = {}
     for lens in reviewers(job):
         f = rd / f"review-{lens}.md"
-        if lens in always or lens not in carry["passed"] or f.exists():
+        if lens not in carry["passed"] or f.exists() or (lens in always if only is None else lens in only):
             continue
         since = (job.get("reviewed_at") or {}).get(lens, carry["head"])
         rule = rules.get(lens)
         if carry.get("paths_only") and not (rule or {}).get("paths"):
             continue
-        if rule:
+        if only is not None:
+            why = f"PASS in round {k}; this nit round does not address {lens} findings"
+            detail = why + "."
+        elif rule:
             res = git(job, "diff", "--name-only", "--no-renames", "-z", f"{since}..{head}", check=False)
             if res.returncode != 0:  # the reviewed commit is gone (a rewritten branch): look again
                 continue
@@ -2588,7 +2627,11 @@ def observe_transition(job, target=None, *, reading=None, review_ci=None):
         dirty = bool(git(job, "status", "--porcelain").stdout.strip())
         head = git(job, "rev-parse", "HEAD").stdout.strip()
         disputes = tuple(stuck_disputes(job)) if "CHANGES" in verdicts.values() and not dirty else ()
-        return facts(reviews=verdicts, dirty=dirty, head=head, disputes=disputes, review_ci=review_ci)
+        nits, notes = ({}, ())
+        if job.get("follow_up_mode") == "bundle" and set(verdicts.values()) == {"PASS"}:
+            nits, notes = review_nits(job)
+        return facts(reviews=verdicts, dirty=dirty, head=head, disputes=disputes, review_ci=review_ci,
+                     nits=nits, nit_notes=notes)
     if stage == "approve":
         record = proof_record(job)
         if (record is None or record["state"] != "skipped") and (job.get("workers") or {}).get("prover"):
@@ -2614,7 +2657,12 @@ def observe_transition(job, target=None, *, reading=None, review_ci=None):
                 if conflict := base_preflight(job):
                     return conflict
             fixes = section(decision, "Critical findings") if line == "REBUILD" else None
-            return facts(report=line, dirty=dirty, head=head, critical_findings=fixes, proof=record["state"])
+            nits = {}
+            if line == "APPROVE" and job.get("follow_up_mode") == "bundle":
+                items = [render_follow_up(title, why) for title, why in follow_ups(decision)
+                         if in_diff_follow_up(job, title, why)]
+                nits = {f"approver {n}": item for n, item in enumerate(dict.fromkeys(items), 1)}
+            return facts(report=line, dirty=dirty, head=head, critical_findings=fixes, proof=record["state"], nits=nits)
         return facts(report=line, proof=record["state"])
     if stage == "merging":
         line = first_line(d / "decision.md")
@@ -2847,9 +2895,14 @@ def escalate_build(job, status):
 def open_review(job, head):
     job["reviews"] = {r: "pending" for r in reviewers(job)}
     job["review_head"] = head
-    k = merge_only_from(job, head)
+    if job.get("follow_up_mode") == "bundle":
+        paths = git(job, "diff", "--name-only", "--no-renames", "-z", f"{jref(job)}...{head}")
+        job["review_paths"] = paths.stdout.rstrip("\0").split("\0") if paths.stdout else []
+    nits = active_nits(job)
+    k = None if nits else merge_only_from(job, head)
     job["merge_only"] = {"round": job["round"], "from": k, "head": job["carry"]["head"]} if k else None
-    job["skipped_reviews"] = carry_merge_only(job, k) if k else skip_unchanged_reviews(job)
+    only = {key.split()[0] for key in nits} if nits else None
+    job["skipped_reviews"] = carry_merge_only(job, k) if k else skip_unchanged_reviews(job, only=only)
     job["reviews"].update({r: "PASS" for r in job["skipped_reviews"]})
     job.setdefault("review_log", {})[str(job["round"])] = {
         r: describe(e) for r, e in job["agents"]["reviewers"].items() if r not in job["skipped_reviews"]}
@@ -2926,6 +2979,17 @@ def record_review_verdicts(job, verdicts):
     job["review_problems"] = {}
 
 
+def record_nit_notes(job, notes):
+    if notes:
+        job["nit_notes"] = list(dict.fromkeys([*job.get("nit_notes", ()), *notes]))
+
+
+def open_nit_round(job, items):
+    job["nit_round"] = {"round": job["round"], "items": items}
+    lines = "\n".join(f"- {key}: {text}" for key, text in items.items())
+    (round_dir(job) / "nits.md").write_text(f"## Nits to answer\n\n{lines}\n")
+
+
 def escalate_disputes(job, disputes):
     escalate(job, dispute_text(job, disputes))
 
@@ -2983,7 +3047,8 @@ def apply_effects(job, decision):
         "record_approval": record_approval, "resume_ticket": resume_ticket, "reset_after_feedback": reset_after_feedback,
         "record_merge_failure": record_merge_failure, "grant_conflict_round": grant_conflict_round,
         "request_human": request_human,
-        "record_review_verdicts": record_review_verdicts, "sync_with_base": sync_with_base,
+        "record_review_verdicts": record_review_verdicts, "record_nit_notes": record_nit_notes,
+        "open_nit_round": open_nit_round, "sync_with_base": sync_with_base,
     }
     for effect in decision.effects:
         if effect.name == "finish":
@@ -3570,6 +3635,15 @@ def follow_up_key(parent, title):
     return hashlib.sha256(f"{parent}\0{follow_up_title(title)}".encode()).hexdigest()
 
 
+def render_follow_up(title, why):
+    return f"{title}: {why}" if why else title
+
+
+def in_diff_follow_up(job, title, why):
+    # The approver can identify in-diff behavior even without a file citation.
+    return title.casefold().startswith("[in-diff] ") or addresses_diff(job, f"{title} {why}")
+
+
 def follow_up_context(title, body):
     """A title with minor wording differences needs a shared file to match."""
     words = tuple(word for word in follow_up_title(title).split() if word not in {"a", "an", "the", "in", "on"})
@@ -3595,9 +3669,8 @@ def open_parent_follow_ups(job):
         body = issue.get("body") or ""
         key = str(issue["number"])
         by_number[int(key.rsplit("/", 1)[-1])] = key
-        key = re.search(r"<!-- factory:follow-up ([0-9a-f]{64}) -->", body)
-        if key:
-            existing[key[1]] = str(issue["number"])
+        for key in re.findall(r"<!-- factory:follow-up ([0-9a-f]{64}) -->", body):
+            existing[key] = str(issue["number"])
         if re.search(reference, body):
             title = issue["title"] if GITHUB else re.sub(r"^\d+:\s*", "", issue["title"])
             existing[follow_up_key(parent, title)] = str(issue["number"])
@@ -3654,6 +3727,70 @@ def file_local_triage_issue(job, title, body, labels):
     return f"{folder.parent.name}/{nn}"
 
 
+def matching_follow_up(key, title, why, existing, by_context, by_number):
+    numbers = set(re.findall(r"(?<![\w/&#])#(\d+)\b", f"{title} {why}"))
+    explicit = by_number.get(int(numbers.pop())) if len(numbers) == 1 else None
+    matches = {found for context in follow_up_context(title, why) for found in by_context.get(context, ())}
+    return explicit or existing.get(key) or (next(iter(matches)) if len(matches) == 1 else None), explicit
+
+
+def create_bundled_follow_up(job, decision):
+    parent = str(job["issue"])
+    pending, notes = {}, []
+    for title, why in follow_ups(decision):
+        if in_diff_follow_up(job, title, why) or not follow_up_prefix(title, "fix|bug"):
+            notes.append(f"- {render_follow_up(title, why)}")
+        else:
+            pending.setdefault(follow_up_key(parent, title), (title, why))
+    rendered = "\n".join(notes)
+    if job.get("follow_up_notes") != rendered:
+        job["follow_up_notes"] = rendered
+        save(job)
+    recorded = job.get("follow_ups") or []
+    done = {key for f in recorded for key in (f["source_key"], *f.get("item_keys", ()))}
+    pending = {key: item for key, item in pending.items() if key not in done}
+    if not pending:
+        return []
+    existing, by_context, by_number = open_parent_follow_ups(job)
+    origin = f"Follow-up from {parent} (factory job {job['id']}, decision.md)."
+    bundle_title = f"Follow-up bugs for {job['title']}"
+    bundle_key = follow_up_key(parent, f"factory job {job['id']} bug bundle")
+    bundle = next((f for f in recorded if f["source_key"] == bundle_key), None)
+    bundle_ref = bundle["issue"] if bundle else existing.get(bundle_key)
+    unmatched, bundled = {}, []
+    for key, (title, why) in pending.items():
+        if bundle_ref and existing.get(key) == bundle_ref:
+            bundled.append(key)
+            continue
+        ref, explicit = matching_follow_up(key, title, why, existing, by_context, by_number)
+        if not ref:
+            unmatched[key] = (title, why)
+            continue
+        if explicit and key not in existing:
+            TICKETS.comment(ref, f"### {title}\n\n{origin}\n\n{why}".rstrip())
+        job.setdefault("follow_ups", []).append({"title": title, "issue": ref, "source_key": key})
+        save(job)
+    checklist = "\n".join(f"- [ ] {render_follow_up(title, why)}" for title, why in unmatched.values())
+    markers = "\n".join(f"<!-- factory:follow-up {key} -->" for key in (bundle_key, *unmatched))
+    created = bool(unmatched and not bundle_ref)
+    if created:
+        bundle_ref = file_follow_up(job, bundle_title, f"{markers}\n\n{origin}\n\n{checklist}")
+    elif unmatched and bundle_ref in by_number.values():
+        TICKETS.comment(bundle_ref, f"{markers}\n\n{checklist}")
+    if bundle_ref and (bundled or unmatched):
+        if bundle is None:
+            bundle = {"title": bundle_title, "issue": bundle_ref, "source_key": bundle_key}
+            job.setdefault("follow_ups", []).append(bundle)
+        bundle.setdefault("item_keys", []).extend([*bundled, *unmatched])
+        save(job)
+    if not created:
+        return []
+    filed = f"{bundle_ref}: {bundle_title}"
+    TICKETS.comment(job["issue"], f"### Factory: follow-ups filed\n\n- {filed}\n\n"
+                    f"They wait as `{LABELS['returned']}` for triage.")
+    return [filed]
+
+
 def create_follow_ups(job, at_merge=False):
     """Find or file issue follow-ups and preserve deferred notes for release."""
     d = job_dir(job["id"])
@@ -3667,6 +3804,8 @@ def create_follow_ups(job, at_merge=False):
     decision = d / "decision.md"
     fallback = (at_merge and (job.get("approved") or {}).get("by") == "human"
                 and decision.is_file() and section(decision, "Follow-ups") is None)
+    if mode == "bundle" and not fallback:
+        return create_bundled_follow_up(job, decision) if at_merge else []
     sources = intake_and_review_follow_up_sources(job, True) if fallback else follow_up_sources(job, at_merge)
     for source, still_open in sources:
         for title, why in follow_ups(source, legacy=mode is None):
@@ -3693,8 +3832,7 @@ def create_follow_ups(job, at_merge=False):
     created = []
     for key, (title, why, source) in pending.items():
         contexts = follow_up_context(title, why)
-        numbers = set(re.findall(r"(?<![\w/&#])#(\d+)\b", f"{title} {why}"))
-        explicit = by_number.get(int(numbers.pop())) if len(numbers) == 1 else None
+        ref, explicit = matching_follow_up(key, title, why, existing, by_context, by_number)
         origin = f"Follow-up from {parent} (factory job {job['id']}, {source})."
         if explicit:
             TICKETS.comment(explicit, f"### {title}\n\n{origin}\n\n{why}".rstrip())
@@ -3702,11 +3840,6 @@ def create_follow_ups(job, at_merge=False):
             save(job)
             refs.add(explicit)
             continue
-        ref = existing.get(key)
-        if not ref:
-            matches = {found for context in contexts for found in by_context.get(context, ())}
-            if len(matches) == 1:
-                ref = matches.pop()
         if not ref:
             why = why[:1].upper() + why[1:]
             body = f"<!-- factory:follow-up {key} -->\n\n{origin}\n\n{why}".rstrip()
@@ -3730,7 +3863,8 @@ def approval_notes(job, decision):
     notes = section(decision, "Notes for later") if decision.is_file() else None
     if notes and notes.casefold() == "none.":
         notes = None
-    return "\n\n".join(filter(None, (notes, job.get("follow_up_notes"))))
+    nits = "\n".join(f"- {text}" for text in job.get("nit_notes", ()))
+    return "\n\n".join(filter(None, (notes, job.get("follow_up_notes"), nits)))
 
 
 # ---- Steering: holds, resume, rewind, route overrides -----------------------
@@ -5076,8 +5210,6 @@ def ensure_branch(branch):
 
 def cmd_create(number):
     require_orchestrator()
-    follow_up_mode = CONFIG.get("follow_ups", "bugs")
-    require(follow_up_mode in ("bugs", "all"), 'config.json follow_ups must be "bugs" or "all"')
     number = issue_key(number)
     only = run_selection()
     if only is not None and number not in only:
@@ -5130,7 +5262,7 @@ def cmd_create(number):
         "dispatch": {}, "cost_usd": 0.0, "heavy_wait_s": {}, "started": now(), "ended": None,
         "holds": holds,
         "commit_format": "conventional",  # the gate checks commit subjects and the PR title
-        "follow_up_mode": follow_up_mode,
+        "follow_up_mode": "bundle",
     }
     if isinstance(version := CONFIG.get("template_version"), dict):
         job["template_version"] = version
@@ -5707,6 +5839,8 @@ def merge_job(job):
     sync(job)
     if job["stage"] == "approve":
         save(advance(job, "merging"))
+        if job["stage"] == "build":
+            return print(f"{job['id']}: build (round {job['round']}), address the items in round-{job['round']}/nits.md")
     if job["stage"] != "merging":
         die(f"{job['id']} is in {job['stage']}, not approve or merging")
     w = merge_waiting(job)
@@ -7013,6 +7147,9 @@ def start_worker(job, role, extra):
         if why:
             lines.append(why + ". Escalate if these items are still unresolved.")
         archive_decision(job)
+        if any(key.startswith("approver ") for key in active_nits(job)):
+            lines.append(f"Recheck the follow-ups from round-{job['round'] - 1}/decision.md and the builder's "
+                         "`## Nits` answers before writing this round's decision.")
         lines.append(f"PR: {'#' + str(job['pr']) if job['pr'] else 'none'}. Final round: {job['round']}.")
     if role in {"intake", "spec"} and CONFIG.get("protected_paths"):
         lines.append(protected_note())
@@ -7250,6 +7387,9 @@ def build_message(job):
     feedback = sorted(d.glob("feedback-*.md"), key=lambda p: p.stat().st_mtime)
     if (rd / "slice-leftovers.md").exists():
         msg = f"Finish the slice leftovers in round-{n}/slice-leftovers.md and record slice evidence in build.md."
+    elif active_nits(job):
+        msg = (f"Address the items in round-{n}/nits.md. In build.md under `## Nits`, answer each as "
+               "`- <item>: fixed: <reason>` or `- <item>: disagree: <reason>`. Push any fixes.")
     elif (rd / "merge-back.md").exists():
         msg = f"Read round-{n}/merge-back.md and base-sync.md, fix it, and update build.md."
     elif (before.get("stage") == "approve"
@@ -7403,7 +7543,12 @@ def next_review(job, since):
     for lens, problem in reading[1].items():
         out.append(("send", f"{JOB} send {i} reviewer-{lens} "
                     + shlex.quote(f"review-{lens}.md does not count: {problem}. Fix it and report again.")))
-    return out or [decision_step(job, lifecycle.decide(job, observe_transition(job, reading=reading)))]
+    if out:
+        return out
+    decision = lifecycle.decide(job, observe_transition(job, reading=reading))
+    if decision.legacy_target == "approve":
+        return [("advance", f"{JOB} advance {i} approve")]
+    return [decision_step(job, decision)]
 
 
 def next_approve(job, since):

@@ -1025,9 +1025,9 @@ t_final_decision_follow_ups() {
   local mode id jd comment
   for mode in bugs all; do
     new_gh_repo "decision-followups-$mode"
-    if [[ $mode == all ]]; then set_config follow_ups '"all"'; fi
     gh_issue 1 Parent; gh_issue 8 Existing
     id=$(gh_to_merging 1) || return 1
+    job_set "$id" "d['follow_up_mode'] = '$mode'"
     jd="factory/jobs/$id"
     add_follow_up "$id"
     printf '\n## Follow-ups\n- fix(web): Review suggestion: review evidence\n' >> "$jd/round-1/review-code.md"
@@ -1068,6 +1068,7 @@ t_follow_up_prefixes_and_missing_evidence() {
   new_gh_repo followup-prefixes; gh_issue 1 Parent
   local id decision notes
   id=$(gh_to_merging 1) || return 1
+  job_set "$id" "d['follow_up_mode'] = 'bugs'"
   decision="factory/jobs/$id/decision.md"
   cat >> "$decision" <<'MD'
 
@@ -1116,14 +1117,6 @@ t_human_approval_preserves_suggestions_as_notes() {
   check "suggestions are included as notes on the parent" "$(cat "$GH_LOG")" \
     $'**Notes for later**\n\n- Do the other half: it was too big.\n- fix(web): Restore state: reproduced at y.txt:1.' &&
   check "the feature PR has the fallback notes" "$(jobpy "print(j.feature_pr_body('master'))")" 'fix(web): Restore state: reproduced at y.txt:1.'
-}
-
-t_invalid_follow_up_mode_refuses_job_creation() {
-  new_repo invalid-followups; ticket 01 One; commit_all
-  set_config follow_ups '"everything"'
-  if J create f/01 > "$TMP_ROOT/invalid-followups-output" 2>&1; then return 1; fi
-  check "invalid filing mode is reported" "$(cat "$TMP_ROOT/invalid-followups-output")" 'follow_ups must be "bugs" or "all"' &&
-  [[ ! -d factory/jobs ]]
 }
 
 t_legacy_intake_follow_ups_filed_once() {
@@ -3741,7 +3734,7 @@ t_feedback_carries_only_passes_on_untouched_paths() {
   build_commit "$id" app/copy.ts before && to_review "$id" || return 1
   local lens
   for lens in code ux security; do review "$id" 1 "$lens" PASS; done
-  rv "$id" 1 ui PASS "" "F1 [nit] app/copy.ts:1 shorten it"
+  rv "$id" 1 ui PASS "" "None."
   J advance "$id" approve >/dev/null || return 1
   printf 'ESCALATE\n\n## Why\nHuman decision needed.\n' > "$d/decision.md"
   J advance "$id" needs-human >/dev/null &&
@@ -4814,7 +4807,7 @@ t_gh_factory_label() {
   (cd ".worktrees/$id" && git push -q -u origin "factory/$id" 2>/dev/null &&
    gh pr create --draft --base master --head "factory/$id" --title "feat: t" --body b >/dev/null)
   to_review "$id"; review "$id" 1 code PASS; J advance "$id" approve >/dev/null
-  printf 'APPROVE\n\n## Follow-ups\n- fix(web): Restore state: confirmed at y.txt:1.\n' > "factory/jobs/$id/decision.md"
+  printf 'APPROVE\n\n## Follow-ups\n- fix(web): Restore state: confirmed at x.txt:1.\n' > "factory/jobs/$id/decision.md"
   check "merged" "$(J merge "$id" 2>&1)" "merged PR #7" &&
   check "follow-up filed with the factory label" "$(grep 'issue create' "$GH_LOG")" "--label needs-triage --label factory" &&
   check "the factory never edits its label" "[$(grep 'issue edit' "$GH_LOG" | grep -c 'factory')]" "[0]"
@@ -5038,7 +5031,7 @@ t_update_adds_nested_config_key() {
   python3 - <<'PY'
 import json; p = "factory/config.json"; c = json.load(open(p))
 del c["labels"]["factory"]; c["labels"]["queue"] = "agent-go"
-del c["structure_review_every"]; del c["stages"]["structure"]; del c["follow_ups"]
+del c["structure_review_every"]; del c["stages"]["structure"]
 json.dump(c, open(p, "w"), indent=2)
 PY
   commit_all
@@ -5052,11 +5045,7 @@ PY
   check "added with the template's value" "$(python3 -c "import json; print(json.load(open('factory/config.json'))['labels'])")" "'factory': $want" &&
   check "own value kept" "$(python3 -c "import json; print(json.load(open('factory/config.json'))['labels']['queue'])")" "agent-go" &&
   check "structure cadence added" "[$(config_value "c['structure_review_every']")]" "[$cadence]" &&
-  check "structure route added" "$(config_value "c['stages']['structure'] == $route")" "True" &&
-  check "follow-up mode added" "$(config_value "c['follow_ups']")" "bugs" || return 1
-  set_config follow_ups '"all"'
-  factory/bin/update "$FACTORY_SRC/.." --force >/dev/null &&
-  check "update keeps the operator's follow-up mode" "$(config_value "c['follow_ups']")" "all"
+  check "structure route added" "$(config_value "c['stages']['structure'] == $route")" "True"
 }
 
 t_update_records_template_version() {
@@ -5277,6 +5266,92 @@ t_earlier_nit_is_not_owed() {
   J advance "$id" approve && [[ $(field "$id" "d['stage']") == approve ]]
 }
 
+t_in_diff_nit_returns_to_builder_and_reruns_only_its_lens() {
+  new_repo nit-round; ticket 01 One
+  set_config rerun_every_round '{"medium":["code","ux","ui"]}'
+  commit_all
+  local id d
+  id=$(to_build 01 medium ui) || return 1
+  d="factory/jobs/$id"
+  build_commit "$id" y.txt before && to_review "$id" || return 1
+  review "$id" 1 code PASS; review "$id" 1 ux PASS
+  rv "$id" 1 ui PASS "" 'F1 [nit] `y.txt:1` Shorten the label.'
+  check "approve starts a new round" "$(J advance "$id" approve)" "build (round 2)" &&
+  check "builder gets the item ID and text" "$(cat "$d/round-2/nits.md")" 'ui F1: `y.txt:1` Shorten the label.' &&
+  check "next points to the item list" "$(J next "$id")" 'round-2/nits.md' || return 1
+  built "$id" ""
+  check "gate requires an answer" "$(J advance "$id" gate 2>&1)" "build.md doesn't answer ui F1" || return 1
+  printf '\n## Nits\n- ui F1: fixed:\n' >> "$d/build.md"
+  check "gate requires a reason" "$(J advance "$id" gate 2>&1)" 'under `## Nits`' || return 1
+  build_commit "$id" y.txt after && built "$id" ""
+  printf '\n## Nits\n- ui F1: fixed: Shortened the label.\n' >> "$d/build.md"
+  regate "$id" &&
+  check "only the UI lens runs again" "$(field "$id" "sorted(d['skipped_reviews'])")" "['code', 'ux']" || return 1
+  review "$id" 2 ui PASS
+  J advance "$id" approve >/dev/null || return 1
+  printf 'APPROVE\n\n## Why\nWorks.\n' > "$d/decision.md"
+  J merge "$id" >/dev/null &&
+  check "no issue is filed for the nit" "$(rg --files .scratch/f/issues -g '*.md' | wc -l)" "1"
+}
+
+t_nits_outside_the_diff_or_round_limit_become_merge_notes() {
+  new_gh_repo nit-notes; gh_issue 1 Parent; set_config max_rounds 1
+  local id d
+  id=$(gh_to_approve 1) || return 1
+  d="factory/jobs/$id"
+  rv "$id" 1 code PASS "" $'F1 [nit] x.txt:1 Clean up the old label.\nF2 [nit] y.txt:1 Shorten the new label.'
+  check "stays in round one" "$(J advance "$id" approve)" "approve (round 1)" || return 1
+  printf 'APPROVE\n\n## Follow-ups\n- fix(ui): Restore the affordance: seen at `y.txt:1`.\n' > "$d/decision.md"
+  J merge "$id" >/dev/null &&
+  check "out-of-diff and exhausted items appear under notes" "$(cat "$GH_LOG")" \
+    $'**Notes for later**\n\n- fix(ui): Restore the affordance: seen at `y.txt:1`.\n\n- x.txt:1 Clean up the old label.\n- y.txt:1 Shorten the new label.' &&
+  check "no issue was filed" "[$(grep -c '^issue create' "$GH_LOG")]" "[0]"
+}
+
+t_approver_in_diff_follow_ups_return_to_builder() {
+  new_gh_repo approver-nits; gh_issue 1 Parent
+  local id d
+  id=$(gh_to_merging 1) || return 1
+  d="factory/jobs/$id"
+  printf '\n## Follow-ups\n- fix(ui): Restore the affordance: seen at `y.txt:1`.\n- [in-diff] Keep the new shortcut consistent.\n' >> "$d/decision.md"
+  check "merge command sends the items back" "$(J merge "$id")" "build (round 2)" &&
+  check "the file citation becomes a nit" "$(cat "$d/round-2/nits.md")" 'approver 1: fix(ui): Restore the affordance' &&
+  check "the behavior becomes a nit" "$(cat "$d/round-2/nits.md")" 'approver 2: [in-diff] Keep the new shortcut' || return 1
+  built "$id" ""
+  printf '\n## Nits\n- approver 1: disagree: There is a shortcut.\n- approver 2: fixed: Updated the shortcut.\n' >> "$d/build.md"
+  regate "$id" &&
+  check "no reviewer has an item to rerun" "$(field "$id" "list(d['skipped_reviews'])")" "['code']" &&
+  J advance "$id" approve >/dev/null &&
+  check "approval must run again" "$(field "$id" "d.get('approve_carried')")" "None"
+}
+
+t_approver_bugs_share_one_issue_and_dedupe() {
+  new_gh_repo bundled-bugs; gh_issue 1 Parent; gh_issue 8 Existing 'Already tracked.'
+  gh_issue 6 'fix(api): Reject the unknown route' 'Reproduced at `routes.py:1`. Follow-up of #1.'
+  local id d issue
+  id=$(gh_to_merging 1) || return 1
+  d="factory/jobs/$id"
+  printf '\n## Follow-ups\n- fix(ui): Restore the old label: seen at `x.txt:1`.\n- bug: Handle old empty records: reproduces outside this change.\n- fix: Already tracked by #8: reproduced again.\n- fix(api): Reject unknown route: confirmed at `routes.py:2`.\n' >> "$d/decision.md"
+  J merge "$id" >/dev/null || return 1
+  issue="$GH/issue-9.json"
+  check "issue title comes from the job" "$(cat "$issue")" '"title": "Follow-up bugs for Parent"' &&
+  check "the two fresh bugs are the two checklist items" "$(python3 -c "import json; print(json.load(open('$issue'))['body'].count('- [ ]'))")" 2 &&
+  check "existing issue gets the evidence" "$(rg '^issue comment 8 ' "$GH_LOG" -A5)" 'reproduced again.' &&
+  check "the open issue with similar wording and the same path is reused" "$(field "$id" "[f['issue'] for f in d['follow_ups']]")" "['8', '6', '9']" &&
+  job_set "$id" "d.pop('follow_ups')" &&
+  jobpy "j.create_follow_ups(j.load('$id'), at_merge=True)" &&
+  check "open issue markers prevent a second bundle" "[$(grep -c '^issue create' "$GH_LOG")]" "[1]"
+}
+
+t_reviewer_follow_up_alone_files_nothing() {
+  new_gh_repo reviewer-followup-only; gh_issue 1 Parent
+  local id
+  id=$(gh_to_merging 1) || return 1
+  printf '\n## Follow-ups\n- fix(ui): Restore the old label: seen at `x.txt:1`.\n' >> "factory/jobs/$id/round-1/review-code.md"
+  J merge "$id" >/dev/null &&
+  check "no issue was filed" "[$(grep -c '^issue create' "$GH_LOG")]" "[0]"
+}
+
 t_findings_answered_next_round() {
   new_repo answers; ticket 01 One; commit_all
   local id; id=$(to_build 01 medium ui); build_commit "$id" y.txt y; to_review "$id"
@@ -5304,7 +5379,7 @@ t_findings_answered_next_round() {
   check "next sends that to the reviewer" "$(J next "$id")" "review-code.md does not count" || return 1
   rv "$id" 2 code PASS "F1 still open: the guard misses 0" "None."
   check "still open is no PASS" "$(J advance "$id" approve 2>&1)" "it says PASS but leaves F1 open" || return 1
-  rv "$id" 2 code PASS $'F1 resolved\n' "F3 [nit] y.txt:1 comment"
+  rv "$id" 2 code PASS $'F1 resolved\n' "F3 [nit] x.txt:1 comment"
   check "resolved passes" "$(J advance "$id" approve 2>&1)" "$id: approve"
 }
 
@@ -6051,6 +6126,7 @@ t_lifecycle_conflict_rounds_are_free_and_bounded() {
   lockfile_repo lifecycle-merge 'exit 3'; set_config max_rounds 1
   local id round
   id=$(to_build 01 low none) || return 1
+  job_set "$id" "d['follow_up_mode'] = 'bugs'"
   build_commit "$id" y.txt job; build_commit "$id" deps.lock job; to_review "$id"
   review "$id" 1 code PASS; J advance "$id" approve >/dev/null || return 1
   printf 'APPROVE\n\n## Why\nOriginal approval.\n\n## Follow-ups\n- fix(api): Restore logging: confirmed at y.txt:1.\n' > "factory/jobs/$id/decision.md"
