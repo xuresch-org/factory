@@ -183,7 +183,7 @@ Leave the section out otherwise.
 ## Follow-ups
 For ACCEPT with RESCOPED: yes, or a REJECT that names work worth doing
 separately: one bullet per piece of work you left out that should become its
-own ticket, as `- <short imperative title>: <one line on what and why>`.
+own ticket, as `- <short imperative title>: <what to check and why it matters>`.
 Write "None." when there is nothing.
 ```
 
@@ -198,12 +198,11 @@ Write "None." when there is nothing.
   title, so the PR's title too.
 <!-- include: summary-guidance -->
 - `RESCOPED: yes` when your Scope differs from what the issue asked for.
-- The factory files every `## Follow-ups` bullet as a new ticket with the
-  triage state `needs-triage` (and the factory label, when the repo uses
-  one), so a human decides whether it gets built. For an accepted job they
-  are only possible follow-ups until it merges: they stand in your intake
-  comment, the factory files them when the job merges, and a human can still
-  pull one back into this ticket.
+- `## Follow-ups` are suggestions for the approver, who checks each on the
+  final change and decides what reaches its decision; the factory files
+  nothing from intake. They stand in your intake comment, so they stay
+  visible when the job stops before approval, and a human can still pull
+  one back into this ticket.
 - List only real, separate work under `## Follow-ups`, not what you merely
   mention in Why. When a piece belongs to what the ticket asks for and only
   size argues for leaving it out, keep it or SPLIT instead of a follow-up.

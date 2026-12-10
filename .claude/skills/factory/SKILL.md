@@ -37,6 +37,7 @@ reviewers (routed)     → parallel, WAIT FOR ALL; CHANGES → builder → gate 
                          repeated CHANGES from ux or ui → the next round's builder is claude
 approver (claude/opus) → APPROVE: sync with the base, gate, wait for CI (GitHub), merge (gh pr merge, or locally)
                          a round that only merged the base carries its reviews and APPROVE
+                         REBUILD: a critical defect → builder for another round (needs-human with no round left)
                          ESCALATE: PR ready (GitHub), decision as a comment, label ready-for-human
 ```
 
@@ -102,7 +103,7 @@ through the scripts. `factory/jobs/` is gitignored runtime state.
 <repo>/factory/jobs/<job-id>/round-<N>/ci.prev.md       a failing CI reading a later one replaced (`ci.prev-2.md` and on for more)
 <repo>/factory/jobs/<job-id>/round-<N>/merge-ci.md      the PR's CI on the head `job merge` merged
 <repo>/factory/jobs/<job-id>/round-<N>/main-ci.md       the base branch's CI on the merge commit (`job main-ci`)
-<repo>/factory/jobs/<job-id>/decision.md                APPROVE or ESCALATE
+<repo>/factory/jobs/<job-id>/decision.md                APPROVE, REBUILD or ESCALATE
 <repo>/factory/jobs/<job-id>/approval.md                `job approve`: who approved, quoting the question in `decision.md` they answered
 <repo>/factory/jobs/<job-id>/feedback-<k>.md            the user's feedback on an escalated job
 <repo>/factory/jobs/_features/<branch>-review.md        the feature review (`job finish`)
@@ -521,6 +522,10 @@ When the approver returns, read `decision.md`'s first line:
     none; `job main-ci <id>` still runs when you start it yourself. Leave it
     running without waiting for it, and start no second one; `job next` says
     `tell:` when it failed.
+- `REBUILD`: the approver found a critical defect (`## Critical findings`).
+  Run `factory/bin/job next <id>` and do what it prints: another build round,
+  or `needs-human` when no round is left. `job send` the builder the message
+  it prints.
 - `ESCALATE`: `factory/bin/job advance <id> needs-human`. It marks the PR ready,
   posts the decision on it and labels the issue `ready-for-human`.
 
@@ -616,6 +621,13 @@ ticket of the feature is open.
 On `merged` the script posts a summary on the issue (what changed, why it was
 approved, what a human accepted, follow-ups, and any problems on the way) and
 closes it, also when a human approved the merge or merged the PR by hand.
+Follow-ups come only from the approver's `## Follow-ups`: each `fix` or
+`bug` bullet becomes an issue or a comment on the open issue it names
+(config.json `follow_ups: "all"`: every bullet), and the rest appear under
+Notes for later in that summary and the feature PR. When a human approves an
+escalation whose decision has no `## Follow-ups`, intake's and the
+reviewers' suggestions appear under Notes for later in either mode, and
+none is filed.
 The gate strips `Co-Authored-By` and "Generated with" lines from the job's
 commits; nobody co-authors a factory job.
 

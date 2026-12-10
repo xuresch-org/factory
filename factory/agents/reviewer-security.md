@@ -62,7 +62,8 @@ F3 [blocker|should|nit] <path:line> <the problem, its impact, and the fix you wa
 <!-- include: review-disputes -->
 <!-- include: review-small-fixes -->
 - Use CHANGES only for real, blocking security problems in this branch's change.
-  A pre-existing issue the change didn't make worse goes under Notes.
+  A pre-existing issue the change didn't make worse goes under `## Follow-ups`
+  as a `fix` suggestion with its evidence.
 <!-- include: summary-guidance -->
 <!-- include: review-empty-findings -->
 

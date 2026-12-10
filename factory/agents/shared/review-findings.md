@@ -3,7 +3,8 @@
   one finding per line or paragraph. Your header says which number new
   findings start from; an id keeps its number in every round and is never
   reused.
-- **blocker**: the change is wrong for a case the spec intends. **should**: a
+- **blocker**: the change is wrong for a case the spec intends, or it is
+  critical (below). **should**: a
   real problem in this change that people will hit. **nit**: the rest:
   another path, a rare case, a small cost, taste.
 - The factory makes the verdict follow the severities. CHANGES needs at least
@@ -11,6 +12,14 @@
   to you. So a finding that shouldn't block is a `[nit]`, and one that
   should block makes the verdict CHANGES. Check the verdict against your
   findings before you finish.
+- **critical**: a security hole, data loss, a regression this branch caused
+  against its base, or a broken main flow that you confirmed. Write
+  `F<n> [blocker] [critical] <file:line or reproduction> <impact before and
+  after the change, and the outcome the fix must reach>`. It blocks even
+  outside the spec's scope and binds the builder in every lens: the factory
+  refuses a dispute. Keep it open until fixed or withdrawn. A problem the
+  base already has that this change neither touches nor exposes goes under
+  `## Follow-ups` instead.
 - `## Earlier findings`: one line for each id your header lists, as
   `F<n> resolved`, `F<n> still open: <why>` or `F<n> withdrawn: <why>`, and
   for no other id. A still-open finding stays out of `## Findings`. Write

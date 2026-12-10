@@ -1167,6 +1167,14 @@ def archive_decision(job):
     job["archived_decision_mtime"] = modified
 
 
+def decision_deferred_sections(path):
+    """Keep the approver's deferred work when only the merge decision changes."""
+    if not path.is_file():
+        return ""
+    return "".join(f"\n## {heading}\n{text}\n" for heading in ("Follow-ups", "Notes for later")
+                   if (text := section(path, heading)))
+
+
 def escalate(job, why, conflict=False):
     """Write decision.md for an escalation the approver didn't make."""
     path = job_dir(job["id"]) / "decision.md"
@@ -1177,7 +1185,8 @@ def escalate(job, why, conflict=False):
             job["approved"]["decision"] = path.read_text()
         why += (f"\n\nUse `factory/bin/job feedback {job['id']} --merge-only` with the merge instructions "
                 "on stdin to send this conflict back to the builder.")
-    path.write_text(f"ESCALATE\n\n## Why\n{why}\n")
+    deferred = decision_deferred_sections(path) if job["stage"] == "merging" else ""
+    path.write_text(f"ESCALATE\n\n## Why\n{why}\n{deferred}")
 
 
 def is_protected(path):
@@ -1730,12 +1739,16 @@ def validated_builder_answers(job):
     binding = set(CONFIG.get("binding_lenses", ["ux", "ui"]))
     for key in owed:
         status, text = answers[key]
-        lens = key.split()[0]
+        lens, fid = key.split()
         require(status != "declined", f"build.md declines {key}, a blocker or should: `declined` is for nits. "
                                       f"Fix it, or disagree with evidence")
         require(status != "disagree" or lens not in binding,
                 f"build.md disagrees with {key}, but the {lens} reviewer's findings are build instructions "
                 f"(config.json binding_lenses): carry it out and answer `{key} fixed: ...`")
+        if status == "disagree":
+            severity, finding = first_finding(job, lens, fid, job["round"])
+            require(severity != "blocker" or not finding.casefold().startswith("[critical]"),
+                    f"build.md disagrees with critical finding {key}: fix it and answer `{key} fixed: ...`")
         require(status != "disagree" or text, f"build.md disagrees with {key} without evidence: {how}")
     return {k: {"status": answers[k][0], "text": answers[k][1]} for k in owed}
 
@@ -2302,6 +2315,7 @@ def carry_approval(job):
     old = (previous or "").split("\n", 1)[-1]
     if human:  # decision.md is the escalation the human overruled with `job approve`
         body = f"\n## Summary\n{note}\n\n## Why\nA human approved round {k} with `job approve` (approval.md).\n"
+        body += decision_deferred_sections(d / "decision.md")
     elif "## Summary\n" in old:
         body = old.replace("## Summary\n", f"## Summary\n{note}\n", 1)
     else:
@@ -2421,14 +2435,21 @@ def observe_transition(job, target=None, *, reading=None, review_ci=None):
         disputes = tuple(stuck_disputes(job)) if "CHANGES" in verdicts.values() and not dirty else ()
         return facts(reviews=verdicts, dirty=dirty, head=head, disputes=disputes, review_ci=review_ci)
     if stage == "approve":
-        line = first_line(d / "decision.md")
-        if target in {"build", "needs-human"} or line in {"APPROVE", "ESCALATE"}:
+        decision = d / "decision.md"
+        fresh = decision.is_file() and decision.stat().st_mtime > entered(job)
+        carried = job.get("approve_carried") == job["round"]
+        line = first_line(decision) if fresh or carried else None
+        if not fresh and line != "APPROVE":
+            line = None
+        if target in {"build", "needs-human"} or line in {"APPROVE", "ESCALATE", "REBUILD"}:
             dirty = bool(git(job, "status", "--porcelain").stdout.strip())
             head = git(job, "rev-parse", "HEAD").stdout.strip()
-            if not dirty and head == job.get("review_head") and (target in {"build", "needs-human"} or line == "ESCALATE"):
+            if (not dirty and head == job.get("review_head") and line != "REBUILD"
+                    and (target in {"build", "needs-human"} or line == "ESCALATE")):
                 if conflict := base_preflight(job):
                     return conflict
-            return facts(report=line, dirty=dirty, head=head)
+            fixes = section(decision, "Critical findings") if line == "REBUILD" else None
+            return facts(report=line, dirty=dirty, head=head, critical_findings=fixes)
         return facts(report=line)
     if stage == "merging":
         line = first_line(d / "decision.md")
@@ -2456,7 +2477,7 @@ def close_merged(job):
     archive_decision(job)
     rough = problems(job)
     try:
-        create_follow_ups(job, include_reviews=True)
+        create_follow_ups(job, at_merge=True)
     except Exception as e:
         print(f"{job['id']}: couldn't file the follow-ups: {str(e).strip()[:200]}", file=sys.stderr)
     waited = {"needs-human": "human", "paused": "human", "needs-info": "info"}.get(job["stage"])
@@ -2541,7 +2562,7 @@ def post_intake(job, decision):
             print(f"{job['id']}: risk raised {i['risk_raised']}")
     body = (job_dir(job["id"]) / "intake.md").read_text().partition("\n\n")[2].strip()
     TICKETS.comment(job["issue"], f"{title}\n\n{body}")
-    if decision != "ACCEPT":  # an accepted job files them when it merges
+    if decision != "ACCEPT":  # only pre-update jobs can file from intake
         create_follow_ups(job)
 
 
@@ -2741,6 +2762,8 @@ def escalate_disputes(job, disputes):
 
 
 def record_approval(job, by):
+    if job.get("approve_carried") == job["round"] and by == "approver":
+        by = (job.get("approved") or {}).get("by", by)
     job["approved"] = {"round": job["round"], "head": job.get("review_head"), "by": by}
 
 
@@ -3237,29 +3260,38 @@ def cmd_slice_done(job, k):
     finish_slices(job)
 
 
-# ---- Follow-ups: explicitly deferred work becomes a ticket ------------------
+# ---- Follow-ups from the final decision -------------------------------------
 
 
-def follow_ups(path):
-    """Explicit `- <title>: <why>` bullets under `## Follow-ups`."""
+def follow_up_prefix(title, types=r"[\w-]+"):
+    return re.match(rf"^[*`]*(?:{types})[*`]*(?:\s*\([^)]+\))?!?[*`]*:[*`]*(?=\s|$)", title, re.I)
+
+
+def follow_ups(path, *, legacy=False):
+    """Bullets under `## Follow-ups`, with optional evidence after the title."""
     body = section(path, "Follow-ups") if path.is_file() else ""
-    types = "|".join(map(re.escape, CONFIG.get("commit_types") or jobfiles.COMMIT_TYPES))
-    bullet = re.compile(rf"^\s*[-*]\s+((?:(?:{types})(?:\([^)]+\))?!?:\s+)?[^:\n].*?)(?::\s+(.+))?$")
+    types = "|".join(map(re.escape, ("fix", "bug", *(CONFIG.get("commit_types") or jobfiles.COMMIT_TYPES))))
     out = []
     for line in (body or "").splitlines():
-        m = bullet.match(line)
+        m = re.match(r"^\s*[-*]\s+(.+)$", line)
         if not m:
             continue
-        title = m[1].strip().rstrip(".")
-        if not title or title.casefold() == "none" or re.match(r"(?:F\d+\s+)?\[(?:nit|advisory)\]", title, re.I):
+        text = m[1].strip()
+        if not text or text.casefold() in {"none", "none."} or re.match(r"(?:F\d+\s+)?\[(?:nit|advisory)\]", text, re.I):
             continue
-        out.append((title, (m[2] or "").strip()))
+        prefix = follow_up_prefix(text, types)
+        start = prefix.end() if prefix else 0
+        separator = text.find(": ", start) if legacy else text.rfind(": ", start)
+        title, why = (text[:separator].strip(), text[separator + 2:].strip()) if separator >= 0 else (text, "")
+        out.append((title.rstrip(".") if legacy else title, why))
     return out
 
 
 def follow_up_title(title):
-    title = re.sub(r"^[\w-]+(?:\([^)]+\))?!?:\s+", "", title.casefold())
-    return " ".join(re.sub(r"[^\w]+", " ", title).split())
+    prefix = follow_up_prefix(title)
+    if prefix:
+        title = title[prefix.end():]
+    return " ".join(re.sub(r"[^\w]+", " ", title.casefold()).split())
 
 
 def follow_up_key(parent, title):
@@ -3302,25 +3334,32 @@ def open_parent_follow_ups(job):
     return existing, by_context, by_number
 
 
-def follow_up_sources(job, include_reviews):
-    folder = job_dir(job["id"])
-    yield folder / "intake.md", None
-    if include_reviews:
-        latest = {}
-        for n in range(job["round"], job.get("findings_reset", 0), -1):
-            for path in sorted(round_dir(job, n).glob("review-*.md")):
-                if section(path, "Skipped") is not None:
-                    continue
-                if path.name not in latest:
-                    lens = path.stem.removeprefix("review-")
-                    latest[path.name] = set(open_findings(job, lens, n, path))
-                    yield path, None
-                elif latest[path.name]:
-                    yield path, latest[path.name]
-        for n in range(1, job["round"] + 1):
-            for path in sorted(round_dir(job, n).glob("decision*.md")):
+def intake_and_review_follow_up_sources(job, include_reviews):
+    yield job_dir(job["id"]) / "intake.md", None
+    if not include_reviews:
+        return
+    latest = {}
+    for n in range(job["round"], job.get("findings_reset", 0), -1):
+        for path in sorted(round_dir(job, n).glob("review-*.md")):
+            if section(path, "Skipped") is not None:
+                continue
+            if path.name not in latest:
+                lens = path.stem.removeprefix("review-")
+                latest[path.name] = set(open_findings(job, lens, n, path))
                 yield path, None
-        yield folder / "decision.md", None
+            elif latest[path.name]:
+                yield path, latest[path.name]
+
+
+def follow_up_sources(job, at_merge):
+    if "follow_up_mode" not in job:
+        yield from intake_and_review_follow_up_sources(job, at_merge)
+        if at_merge:
+            for n in range(1, job["round"] + 1):
+                for path in sorted(round_dir(job, n).glob("decision*.md")):
+                    yield path, None
+    if at_merge:
+        yield job_dir(job["id"]) / "decision.md", None
 
 
 def file_follow_up(job, title, body):
@@ -3339,21 +3378,39 @@ def file_follow_up(job, title, body):
     return f"{folder.parent.name}/{nn}"
 
 
-def create_follow_ups(job, include_reviews=False):
-    """Find or file each explicit follow-up. Accepted jobs file them at merge."""
+def create_follow_ups(job, at_merge=False):
+    """Find or file issue follow-ups and preserve deferred notes for release."""
     d = job_dir(job["id"])
     parent = str(job["issue"])
     recorded = job.get("follow_ups") or []
     done = {f.get("source_key") or follow_up_key(parent, f["title"]) for f in recorded}
     refs = {f["issue"] for f in recorded if f.get("issue")}
     pending = {}
-    for source, still_open in follow_up_sources(job, include_reviews):
-        for title, why in follow_ups(source):
+    notes = []
+    mode = job.get("follow_up_mode")
+    decision = d / "decision.md"
+    fallback = (at_merge and (job.get("approved") or {}).get("by") == "human"
+                and decision.is_file() and section(decision, "Follow-ups") is None)
+    sources = intake_and_review_follow_up_sources(job, True) if fallback else follow_up_sources(job, at_merge)
+    for source, still_open in sources:
+        for title, why in follow_ups(source, legacy=mode is None):
             if still_open is not None and not still_open.intersection(re.findall(r"\bF\d+\b", f"{title} {why}".upper())):
                 continue
             key = follow_up_key(parent, title)
-            if key not in done:
-                pending.setdefault(key, (title, why, source.relative_to(d)))
+            if fallback:
+                if key in done:
+                    continue
+                done.add(key)
+            elif mode != "bugs" or follow_up_prefix(title, "fix|bug"):
+                if key not in done:
+                    pending.setdefault(key, (title, why, source.relative_to(d)))
+                continue
+            notes.append(f"- {title}" + (f": {why}" if why else ""))
+    if at_merge and (mode or fallback or "follow_up_notes" in job):
+        rendered = "\n".join(notes)
+        if job.get("follow_up_notes") != rendered:
+            job["follow_up_notes"] = rendered
+            save(job)
     if not pending:
         return []
     existing, by_context, by_number = open_parent_follow_ups(job)
@@ -3390,6 +3447,14 @@ def create_follow_ups(job, include_reviews=False):
                 + "\n".join(f"- {c}" for c in created)
                 + f"\n\nThey wait as `{LABELS['returned']}` for triage.")
     return created
+
+
+def approval_notes(job, decision):
+    """Notes for the parent issue and feature PR, including deferred follow-ups."""
+    notes = section(decision, "Notes for later") if decision.is_file() else None
+    if notes and notes.casefold() == "none.":
+        notes = None
+    return "\n\n".join(filter(None, (notes, job.get("follow_up_notes"))))
 
 
 # ---- Steering: holds, resume, rewind, route overrides -----------------------
@@ -4302,9 +4367,10 @@ def feature_pr_body(branch, previous=None):
                     items.append("#### Operator prerequisites\n\n" + text)
         decision = folder / "decision.md"
         if decision.is_file():
-            for heading in ("For the human", "Notes for later"):
-                if text := section(decision, heading):
-                    items.append(f"#### {heading}\n\n{text.strip()}")
+            if text := section(decision, "For the human"):
+                items.append(f"#### For the human\n\n{text}")
+        if text := approval_notes(job, decision):
+            items.append(f"#### Notes for later\n\n{text}")
         if items:
             blocks.append(f"### {job['id']} (#{job['issue']})\n\n" + "\n\n".join(items))
     body = f"Every factory ticket for {branch} is done." if previous is None else previous
@@ -4684,6 +4750,8 @@ def ensure_branch(branch):
 
 def cmd_create(number):
     require_orchestrator()
+    follow_up_mode = CONFIG.get("follow_ups", "bugs")
+    require(follow_up_mode in ("bugs", "all"), 'config.json follow_ups must be "bugs" or "all"')
     number = issue_key(number)
     only = run_selection()
     if only is not None and number not in only:
@@ -4736,6 +4804,7 @@ def cmd_create(number):
         "dispatch": {}, "cost_usd": 0.0, "heavy_wait_s": {}, "started": now(), "ended": None,
         "holds": holds,
         "commit_format": "conventional",  # the gate checks commit subjects and the PR title
+        "follow_up_mode": follow_up_mode,
     }
     if isinstance(version := CONFIG.get("template_version"), dict):
         job["template_version"] = version
@@ -5135,8 +5204,8 @@ def merge_summary(job, rough):
     if decision.exists():
         if decided := section(decision, "Summary"):
             lines += ["", "**Why it was approved**", decided]
-        if notes := section(decision, "Notes for later"):
-            lines += ["", "**Notes for later**", "", notes]
+    if notes := approval_notes(job, decision):
+        lines += ["", "**Notes for later**", "", notes]
     if (d / "accepted.md").exists():
         lines += ["", "**Accepted by a human**"] + [l for l in (d / "accepted.md").read_text().splitlines() if l.lstrip().startswith("- ")]
     if job.get("follow_ups"):
@@ -6827,6 +6896,8 @@ def build_message(job):
         msg = f"Finish the slice leftovers in round-{n}/slice-leftovers.md and record slice evidence in build.md."
     elif (rd / "merge-back.md").exists():
         msg = f"Read round-{n}/merge-back.md and base-sync.md, fix it, and update build.md."
+    elif before.get("stage") == "approve" and first_line(d / "decision.md") == "REBUILD":
+        msg = "Fix the approver's critical findings in decision.md, push, and record the fix in build.md."
     elif feedback and before and feedback[-1].stat().st_mtime >= entry_time(before):
         msg = f"The user gave feedback: read {feedback[-1].name} and address it, push, and update build.md for round {n}."
     elif before.get("stage") == "gate":

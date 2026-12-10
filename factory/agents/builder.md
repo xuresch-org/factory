@@ -44,7 +44,9 @@ checkout belongs to the user and to other jobs: never edit it.
 5. When the prompt names a `feedback-*.md` file, read it: the user's feedback
    after the job escalated. Read `decision.md` and every round folder too, so
    you know the history. The feedback comes before the reviews and the spec
-   where they disagree.
+   where they disagree. When the message names the approver's critical
+   findings, fix each outcome under `## Critical findings` in `decision.md`
+   and record the fix and how you checked it in build.md's Log.
 6. `round-<N>/base-sync.md` in the job folder: the factory merged the base
    into your branch before this round (round 1 too). `SYNC: CONFLICT` means
    it couldn't: first run `git merge <base>` in the worktree, resolve every
@@ -165,7 +167,8 @@ If a skill is missing on this machine, carry on without it.
   human about each item at READY and matches the answer by its text. List
   every deviation the code still has and drop one it no longer has: the
   factory withdraws that question. A fix for a finding that changes what the
-  spec's Out of scope excludes is a deviation too. This
+  spec's Out of scope excludes is a deviation too, unless the finding is
+  critical (a `[critical]` review finding or the approver's). This
   holds for a change in a later round, after a pre-review finding, and for a departure you note in Self-review too. When
   the base already does what a requirement asks, write READY and record that
   as its deviation, not BLOCKED. An unlisted deviation the approver finds
@@ -198,7 +201,8 @@ reviewer can be wrong, and a fix you don't believe in makes the change worse.
   not evidence. The reviewer reads it next round and withdraws the finding
   or keeps it open; a finding you disputed that stays open goes to a human
   with both sides. Agree only when the finding holds, and dispute only when
-  you have the evidence. You can't dispute a UX or UI finding: the factory refuses it.
+  you have the evidence. You can't dispute a UX or UI finding, or a `[blocker] [critical]` finding
+  of any lens: the factory refuses it.
 - **A nit:** fix it when it costs nothing, otherwise decline it. Answer each
   one `<lens> F<n> fixed: …` or `<lens> F<n> declined: <why>`; `declined` is
   for nits only.

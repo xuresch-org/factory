@@ -14,7 +14,10 @@ set -uo pipefail
 
 FACTORY_SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TMP_ROOT="${FACTORY_TEST_TMP:-$(mktemp -d)}"
-mkdir -p "$TMP_ROOT"
+# Keep the installed fixtures consistent if the working tree changes mid-run.
+FIXTURE_SOURCE="$TMP_ROOT/.factory-source"
+mkdir -p "$FIXTURE_SOURCE" &&
+  cp -r "$FACTORY_SRC/bin" "$FACTORY_SRC/agents" "$FACTORY_SRC/config.json" "$FIXTURE_SOURCE/" || exit 1
 PASS=0
 FAIL=0
 FAILED=()
@@ -57,7 +60,7 @@ EOF
   unset CLAUDE_CODE_SESSION_ID CLAUDECODE CLAUDE_PID ORCA_TERMINAL_HANDLE FAKE_WORKER
   cd "$dir/repo" || exit 1
   git init -q -b master && git config user.email t@t && git config user.name t
-  mkdir -p factory && cp -r "$FACTORY_SRC/bin" "$FACTORY_SRC/agents" "$FACTORY_SRC/config.json" factory/
+  mkdir -p factory && cp -r "$FIXTURE_SOURCE/bin" "$FIXTURE_SOURCE/agents" "$FIXTURE_SOURCE/config.json" factory/
   rm -rf factory/bin/__pycache__
   printf '#!/usr/bin/env bash\nset -e\ntest ! -f FAIL\n' > factory/checks.sh
   python3 - <<'EOF'
@@ -981,9 +984,130 @@ t_blocked_slice_resumes_after_feedback() {
   check "all merged" "$(J slice-done "$id" 3)" "all 3 slices merged"
 }
 
-t_follow_ups_filed_once() {
-  new_repo followups; ticket 01 One; commit_all
+t_intake_follow_ups_are_suggestions() {
+  new_repo followups-intake; ticket 01 One; ticket 02 Two; commit_all
+  local id; id=$(to_build 01 low none) || return 1
+  add_follow_up "$id"
+  build_commit "$id" y.txt y && to_review "$id" || return 1
+  review "$id" 1 code PASS && J advance "$id" approve >/dev/null || return 1
+  printf 'APPROVE\n\n## Why\nOK\n' > "factory/jobs/$id/decision.md"
+  J merge "$id" >/dev/null || return 1
+  id=$(J create f/02) || return 1
+  intake "$id" low none; add_follow_up "$id"
+  sed -i 's/^DECISION: ACCEPT/DECISION: REJECT/' "factory/jobs/$id/intake.md"
+  J advance "$id" rejected >/dev/null &&
+  check "neither accepted nor rejected intake files its suggestions" "$(rg --files .scratch/f/issues -g '*.md' | wc -l)" "2"
+}
+
+t_final_decision_follow_ups() {
+  local mode id jd comment
+  for mode in bugs all; do
+    new_gh_repo "decision-followups-$mode"
+    if [[ $mode == all ]]; then set_config follow_ups '"all"'; fi
+    gh_issue 1 Parent; gh_issue 8 Existing
+    id=$(gh_to_merging 1) || return 1
+    jd="factory/jobs/$id"
+    add_follow_up "$id"
+    printf '\n## Follow-ups\n- fix(web): Review suggestion: review evidence\n' >> "$jd/round-1/review-code.md"
+    printf 'ESCALATE\n\n## Follow-ups\n- fix(web): Old decision: old evidence\n' > "$jd/round-1/decision.md"
+    cat >> "$jd/decision.md" <<'MD'
+
+## Follow-ups
+- fix(web): Show the missing state: confirmed at `web.ts:12`.
+- fix(api): Add the missing case to #8: reproduced with the empty fixture.
+- refactor(web): Share the status wrapper: duplicate wrappers at `ui.ts:8` and `web.ts:20`.
+- fix(web): Error: null shown: reproduced by opening an empty record.
+- refactor(web): Simplify the empty state
+
+## Notes for later
+- Keep the support runbook nearby.
+MD
+    J merge "$id" >/dev/null || return 1
+    check "the bug keeps its evidence" "$(cat "$GH/issue-9.json")" 'Confirmed at `web.ts:12`' &&
+    check "the existing open issue gets the bug evidence" "$(rg '^issue comment 8 ' "$GH_LOG" -A5)" 'reproduced with the empty fixture.' || return 1
+    comment=$(cat "$GH_LOG")
+    check "original notes still appear" "$comment" 'Keep the support runbook nearby.' || return 1
+    if [[ $mode == bugs ]]; then
+      check "only the fixes create issues" "[$(grep -c '^issue create' "$GH_LOG")]" "[2]" &&
+      check "the title keeps its interior colon" "$(cat "$GH/issue-10.json")" '"title": "fix(web): Error: null shown"' &&
+      check "the refactor appears under notes with evidence" "$comment" \
+        $'**Notes for later**\n\n- Keep the support runbook nearby.\n\n- refactor(web): Share the status wrapper: duplicate wrappers at `ui.ts:8` and `web.ts:20`.' &&
+      check "feature release notes carry the same item" "$(jobpy "print(j.feature_pr_body('master'))")" \
+        'refactor(web): Share the status wrapper: duplicate wrappers at `ui.ts:8` and `web.ts:20`.' || return 1
+    else
+      check "all files the four new issues from the final decision" "[$(grep -c '^issue create' "$GH_LOG")]" "[4]" &&
+      check "the refactor is now filed" "$(cat "$GH/issue-10.json")" 'Share the status wrapper' &&
+      [[ $comment != *$'**Notes for later**\n\n- Keep the support runbook nearby.\n\n- refactor(web):'* ]] || return 1
+    fi
+  done
+}
+
+t_follow_up_prefixes_and_missing_evidence() {
+  new_gh_repo followup-prefixes; gh_issue 1 Parent
+  local id decision notes
+  id=$(gh_to_merging 1) || return 1
+  decision="factory/jobs/$id/decision.md"
+  cat >> "$decision" <<'MD'
+
+## Follow-ups
+- fix(web): Preserve the whole title
+- **FIX (web):** Restore the empty state
+- `fix(api)`: Reject empty ids
+- bug: Show the error
+- prefix: Match the whole word
+- fixture: Use a new sample
+- hotfix: Refresh the release notes
+- docs(web): Describe the empty state
+
+## Notes for later
+None.
+MD
+  J merge "$id" >/dev/null || return 1
+  notes=$(field "$id" "d['follow_up_notes']")
+  check "the whole fix title is filed without evidence" "$(cat "$GH/issue-2.json")" '"title": "fix(web): Preserve the whole title"' &&
+  check "bold uppercase fix with a spaced scope files" "$(cat "$GH/issue-3.json")" '"title": "**FIX (web):** Restore the empty state"' &&
+  check "a code-formatted prefix files" "$(cat "$GH/issue-4.json")" '"title": "`fix(api)`: Reject empty ids"' &&
+  check "bug is a fix alias" "$(cat "$GH/issue-5.json")" '"title": "bug: Show the error"' &&
+  [[ $notes == $'- prefix: Match the whole word\n- fixture: Use a new sample\n- hotfix: Refresh the release notes\n- docs(web): Describe the empty state' ]] &&
+  check "None is omitted from the merge comment" "$(cat "$GH_LOG")" $'**Notes for later**\n\n- prefix:' || return 1
+
+  job_set "$id" "d['stage'] = 'merging'" && J merge "$id" >/dev/null &&
+  [[ $(field "$id" "d['follow_up_notes']") == "$notes" ]] || return 1
+  sed -i '/^## Follow-ups/,$d' "$decision"
+  job_set "$id" "d['stage'] = 'merging'" && J merge "$id" >/dev/null &&
+  check "the rerun does not file the fixes again" "[$(grep -c '^issue create' "$GH_LOG")]" "[4]" &&
+  check "the rerun clears removed notes in saved state" "[$(field "$id" "d['follow_up_notes']")]" "[]"
+}
+
+t_human_approval_preserves_suggestions_as_notes() {
+  new_gh_repo human-approval-followups; gh_issue 1 Parent
+  set_config follow_ups '"all"'
+  local id dir
+  id=$(gh_to_approve 1) || return 1
+  dir="factory/jobs/$id"
+  add_follow_up "$id"
+  printf '\n## Follow-ups\n- fix(web): Restore state: reproduced at y.txt:1.\n' >> "$dir/round-1/review-code.md"
+  J advance "$id" approve >/dev/null || return 1
+  printf 'ESCALATE\n\n## Why\nConfirm the rollout.\n' > "$dir/decision.md"
+  J advance "$id" needs-human >/dev/null && J approve "$id" >/dev/null &&
+  check "no unverified suggestion is filed, even in all mode" "[$(grep -c '^issue create' "$GH_LOG")]" "[0]" &&
+  check "suggestions are included as notes on the parent" "$(cat "$GH_LOG")" \
+    $'**Notes for later**\n\n- Do the other half: it was too big.\n- fix(web): Restore state: reproduced at y.txt:1.' &&
+  check "the feature PR has the fallback notes" "$(jobpy "print(j.feature_pr_body('master'))")" 'fix(web): Restore state: reproduced at y.txt:1.'
+}
+
+t_invalid_follow_up_mode_refuses_job_creation() {
+  new_repo invalid-followups; ticket 01 One; commit_all
+  set_config follow_ups '"everything"'
+  if J create f/01 > "$TMP_ROOT/invalid-followups-output" 2>&1; then return 1; fi
+  check "invalid filing mode is reported" "$(cat "$TMP_ROOT/invalid-followups-output")" 'follow_ups must be "bugs" or "all"' &&
+  [[ ! -d factory/jobs ]]
+}
+
+t_legacy_intake_follow_ups_filed_once() {
+  new_repo followups-legacy; ticket 01 One; commit_all
   local id; id=$(J create f/01); intake "$id" low none
+  job_set "$id" "d.pop('follow_up_mode')"
   python3 - "factory/jobs/$id/intake.md" <<'EOF'
 import sys; p = sys.argv[1]; s = open(p).read()
 open(p, "w").write(s.replace("## Follow-ups\nNone.", "## Follow-ups\n- Do the other half: it was too big."))
@@ -1000,7 +1124,7 @@ EOF
   check "only once" "$(ls .scratch/f/issues/ | grep -c '^0[2-9]-')" "1"
 }
 
-t_review_and_approval_follow_ups_use_existing_parent_issues() {
+t_legacy_follow_ups_use_existing_parent_issues() {
   new_gh_repo followups-from-reviews
   gh_issue 1 Parent
   gh_issue 2 Unrelated
@@ -1009,6 +1133,7 @@ t_review_and_approval_follow_ups_use_existing_parent_issues() {
   gh_issue 4 "Add a reset audit entry" "Follow-up of #2."
   local id jd
   id=$(gh_to_merging 1) || return 1
+  job_set "$id" "d.pop('follow_up_mode')"
   jd="factory/jobs/$id"
   cat >> "$jd/round-1/review-code.md" <<'MD'
 
@@ -1037,12 +1162,12 @@ MD
   check "an approver follow-up was filed" "$(cat "$GH/issue-6.json")" 'Add accessibility docs' || return 1
   job_set "$id" "d.pop('follow_ups')" &&
   gh_issue_set 5 'i["title"] = "Retitled audit issue"' &&
-  jobpy "j.create_follow_ups(j.load('$id'), include_reviews=True)" &&
+  jobpy "j.create_follow_ups(j.load('$id'), at_merge=True)" &&
   check "lookup prevents new issues even after losing local state" "$(grep -c '^issue create' "$GH_LOG")" '2' &&
   check "the marker found the retitled issue" "$(field "$id" "[f['issue'] for f in d['follow_ups']]")" "['3', '5', '6']"
 }
 
-t_follow_ups_keep_titles_and_skip_resolved_reviews() {
+t_legacy_follow_ups_keep_titles_and_skip_resolved_reviews() {
   new_gh_repo followups-filtered; gh_issue 1 Parent; gh_issue 8 Existing
   local id dir
   id=$(J create 1) || return 1
@@ -1070,9 +1195,9 @@ F2 still open: Still a bug.
 - fix: Keep the title: Explain why.
 - fix(api): Add the missing case to #8: Please use the shared fixture.
 MD
-  job_set "$id" "d['round'] = 2"
-  jobpy "j.create_follow_ups(j.load('$id'), include_reviews=True)" &&
-  jobpy "j.create_follow_ups(j.load('$id'), include_reviews=True)" &&
+  job_set "$id" "d['round'] = 2; d.pop('follow_up_mode')"
+  jobpy "j.create_follow_ups(j.load('$id'), at_merge=True)" &&
+  jobpy "j.create_follow_ups(j.load('$id'), at_merge=True)" &&
   check "an unscoped prefix stays in the title" "$(cat "$GH/issue-9.json")" '"title": "fix: Keep the title"' &&
   check "an open finding keeps its earlier scoped follow-up" "$(cat "$GH/issue-10.json")" '"title": "fix(web): Still open"' &&
   check "only two issues created" "$(grep -c '^issue create' "$GH_LOG")" "2" &&
@@ -1080,6 +1205,40 @@ MD
   check "records the reused issue" \
     "$(field "$id" "[(f['title'], f['issue']) for f in d['follow_ups']]")" \
     "('fix(api): Add the missing case to #8', '8')"
+}
+
+t_approver_critical_findings_go_back_to_build() {
+  new_repo approval-critical; ticket 01 One; commit_all
+  local id jd
+  id=$(to_build 01 low none) && build_commit "$id" y.txt y && to_review "$id" || return 1
+  review "$id" 1 code PASS && J advance "$id" approve >/dev/null || return 1
+  jd="factory/jobs/$id"
+  printf 'REBUILD\n\n## Critical findings\n- y.txt:1 breaks the main flow on an empty input.\n' > "$jd/decision.md"
+  check "critical defect cannot enter merge" "$(J merge "$id" 2>&1)" "go to build" &&
+  J advance "$id" build >/dev/null &&
+  check "builder gets the critical finding" "$(J next "$id")" "critical findings in decision.md" &&
+  check "the decision is archived" "$(cat "$jd/round-1/decision.md")" 'y.txt:1 breaks the main flow' || return 1
+  build_commit "$id" y.txt fixed && to_review "$id" || return 1
+  review "$id" 2 code PASS && J advance "$id" approve >/dev/null || return 1
+  check "the second round asks for a fresh approval" "$(J next "$id")" "start: factory/bin/job start $id approver" &&
+  check "an earlier REBUILD does not allow advancing to build" "$(J advance "$id" build 2>&1)" 'decision.md must start with' &&
+  check "the second round is still in approve" "$(field "$id" "d['stage'], d['round']")" "('approve', 2)" || return 1
+  printf 'APPROVE\n\n## Why\nThe main flow works with an empty input.\n' > "$jd/decision.md"
+  J merge "$id" >/dev/null &&
+  check "the fixed job merges" "$(field "$id" "d['stage']")" "merged" &&
+  check "the critical finding has no follow-up issue" "$(rg --files .scratch/f/issues -g '*.md' | wc -l)" "1"
+}
+
+t_critical_review_finding_is_binding_for_code() {
+  new_repo review-critical; ticket 01 One; commit_all
+  local id
+  id=$(to_build 01 low none) && build_commit "$id" y.txt y && to_review "$id" || return 1
+  rv "$id" 1 code CHANGES "" "F1 [blocker] [critical] y.txt:1 breaks the main flow"
+  J advance "$id" build >/dev/null && build_commit "$id" z.txt z || return 1
+  built "$id" "code F1 disagree: that flow was out of scope"
+  check "critical finding cannot be disputed" "$(J advance "$id" gate 2>&1)" "disagrees with critical finding code F1" || return 1
+  built "$id" "code F1 fixed: restored the main flow"
+  J advance "$id" gate >/dev/null
 }
 
 t_hold_resume_rewind_route() {
@@ -4459,10 +4618,11 @@ t_factory_label_from_triage_doc() {
   check "the config's name doesn't" "$q" $'skip\tf/02\t-\t-\tno agent-ok label: left to people'
 }
 
-t_factory_label_follow_ups() {
+t_legacy_factory_label_follow_ups() {
   new_repo factorylabelfollow; ticket 01 One '**Labels:** factory'
   set_config labels "$FACTORY_LABELS"; commit_all
   local id; id=$(J create f/01); intake "$id" low none; add_follow_up "$id"
+  job_set "$id" "d.pop('follow_up_mode')"
   factory/bin/route "$id" >/dev/null; J advance "$id" rejected >/dev/null 2>&1 ||
     { sed -i 's/^DECISION: ACCEPT/DECISION: REJECT/' "factory/jobs/$id/intake.md"; J advance "$id" rejected >/dev/null; }
   local t; t=$(cat .scratch/f/issues/02-*.md)
@@ -4501,7 +4661,7 @@ t_gh_factory_label() {
   (cd ".worktrees/$id" && git push -q -u origin "factory/$id" 2>/dev/null &&
    gh pr create --draft --base master --head "factory/$id" --title "feat: t" --body b >/dev/null)
   to_review "$id"; review "$id" 1 code PASS; J advance "$id" approve >/dev/null
-  printf 'APPROVE\n\n## Why\nok\n' > "factory/jobs/$id/decision.md"
+  printf 'APPROVE\n\n## Follow-ups\n- fix(web): Restore state: confirmed at y.txt:1.\n' > "factory/jobs/$id/decision.md"
   check "merged" "$(J merge "$id" 2>&1)" "merged PR #7" &&
   check "follow-up filed with the factory label" "$(grep 'issue create' "$GH_LOG")" "--label needs-triage --label factory" &&
   check "the factory never edits its label" "[$(grep 'issue edit' "$GH_LOG" | grep -c 'factory')]" "[0]"
@@ -4725,7 +4885,8 @@ t_update_adds_nested_config_key() {
   python3 - <<'PY'
 import json; p = "factory/config.json"; c = json.load(open(p))
 del c["labels"]["factory"]; c["labels"]["queue"] = "agent-go"
-del c["structure_review_every"]; del c["stages"]["structure"]; json.dump(c, open(p, "w"), indent=2)
+del c["structure_review_every"]; del c["stages"]["structure"]; del c["follow_ups"]
+json.dump(c, open(p, "w"), indent=2)
 PY
   commit_all
   local out; out=$(factory/bin/update "$FACTORY_SRC/.." --force 2>&1) || return 1
@@ -4738,7 +4899,11 @@ PY
   check "added with the template's value" "$(python3 -c "import json; print(json.load(open('factory/config.json'))['labels'])")" "'factory': $want" &&
   check "own value kept" "$(python3 -c "import json; print(json.load(open('factory/config.json'))['labels']['queue'])")" "agent-go" &&
   check "structure cadence added" "[$(config_value "c['structure_review_every']")]" "[$cadence]" &&
-  check "structure route added" "$(config_value "c['stages']['structure'] == $route")" "True"
+  check "structure route added" "$(config_value "c['stages']['structure'] == $route")" "True" &&
+  check "follow-up mode added" "$(config_value "c['follow_ups']")" "bugs" || return 1
+  set_config follow_ups '"all"'
+  factory/bin/update "$FACTORY_SRC/.." --force >/dev/null &&
+  check "update keeps the operator's follow-up mode" "$(config_value "c['follow_ups']")" "all"
 }
 
 t_update_records_template_version() {
@@ -5735,7 +5900,7 @@ t_lifecycle_conflict_rounds_are_free_and_bounded() {
   id=$(to_build 01 low none) || return 1
   build_commit "$id" y.txt job; build_commit "$id" deps.lock job; to_review "$id"
   review "$id" 1 code PASS; J advance "$id" approve >/dev/null || return 1
-  printf 'APPROVE\n\n## Why\nOriginal approval.\n' > "factory/jobs/$id/decision.md"
+  printf 'APPROVE\n\n## Why\nOriginal approval.\n\n## Follow-ups\n- fix(api): Restore logging: confirmed at y.txt:1.\n' > "factory/jobs/$id/decision.md"
   for round in 2 3; do
     echo "base $round" > deps.lock && git commit -qam "master edit $round" || return 1
     check "conflict $round returns to the builder" "$(J merge "$id")" "back to the builder for round $round" &&
@@ -5747,6 +5912,7 @@ t_lifecycle_conflict_rounds_are_free_and_bounded() {
   echo 'base 4' > deps.lock && git commit -qam "master edit 4" || return 1
   check "third conflict escalates for feedback" "$(J merge "$id")" "needs-human: The branch conflicts with master" &&
   check "rounds capped" "$(field "$id" "d['stage'], d['round'], d['round_limit']")" "('needs-human', 3, 3)" &&
+  check "the merge escalation preserves deferred work" "$(cat "factory/jobs/$id/decision.md")" "Restore logging" &&
   check "next asks for merge feedback" "$(J next "$id")" "feedback $id --merge-only" &&
   check "still-conflicting approval refused" "$(J approve "$id" 2>&1)" "the base still conflicts" &&
   [[ ! -d "factory/jobs/$id/round-4" ]] || return 1
@@ -5756,7 +5922,9 @@ t_lifecycle_conflict_rounds_are_free_and_bounded() {
   check "feedback round carries reviews" "$(field "$id" "d['skipped_reviews']['code']")" "same as round 3" &&
   check "feedback round carries approval" "$(J advance "$id" approve)" "approval carried from round 3" &&
   check "original approval text survives escalation" "$(cat "factory/jobs/$id/decision.md")" "Original approval." &&
-  check "merge finishes" "$(J merge "$id")" "merged factory/$id"
+  check "merge finishes" "$(J merge "$id")" "merged factory/$id" &&
+  check "deferred work is filed once from the carried decision" "$(field "$id" "[f['title'] for f in d['follow_ups']]")" \
+    "['fix(api): Restore logging']"
 }
 
 resolve_conflict_test_lock() {
@@ -6571,7 +6739,8 @@ from pathlib import Path
 folder = Path("factory/jobs") / sys.argv[1]
 path = folder / "job.json"
 state = json.loads(path.read_text())
-state.update(stage="merged", base="feature/p")
+state.update(stage="merged", base="feature/p",
+             follow_up_notes="- refactor(web): Share the status wrapper: duplicates at ui.ts:8.")
 path.write_text(json.dumps(state))
 (folder / "intake.md").write_text("## Scope\n\nOperator prerequisites:\n- Count rows before release.\n")
 (folder / "decision.md").write_text("APPROVE\n\n## For the human\n\nRun the migration.\n\n## Notes for later\n\nCheck it tomorrow.\n")
@@ -6600,7 +6769,9 @@ PY
       [[ $(grep -o '<!-- factory:release-notes -->' "$GH/pr.json" | wc -l) == 1 ]] &&
       check "PR body includes operator prerequisites" "$(cat "$GH/pr.json")" "Count rows before release" &&
       check "PR body includes approval instructions" "$(cat "$GH/pr.json")" "Run the migration" &&
-      check "PR body includes notes" "$(cat "$GH/pr.json")" "Check it tomorrow" || return 1
+      check "PR body includes notes" "$(cat "$GH/pr.json")" "Check it tomorrow" &&
+      check "PR body includes deferred follow-ups with evidence" "$(cat "$GH/pr.json")" \
+        "refactor(web): Share the status wrapper: duplicates at ui.ts:8." || return 1
     fi
   done
 }
