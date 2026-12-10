@@ -3035,7 +3035,7 @@ def apply_transition(job, decision):
 
 
 def advance(job, stage):
-    if job["stage"] == "needs-info" and stage == "intake":
+    if job["stage"] == "needs-info" and stage in (None, "intake"):
         lock_admission()
     return apply_transition(job, transition_decision(job, stage))
 
@@ -7243,7 +7243,8 @@ def cmd_dispatch(job, role, dispatch_id):
 # prints the step, as a command where there is one. Each line is
 # `<job>: <verb>: <what>`, verb one of run, advance, start, send, wait, done.
 # A worker's file counts once it is newer than the step began (the stage was
-# entered, or the worker was started or messaged) and Orca no longer runs it.
+# entered, or the worker was started or messaged). For Codex this is enough,
+# since the terminal can still show activity after the report is ready.
 
 JOB = "factory/bin/job"
 
@@ -7269,28 +7270,22 @@ def orca_worker_result(action, dispatch, *options, timeout=30):
         out = json.loads(res.stdout)
     except (OSError, ValueError, subprocess.SubprocessError):
         return None
-    return out.get("result") if isinstance(out, dict) and out.get("ok") else None
+    result = out.get("result") if isinstance(out, dict) and out.get("ok") else None
+    return result if isinstance(result, dict) else None
 
 
 CODEX_ACTIVITY = re.compile(r"^\s*(?:[•◦]\s*)?(?:Waiting for background terminal\b|Working(?:\s*\(|\s*$))")
-CODEX_BACKGROUND = re.compile(r"·\s*[1-9]\d* background terminals? running\b")
 
 
-def codex_terminal_state(dispatch, worker):
+def codex_terminal_state(dispatch):
     """Orca can settle a Codex turn while its tools are still running."""
-    if worker.get("activity") == "working":
-        return "running"
     result = orca_worker_result("worker-read", dispatch, "--source", "terminal", "--limit", "12", timeout=5) or {}
-    terminal = result.get("terminal") or {}
-    tail = terminal.get("tail")
-    if terminal.get("status") == "running" and isinstance(tail, list):
-        if any(CODEX_ACTIVITY.match(row) or CODEX_BACKGROUND.search(row) for row in tail):
+    terminal = result.get("terminal")
+    if isinstance(terminal, dict) and terminal.get("status") == "running":
+        tail = terminal.get("tail")
+        if isinstance(tail, list) and any(isinstance(row, str) and CODEX_ACTIVITY.match(row) for row in tail):
             return "running"
-        if any(row.lstrip().startswith("›") for row in tail):
-            return "settled"
-    if terminal.get("status") == "exited" or worker.get("liveness") == "exited":
-        return "settled"
-    return None
+    return "settled"
 
 
 def dispatch_state(dispatch, *, codex=False):
@@ -7300,27 +7295,34 @@ def dispatch_state(dispatch, *, codex=False):
         return None
     if worker.get("stage") != "settled" and worker.get("liveness") != "exited":
         return "running"
-    return codex_terminal_state(dispatch, worker) if codex else "settled"
+    return codex_terminal_state(dispatch) if codex else "settled"
+
+
+def is_codex_worker(job, role):
+    try:
+        return role_entry(job, role)["agent"] == "codex"
+    except Refused:
+        return False  # A previous route may have recorded a worker for a removed role.
 
 
 def step_report(job, role, path, since):
     """Where <role>'s step stands: ("report", w) when `path` was written in this
-    step and its worker is done, ("running", w), ("silent", w) when the worker
+    step and is ready to collect, ("running", w), ("silent", w) when the worker
     settled without writing it, or ("idle", None) when no worker was started."""
     w = (job.get("workers") or {}).get(role)
     w = dict(w, dispatch=live_dispatch(job, w["dispatch"])) if w and w["at"] >= since else None
-    codex = w and role_entry(job, role)["agent"] == "codex"
-    state = dispatch_state(w["dispatch"], codex=codex) if w else None
+    codex = w and is_codex_worker(job, role)
     start = max(since, w["at"]) if w else since
     if path.exists() and path.stat().st_mtime >= start:
-        if state != "running":
+        if codex or not w or dispatch_state(w["dispatch"]) != "running":
             return "report", w
         return "running", w
     if not w:
         return "idle", None
-    # A Codex nudge requires an idle terminal even if the message reused a dispatch.
+    # A settled Codex dispatch can be nudged even if the message reused it.
     # Other agents' ordinary messages may leave a previous task's settled status in place.
-    if state == "settled" and (codex or w["how"] in {"started", "follow-up", "nudged"}):
+    if (dispatch_state(w["dispatch"], codex=codex) == "settled"
+            and (codex or w["how"] in {"started", "follow-up", "nudged"})):
         return "silent", w
     return "running", w
 
@@ -7357,7 +7359,7 @@ def worker_step(job, role, path, since, text=""):
     if state == "running":
         return ("wait", waiting(role, w))
     if state == "silent":
-        return nudge(job, role, path.name)
+        return nudge(job, role, str(path.relative_to(job_dir(job["id"]))))
     if state == "idle":
         return ("start", f"{JOB} start {job['id']} {role}" + (f" {shlex.quote(text)}" if text else ""))
     return None
@@ -7678,9 +7680,9 @@ def stall_step(job, now_s):
             modified = path.stat().st_mtime
             has_report |= modified >= entered(job)
             touched = max(touched, modified)
-    for worker in (job.get("workers") or {}).values():
+    for role, worker in (job.get("workers") or {}).items():
         if worker["at"] >= entered(job):
-            state = dispatch_state(live_dispatch(job, worker["dispatch"]))
+            state = dispatch_state(live_dispatch(job, worker["dispatch"]), codex=is_codex_worker(job, role))
             if state == "running" or (state is None and not has_report):
                 return None
             touched = max(touched, worker["at"])

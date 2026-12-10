@@ -44,6 +44,10 @@ if [[ "$1 $2" == "orchestration worker-show" ]]; then  # FAKE_WORKER=running|set
   echo "{\"ok\":true,\"result\":{\"stage\":\"${FAKE_WORKER:-settled}\"${FAKE_WORKER_DETAILS:-}}}"; exit 0
 fi
 if [[ "$1 $2" == "orchestration worker-read" ]]; then
+  if [[ ${FAKE_TERMINAL_STATUS:-} == unsupported ]]; then
+    echo 'unknown flag: --source' >&2
+    exit 1
+  fi
   printf '{"ok":true,"result":{"terminal":{"status":"%s","tail":%s}}}\n' \
     "${FAKE_TERMINAL_STATUS:-running}" "${FAKE_WORKER_TAIL:-[\"› Ask Codex to do anything\"]}"
   exit 0
@@ -3522,29 +3526,73 @@ t_codex_background_terminal_keeps_the_worker_running() {
   id=$(to_build 01 low none) && J start "$id" builder >/dev/null || return 1
   export FAKE_WORKER_DETAILS=',"liveness":"live","stopReason":"finished"'
   local background='["• Waiting for background terminal (6m 28s)","› Ask Codex to do anything"]'
-  for tail in "$background" '["• Working (2m • esc to interrupt)","› Ask Codex to do anything"]' \
-      '["2m elapsed · 1 background terminal running · /ps to view","› Ask Codex to do anything"]'; do
+  for tail in "$background" '["• Working (2m • esc to interrupt)","› Ask Codex to do anything"]'; do
     check "a finished turn can have active tools" "$(FAKE_WORKER_TAIL="$tail" J next "$id")" "$id: wait: builder running" || return 1
   done
   check "terminal lookup uses the dispatch" "$(grep 'worker-read' "$CALLS" | tail -1)" \
     "--dispatch $(J dispatch "$id" builder) --source terminal" || return 1
-  check "an unconfirmed stop does not get a nudge" "$(FAKE_WORKER_TAIL='[]' J next "$id")" "wait: builder running" &&
-  check "an idle worker can be nudged" "$(J next "$id")" "send: factory/bin/job send $id builder --nudge build.md" &&
+  jobpy '
+from unittest.mock import patch
+from subprocess import TimeoutExpired
+shown = j.orca_worker_result("worker-show", "test-dispatch")
+with patch.object(j.subprocess, "run", side_effect=[
+    j.subprocess.CompletedProcess([], 0, stdout=j.json.dumps({"ok": True, "result": shown})),
+    TimeoutExpired("worker-read", 5),
+]):
+    assert j.dispatch_state("test-dispatch", codex=True) == "settled"
+' || return 1
+  local nudge="send: factory/bin/job send $id builder --nudge build.md"
+  check "an idle prompt with a lingering server is idle" \
+    "$(FAKE_WORKER_TAIL='["2m elapsed · 1 background terminal running · /ps to view","› Ask Codex to do anything"]' J next "$id")" "$nudge" &&
+  check "unrecognized output falls back to the stopped dispatch" "$(FAKE_WORKER_TAIL='[]' J next "$id")" "$nudge" &&
+  check "an older Orca falls back to the stopped dispatch" "$(FAKE_TERMINAL_STATUS=unsupported J next "$id")" "$nudge" &&
+  check "an idle worker can be nudged" "$(J next "$id")" "$nudge" &&
   check "an exited terminal's captured output cannot keep the worker running" \
     "$(FAKE_TERMINAL_STATUS=exited FAKE_WORKER_TAIL="$background" J next "$id")" "send: factory/bin/job send $id builder --nudge build.md" &&
   check "recheck the terminal before sending" "$(FAKE_WORKER_TAIL="$background" J send "$id" builder --nudge build.md)" \
     "wait: builder running" || return 1
   if grep -q '^orchestration send' "$CALLS"; then return 1; fi
-  FAKE_SEND_NEW=1 J send "$id" builder --nudge build.md >/dev/null &&
-  check "a second stop is reported even on a follow-up dispatch" "$(J next "$id")" \
+  FAKE_TERMINAL_STATUS=unsupported FAKE_SEND_NEW=1 J send "$id" builder --nudge build.md >/dev/null &&
+  check "a second stop is reported even when the terminal is unreadable" "$(FAKE_TERMINAL_STATUS=unsupported J next "$id")" \
     "tell: builder stopped again without writing build.md" &&
   check "the nudge reached Orca" "$(grep '^orchestration send' "$CALLS")" "You stopped without writing build.md" &&
   J send "$id" builder --nudge build.md >/dev/null &&
   [[ $(grep -c '^orchestration send' "$CALLS") == 1 ]] || return 1
   build_commit "$id" y.txt built && ready "$id" || return 1
-  check "an uncollected report still waits for active tools" "$(FAKE_WORKER_TAIL="$background" J next "$id")" \
-    "wait: builder running" &&
-  check "the report can be collected once idle" "$(J next "$id")" "advance: factory/bin/job advance $id gate"
+  : > "$CALLS"
+  check "a fresh report advances even with a background terminal" "$(FAKE_WORKER_TAIL="$background" J next "$id")" \
+    "advance: factory/bin/job advance $id gate" &&
+  ! grep -q '^orchestration worker-read' "$CALLS"
+}
+
+t_stall_watchdog_checks_codex_background_wait() {
+  new_repo stalled-codex; ticket 01 One; commit_all
+  local id; id=$(to_build 01 low none) && J start "$id" builder >/dev/null || return 1
+  export FAKE_WORKER_TAIL='["• Waiting for background terminal (10m 13s)","› Ask Codex to do anything"]'
+  jobpy "
+import time
+job = j.load('$id')
+future = time.time() + 3600
+assert j.stall_step(job, future) is None
+j.os.environ['FAKE_WORKER_TAIL'] = '[\"› Ask Codex to do anything\"]'
+assert j.stall_step(job, future) == 'build has no running step'
+"
+}
+
+t_worker_step_nudge_keeps_nested_report_path() {
+  new_repo nested-nudge; ticket 01 One; commit_all
+  local id; id=$(to_build 01 low none) && J start "$id" builder >/dev/null || return 1
+  jobpy "
+job = j.load('$id')
+report = j.job_dir('$id') / 'reports' / 'slice-1.md'
+assert j.worker_step(job, 'builder', report, j.entered(job)) == (
+    'send', 'factory/bin/job send $id builder --nudge reports/slice-1.md')
+report.parent.mkdir()
+report.write_text('STATUS: READY\\n')
+" &&
+  check "recheck sees the report at its nested path" "$(J send "$id" builder --nudge reports/slice-1.md)" \
+    'check: see `factory/bin/job next '"$id"'`' &&
+  ! grep -q '^orchestration send' "$CALLS"
 }
 
 t_read_only_commands_skip_a_merge() {
@@ -6260,6 +6308,32 @@ t_lifecycle_advice_checks_intake_slot() {
   check "intake is advised once a slot opens" "$(J next "$id")" "advance: factory/bin/job advance $id intake" &&
   J advance "$id" intake >/dev/null &&
   check "stage persisted" "$(field "$id" "d['stage']")" "intake"
+}
+
+t_advance_shares_admission_lock_with_create() {
+  new_repo intake-admission; ticket 01 One; ticket 02 Two; set_config concurrency 1; commit_all
+  local id; id=$(J create f/01) || return 1
+  needs_info "$id"; echo 'The start page.' | J reply f/01 >/dev/null || return 1
+  jobpy "
+import subprocess
+
+j.lock_admission()
+child = subprocess.Popen(['factory/bin/job', 'advance', '$id', 'intake'],
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+try:
+    try:
+        output, _ = child.communicate(timeout=1)
+    except subprocess.TimeoutExpired:
+        pass
+    else:
+        raise AssertionError(f'advance bypassed the admission lock: {output}')
+    j.cmd_create('f/02')
+finally:
+    j._admission_lock.close()
+output, _ = child.communicate(timeout=5)
+assert child.returncode == 1 and 'concurrency 1 reached' in output, output
+assert j.jobfiles.load_job(j.JOBS, '$id')['stage'] == 'needs-info'
+"
 }
 
 t_lifecycle_advises_the_inline_spec_destination() {
