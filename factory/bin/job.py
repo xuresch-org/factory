@@ -85,6 +85,7 @@ Usage:
   job send <job> <role> <text>   message <role>'s recorded worker (later rounds, continues, refusals);
                                  when Orca answers with a follow-up dispatch (the worker had finished
                                  or died), that one becomes <role>'s dispatch and `job next` waits on it
+  job send <job> <role> --nudge <report>   prompt a settled worker once for its missing report
   job worker <job> <role>        the agent, model and Orca worktree to start <role> with
   job dispatch <job> <role> [<id>]  record (or print) the Orca dispatch id of <role>'s worker
   job sync <job>                 refresh reviews, gate and cost from the job's files, or skip a busy job
@@ -7165,7 +7166,7 @@ def follow_up_of(receipt, dispatch):
     return new if new and new != dispatch else None
 
 
-def cmd_send(job, role, text):
+def cmd_send(job, role, text, *, nudged=False):
     if role == "builder" and job.get("slice_finish_pending"):
         die(f"{job['id']}: finish the slice handoff first (see `job next`)")
     dispatch = (job.get("dispatch") or {}).get(role)
@@ -7205,7 +7206,7 @@ def cmd_send(job, role, text):
         receipt = {}
     new = follow_up_of(receipt, dispatch)
     if not new:
-        note_worker(job, role, dispatch, "messaged")
+        note_worker(job, role, dispatch, "nudged" if nudged else "messaged")
         save(job)
         print(f"{job['id']}: sent to {role} ({dispatch})")
         return
@@ -7219,7 +7220,7 @@ def cmd_send(job, role, text):
     job["dispatch"][role] = new
     if dispatch in (job.get("kept_open") or []) and new not in job["kept_open"]:
         job["kept_open"].append(new)
-    note_worker(job, role, new, "follow-up")
+    note_worker(job, role, new, "nudged" if nudged else "follow-up")
     save(job)
     print(f"{job['id']}: sent to {role}: Orca started follow-up dispatch {new} (of {dispatch})")
 
@@ -7261,18 +7262,45 @@ def clock(t):
     return datetime.fromtimestamp(t).strftime("%H:%M")
 
 
-def dispatch_state(dispatch):
-    """`running` or `settled` as Orca's worker-show says, None when it can't say."""
+def orca_worker_result(action, dispatch, *options, timeout=30):
     try:
-        res = subprocess.run([orca_cli(), "orchestration", "worker-show", "--dispatch", dispatch, "--json"],
-                             cwd=REPO, capture_output=True, text=True, timeout=30)
+        res = subprocess.run([orca_cli(), "orchestration", action, "--dispatch", dispatch, *options, "--json"],
+                             cwd=REPO, capture_output=True, text=True, timeout=timeout)
         out = json.loads(res.stdout)
     except (OSError, ValueError, subprocess.SubprocessError):
         return None
-    r = out.get("result") or {}
-    if not out.get("ok"):
+    return out.get("result") if isinstance(out, dict) and out.get("ok") else None
+
+
+CODEX_ACTIVITY = re.compile(r"^\s*(?:[•◦]\s*)?(?:Waiting for background terminal\b|Working(?:\s*\(|\s*$))")
+CODEX_BACKGROUND = re.compile(r"·\s*[1-9]\d* background terminals? running\b")
+
+
+def codex_terminal_state(dispatch, worker):
+    """Orca can settle a Codex turn while its tools are still running."""
+    if worker.get("activity") == "working":
+        return "running"
+    result = orca_worker_result("worker-read", dispatch, "--source", "terminal", "--limit", "12", timeout=5) or {}
+    terminal = result.get("terminal") or {}
+    tail = terminal.get("tail")
+    if terminal.get("status") == "running" and isinstance(tail, list):
+        if any(CODEX_ACTIVITY.match(row) or CODEX_BACKGROUND.search(row) for row in tail):
+            return "running"
+        if any(row.lstrip().startswith("›") for row in tail):
+            return "settled"
+    if terminal.get("status") == "exited" or worker.get("liveness") == "exited":
+        return "settled"
+    return None
+
+
+def dispatch_state(dispatch, *, codex=False):
+    """`running`, `settled`, or None when Orca can't tell."""
+    worker = orca_worker_result("worker-show", dispatch)
+    if worker is None:
         return None
-    return "settled" if r.get("stage") == "settled" or r.get("liveness") == "exited" else "running"
+    if worker.get("stage") != "settled" and worker.get("liveness") != "exited":
+        return "running"
+    return codex_terminal_state(dispatch, worker) if codex else "settled"
 
 
 def step_report(job, role, path, since):
@@ -7281,15 +7309,18 @@ def step_report(job, role, path, since):
     settled without writing it, or ("idle", None) when no worker was started."""
     w = (job.get("workers") or {}).get(role)
     w = dict(w, dispatch=live_dispatch(job, w["dispatch"])) if w and w["at"] >= since else None
+    codex = w and role_entry(job, role)["agent"] == "codex"
+    state = dispatch_state(w["dispatch"], codex=codex) if w else None
     start = max(since, w["at"]) if w else since
     if path.exists() and path.stat().st_mtime >= start:
-        if not w or dispatch_state(w["dispatch"]) != "running":
+        if state != "running":
             return "report", w
         return "running", w
     if not w:
         return "idle", None
-    # A start or a follow-up is a task of its own: settling without the file is silence.
-    if w["how"] in {"started", "follow-up"} and dispatch_state(w["dispatch"]) == "settled":
+    # A Codex nudge requires an idle terminal even if the message reused a dispatch.
+    # Other agents' ordinary messages may leave a previous task's settled status in place.
+    if state == "settled" and (codex or w["how"] in {"started", "follow-up", "nudged"}):
         return "silent", w
     return "running", w
 
@@ -7299,8 +7330,25 @@ def waiting(role, w):
 
 
 def nudge(job, role, name):
-    return ("send", f"{JOB} send {job['id']} {role} "
-            + shlex.quote(f"You stopped without writing {name}. Write it as your brief says and report again."))
+    if job["workers"][role]["how"] == "nudged":
+        return ("tell", f"{role} stopped again without writing {name}")
+    return ("send", f"{JOB} send {job['id']} {role} --nudge {shlex.quote(name)}")
+
+
+def cmd_nudge(job, role, name):
+    path = Path(name)
+    require(not path.is_absolute() and ".." not in path.parts, "report must be inside the job folder")
+    state, worker = step_report(job, role, job_dir(job["id"]) / path, entered(job))
+    if state == "silent":
+        verb, message = nudge(job, role, name)
+        if verb == "send":
+            return cmd_send(job, role, f"You stopped without writing {name}. Write it as your brief says and report again.",
+                            nudged=True)
+    elif state == "running":
+        verb, message = "wait", waiting(role, worker)
+    else:
+        verb, message = "check", f"see `{JOB} next {job['id']}`"
+    print(f"{job['id']}: {verb}: {message}")
 
 
 def worker_step(job, role, path, since, text=""):
@@ -7865,6 +7913,8 @@ def main(argv):
         elif cmd == "send" and len(args) == 3:
             text = sys.stdin.read() if args[2] == "-" else args[2]
             cmd_send(resolve(args[0]), args[1], text)
+        elif cmd == "send" and len(args) == 4 and args[2] == "--nudge":
+            cmd_nudge(resolve(args[0]), args[1], args[3])
         elif cmd == "dispatch" and len(args) in (2, 3):
             cmd_dispatch(resolve(args[0]), args[1], args[2] if len(args) == 3 else None)
         elif cmd == "sync" and len(args) == 1:

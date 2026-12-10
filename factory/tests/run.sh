@@ -41,7 +41,12 @@ if [[ "$1 $2" == "orchestration worker-start" && " $* " == *" structure r"* && -
   echo 'structure worker unavailable' >&2; exit 1
 fi
 if [[ "$1 $2" == "orchestration worker-show" ]]; then  # FAKE_WORKER=running|settled (default)
-  echo "{\"ok\":true,\"result\":{\"stage\":\"${FAKE_WORKER:-settled}\"}}"; exit 0
+  echo "{\"ok\":true,\"result\":{\"stage\":\"${FAKE_WORKER:-settled}\"${FAKE_WORKER_DETAILS:-}}}"; exit 0
+fi
+if [[ "$1 $2" == "orchestration worker-read" ]]; then
+  printf '{"ok":true,"result":{"terminal":{"status":"%s","tail":%s}}}\n' \
+    "${FAKE_TERMINAL_STATUS:-running}" "${FAKE_WORKER_TAIL:-[\"› Ask Codex to do anything\"]}"
+  exit 0
 fi
 if [[ "$1 $2" == "orchestration send" ]]; then  # FAKE_SEND_NEW=1: the worker was gone, Orca starts a follow-up
   to="${*#*--to dispatch:}"; to="${to%% *}"
@@ -57,7 +62,7 @@ EOF
   chmod +x "$dir/bin/orca"
   export ORCA_CLI_COMMAND="$dir/bin/orca" CALLS="$dir/bin/calls.log" SPECS="$dir/bin/specs.log"
   # No orchestrator session unless a test plays one (as A, B ... with a live CLAUDE_PID).
-  unset CLAUDE_CODE_SESSION_ID CLAUDECODE CLAUDE_PID ORCA_TERMINAL_HANDLE FAKE_WORKER
+  unset CLAUDE_CODE_SESSION_ID CLAUDECODE CLAUDE_PID ORCA_TERMINAL_HANDLE FAKE_WORKER FAKE_WORKER_TAIL FAKE_WORKER_DETAILS FAKE_TERMINAL_STATUS
   cd "$dir/repo" || exit 1
   git init -q -b master && git config user.email t@t && git config user.name t
   mkdir -p factory && cp -r "$FIXTURE_SOURCE/bin" "$FIXTURE_SOURCE/agents" "$FIXTURE_SOURCE/config.json" factory/
@@ -2477,7 +2482,7 @@ t_next_through_the_stages() {
   check "intake: start" "$(J next "$id")" "$id: start: $J_ start $id intake" || return 1
   J start "$id" intake >/dev/null
   check "intake: wait" "$(FAKE_WORKER=running J next "$id")" "$id: wait: intake running (started" &&
-  check "settled without a file: nudge" "$(J next "$id")" "$id: send: $J_ send $id intake 'You stopped without writing intake.md" || return 1
+  check "settled without a file: nudge" "$(J next "$id")" "$id: send: $J_ send $id intake --nudge intake.md" || return 1
   intake "$id" low none
   check "intake: route" "$(J next "$id")" "run: factory/bin/route $id" || return 1
   factory/bin/route "$id" >/dev/null
@@ -3509,6 +3514,37 @@ EOF
   check "next follows the chain" "$(FAKE_WORKER=running J next "$id")" "dispatch $d2" &&
   check "settled follow-up without build.md: nudge" "$(J next "$id")" "send: factory/bin/job send $id builder" &&
   check "the next send goes to the follow-up" "$(J send "$id" builder again >/dev/null; grep 'orchestration send' "$CALLS" | tail -1)" "--to dispatch:$d2"
+}
+
+t_codex_background_terminal_keeps_the_worker_running() {
+  new_repo codex-background; ticket 01 One; commit_all
+  local id tail
+  id=$(to_build 01 low none) && J start "$id" builder >/dev/null || return 1
+  export FAKE_WORKER_DETAILS=',"liveness":"live","stopReason":"finished"'
+  local background='["• Waiting for background terminal (6m 28s)","› Ask Codex to do anything"]'
+  for tail in "$background" '["• Working (2m • esc to interrupt)","› Ask Codex to do anything"]' \
+      '["2m elapsed · 1 background terminal running · /ps to view","› Ask Codex to do anything"]'; do
+    check "a finished turn can have active tools" "$(FAKE_WORKER_TAIL="$tail" J next "$id")" "$id: wait: builder running" || return 1
+  done
+  check "terminal lookup uses the dispatch" "$(grep 'worker-read' "$CALLS" | tail -1)" \
+    "--dispatch $(J dispatch "$id" builder) --source terminal" || return 1
+  check "an unconfirmed stop does not get a nudge" "$(FAKE_WORKER_TAIL='[]' J next "$id")" "wait: builder running" &&
+  check "an idle worker can be nudged" "$(J next "$id")" "send: factory/bin/job send $id builder --nudge build.md" &&
+  check "an exited terminal's captured output cannot keep the worker running" \
+    "$(FAKE_TERMINAL_STATUS=exited FAKE_WORKER_TAIL="$background" J next "$id")" "send: factory/bin/job send $id builder --nudge build.md" &&
+  check "recheck the terminal before sending" "$(FAKE_WORKER_TAIL="$background" J send "$id" builder --nudge build.md)" \
+    "wait: builder running" || return 1
+  if grep -q '^orchestration send' "$CALLS"; then return 1; fi
+  FAKE_SEND_NEW=1 J send "$id" builder --nudge build.md >/dev/null &&
+  check "a second stop is reported even on a follow-up dispatch" "$(J next "$id")" \
+    "tell: builder stopped again without writing build.md" &&
+  check "the nudge reached Orca" "$(grep '^orchestration send' "$CALLS")" "You stopped without writing build.md" &&
+  J send "$id" builder --nudge build.md >/dev/null &&
+  [[ $(grep -c '^orchestration send' "$CALLS") == 1 ]] || return 1
+  build_commit "$id" y.txt built && ready "$id" || return 1
+  check "an uncollected report still waits for active tools" "$(FAKE_WORKER_TAIL="$background" J next "$id")" \
+    "wait: builder running" &&
+  check "the report can be collected once idle" "$(J next "$id")" "advance: factory/bin/job advance $id gate"
 }
 
 t_read_only_commands_skip_a_merge() {
