@@ -1695,13 +1695,14 @@ def active_nits(job):
 
 def review_nits(job):
     items, notes = {}, []
+    deferred = set(job.get("nit_notes", ()))
     for lens in reviewers(job):
         path = round_dir(job) / f"review-{lens}.md"
         findings, _ = review_findings(path)
         for fid, (severity, text) in findings.items():
             if severity != "nit":
                 continue
-            if addresses_diff(job, text, location=True):
+            if text not in deferred and addresses_diff(job, text, location=True):
                 items[f"{lens} {fid}"] = text
             else:
                 notes.append(text)
@@ -1768,15 +1769,20 @@ def builder_answers(job):
     return {f"{m[1].lower()} {m[2].upper()}": (m[3].lower(), m[4].strip()) for m in ANSWER_RE.finditer(body)}
 
 
+def nit_answers(job):
+    build = job_dir(job["id"]) / "build.md"
+    body = section(build, "Nits") if newer_report(build, round_dir(job) / "nits.md") else None
+    return {m[1].casefold(): m[2].lower() for line in (body or "").splitlines()
+            if (m := NIT_ANSWER_RE.match(line))}
+
+
 def validated_builder_answers(job):
     """Before the gate: build.md answers every finding the last reviews left
     open. Return the answers to record for the dispute count."""
     answers, owed = builder_answers(job), {}
     nits = active_nits(job)
     if nits:
-        build = job_dir(job["id"]) / "build.md"
-        body = section(build, "Nits") if newer_report(build, round_dir(job) / "nits.md") else None
-        addressed = {m[1].casefold() for line in (body or "").splitlines() if (m := NIT_ANSWER_RE.match(line))}
+        addressed = nit_answers(job)
         missing = [key for key in nits if key.casefold() not in addressed]
         require(not missing, f"build.md doesn't answer {', '.join(missing)} under `## Nits`: "
                 "write `- <item>: fixed: <reason>` or `- <item>: disagree: <reason>`")
@@ -2024,6 +2030,8 @@ def skip_unchanged_reviews(job, *, only=None):
     head = git(job, "rev-parse", "HEAD").stdout.strip()
     rd, k = round_dir(job), carry["round"]
     always = rerun_lenses(job)
+    if only == {"approver"}:
+        only = only | always
     skipped = {}
     for lens in reviewers(job):
         f = rd / f"review-{lens}.md"
@@ -2628,7 +2636,7 @@ def observe_transition(job, target=None, *, reading=None, review_ci=None):
         head = git(job, "rev-parse", "HEAD").stdout.strip()
         disputes = tuple(stuck_disputes(job)) if "CHANGES" in verdicts.values() and not dirty else ()
         nits, notes = ({}, ())
-        if job.get("follow_up_mode") == "bundle" and set(verdicts.values()) == {"PASS"}:
+        if job.get("follow_up_mode") == "bundle":
             nits, notes = review_nits(job)
         return facts(reviews=verdicts, dirty=dirty, head=head, disputes=disputes, review_ci=review_ci,
                      nits=nits, nit_notes=notes)
@@ -2869,6 +2877,12 @@ def record_build_gate(job, answers, pr):
         job["pr"], job["pr_url"] = pr["number"], pr["url"]
     if answers:
         job.setdefault("answers", {})[str(job["round"])] = answers
+    if nits := active_nits(job):
+        replies = nit_answers(job)
+        record_nit_notes(job, [text for key, text in nits.items() if replies.get(key.casefold()) == "disagree"])
+    if pending := job.get("pending_review_nits", {}).pop(str(job["round"]), {}):
+        replies = builder_answers(job)
+        record_nit_notes(job, [text for key, text in pending.items() if replies.get(key, (None,))[0] != "fixed"])
     try:
         ask_deviations_early(job)
     except (Refused, OSError, ValueError) as error:
@@ -2984,6 +2998,11 @@ def record_nit_notes(job, notes):
         job["nit_notes"] = list(dict.fromkeys([*job.get("nit_notes", ()), *notes]))
 
 
+def carry_review_nits(job, items):
+    if items:
+        job.setdefault("pending_review_nits", {})[str(job["round"])] = items
+
+
 def open_nit_round(job, items):
     job["nit_round"] = {"round": job["round"], "items": items}
     lines = "\n".join(f"- {key}: {text}" for key, text in items.items())
@@ -3048,7 +3067,7 @@ def apply_effects(job, decision):
         "record_merge_failure": record_merge_failure, "grant_conflict_round": grant_conflict_round,
         "request_human": request_human,
         "record_review_verdicts": record_review_verdicts, "record_nit_notes": record_nit_notes,
-        "open_nit_round": open_nit_round, "sync_with_base": sync_with_base,
+        "open_nit_round": open_nit_round, "carry_review_nits": carry_review_nits, "sync_with_base": sync_with_base,
     }
     for effect in decision.effects:
         if effect.name == "finish":
@@ -3755,7 +3774,8 @@ def create_bundled_follow_up(job, decision):
     origin = f"Follow-up from {parent} (factory job {job['id']}, decision.md)."
     bundle_title = f"Follow-up bugs for {job['title']}"
     bundle_key = follow_up_key(parent, f"factory job {job['id']} bug bundle")
-    bundle = next((f for f in recorded if f["source_key"] == bundle_key), None)
+    open_refs = set(by_number.values())
+    bundle = next((f for f in reversed(recorded) if f["source_key"] == bundle_key and f["issue"] in open_refs), None)
     bundle_ref = bundle["issue"] if bundle else existing.get(bundle_key)
     unmatched, bundled = {}, []
     for key, (title, why) in pending.items():
@@ -3775,7 +3795,7 @@ def create_bundled_follow_up(job, decision):
     created = bool(unmatched and not bundle_ref)
     if created:
         bundle_ref = file_follow_up(job, bundle_title, f"{markers}\n\n{origin}\n\n{checklist}")
-    elif unmatched and bundle_ref in by_number.values():
+    elif unmatched:
         TICKETS.comment(bundle_ref, f"{markers}\n\n{checklist}")
     if bundle_ref and (bundled or unmatched):
         if bundle is None:
@@ -3863,7 +3883,8 @@ def approval_notes(job, decision):
     notes = section(decision, "Notes for later") if decision.is_file() else None
     if notes and notes.casefold() == "none.":
         notes = None
-    nits = "\n".join(f"- {text}" for text in job.get("nit_notes", ()))
+    pending = (text for batch in job.get("pending_review_nits", {}).values() for text in batch.values())
+    nits = "\n".join(f"- {text}" for text in dict.fromkeys([*job.get("nit_notes", ()), *pending]))
     return "\n\n".join(filter(None, (notes, job.get("follow_up_notes"), nits)))
 
 
@@ -7408,6 +7429,8 @@ def build_message(job):
         msg = (f"Round {n - 1} reviews are in round-{n - 1}/. Answer every [blocker] and [should] finding of a "
                f"VERDICT: CHANGES review under `## Review findings` in build.md (fix it, or disagree with "
                f"evidence), push, and update build.md for round {n}.")
+        if items := job.get("pending_review_nits", {}).get(str(n)):
+            msg += f" Answer these nits under `## Review findings` too: {', '.join(items)}."
     else:
         msg = ""
     if first_line(rd / "base-sync.md") == "SYNC: CONFLICT":

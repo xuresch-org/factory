@@ -5308,19 +5308,63 @@ t_nits_outside_the_diff_or_round_limit_become_merge_notes() {
   check "no issue was filed" "[$(grep -c '^issue create' "$GH_LOG")]" "[0]"
 }
 
+t_nit_round_is_once_per_job_and_disagreement_becomes_a_note() {
+  new_gh_repo single-nit-round; gh_issue 1 Parent
+  local id d
+  id=$(gh_to_approve 1) || return 1
+  d="factory/jobs/$id"
+  rv "$id" 1 code PASS "" "F1 [nit] y.txt:1 Rename the label."
+  check "the first nit starts a round" "$(J advance "$id" approve)" "build (round 2)" || return 1
+  built "$id" ""
+  printf '\n## Nits\n- code F1: disagree: The label matches the spec.\n' >> "$d/build.md"
+  regate "$id" || return 1
+  rv "$id" 2 code PASS "" "F2 [nit] y.txt:1 Reword the tooltip."
+  check "a second review nit does not start round three" "$(J advance "$id" approve)" "approve (round 2)" || return 1
+  printf 'APPROVE\n\n## Follow-ups\n- [in-diff] Simplify the shortcut.\n' > "$d/decision.md"
+  check "an approver nit does not start round three either" "$(J merge "$id")" "merged PR #7" &&
+  check "disputed and later nits are in merge notes" "$(cat "$GH_LOG")" \
+    $'**Notes for later**\n\n- [in-diff] Simplify the shortcut.\n\n- y.txt:1 Rename the label.\n- y.txt:1 Reword the tooltip.' &&
+  check "the nit round is still recorded" "$(field "$id" "d['nit_round']['round']")" "2" &&
+  check "one ordinary round was still available" "$(field "$id" "d['round_limit']")" "3"
+}
+
+t_changes_round_carries_nits_and_preserves_unanswered_ones() {
+  new_gh_repo changes-with-nits; gh_issue 1 Parent
+  local id d notes
+  id=$(gh_to_approve 1) || return 1
+  d="factory/jobs/$id"
+  rv "$id" 1 code CHANGES "" $'F1 [should] y.txt:1 Keep the old control.\nF2 [nit] y.txt:1 Shorten the label.\nF3 [nit] y.txt:1 Reword the tooltip.\nF4 [nit] x.txt:1 Update the old docs.\nF5 [nit] y.txt:1 Rename the button.'
+  J advance "$id" build >/dev/null &&
+  check "the builder gets both in-diff nit IDs" "$(J next "$id")" "code F2, code F3" || return 1
+  built "$id" $'code F1 fixed: Kept the control.\ncode F2 fixed: Shortened the label.\ncode F5 disagree: The name matches the spec.'
+  regate "$id" || return 1
+  rv "$id" 2 code PASS "F1 resolved" "F6 [nit] y.txt:1 Rename the button."
+  check "the disputed nit cannot trigger a dedicated round" "$(J advance "$id" approve)" "approve (round 2)" || return 1
+  printf 'APPROVE\n\n## Why\nWorks.\n' > "$d/decision.md"
+  J merge "$id" >/dev/null || return 1
+  notes=$(cat "$GH_LOG")
+  check "out-of-diff, unanswered, and disputed nits are in the merge notes" "$notes" \
+    $'**Notes for later**\n\n- x.txt:1 Update the old docs.\n- y.txt:1 Reword the tooltip.\n- y.txt:1 Rename the button.' &&
+  [[ $notes != *'Shorten the label.'* ]]
+}
+
 t_approver_in_diff_follow_ups_return_to_builder() {
   new_gh_repo approver-nits; gh_issue 1 Parent
+  set_config rerun_every_round '{"medium":["code","security"]}'
   local id d
-  id=$(gh_to_merging 1) || return 1
+  id=$(GH_TEST_RISK=medium GH_TEST_SURFACES=security gh_to_approve 1) || return 1
   d="factory/jobs/$id"
-  printf '\n## Follow-ups\n- fix(ui): Restore the affordance: seen at `y.txt:1`.\n- [in-diff] Keep the new shortcut consistent.\n' >> "$d/decision.md"
+  review "$id" 1 security PASS
+  J advance "$id" approve >/dev/null || return 1
+  printf 'APPROVE\n\n## Follow-ups\n- fix(ui): Restore the affordance: seen at `y.txt:1`.\n- [in-diff] Keep the new shortcut consistent.\n' > "$d/decision.md"
   check "merge command sends the items back" "$(J merge "$id")" "build (round 2)" &&
   check "the file citation becomes a nit" "$(cat "$d/round-2/nits.md")" 'approver 1: fix(ui): Restore the affordance' &&
   check "the behavior becomes a nit" "$(cat "$d/round-2/nits.md")" 'approver 2: [in-diff] Keep the new shortcut' || return 1
   built "$id" ""
   printf '\n## Nits\n- approver 1: disagree: There is a shortcut.\n- approver 2: fixed: Updated the shortcut.\n' >> "$d/build.md"
   regate "$id" &&
-  check "no reviewer has an item to rerun" "$(field "$id" "list(d['skipped_reviews'])")" "['code']" &&
+  check "required code and security lenses must both rerun" "$(field "$id" "d['reviews']")" "{'code': 'pending', 'security': 'pending'}" || return 1
+  review "$id" 2 code PASS; review "$id" 2 security PASS
   J advance "$id" approve >/dev/null &&
   check "approval must run again" "$(field "$id" "d.get('approve_carried')")" "None"
 }
@@ -5341,6 +5385,23 @@ t_approver_bugs_share_one_issue_and_dedupe() {
   job_set "$id" "d.pop('follow_ups')" &&
   jobpy "j.create_follow_ups(j.load('$id'), at_merge=True)" &&
   check "open issue markers prevent a second bundle" "[$(grep -c '^issue create' "$GH_LOG")]" "[1]"
+}
+
+t_new_approver_bug_replaces_a_closed_bundle() {
+  new_gh_repo closed-bundle; gh_issue 1 Parent
+  local id d
+  id=$(gh_to_merging 1) || return 1
+  d="factory/jobs/$id"
+  printf '\n## Follow-ups\n- fix(ui): Restore the old label: confirmed at `x.txt:1`.\n' >> "$d/decision.md"
+  J merge "$id" >/dev/null || return 1
+  gh_issue_set 2 'i["state"] = "CLOSED"'
+  printf -- '- bug: Handle old empty records: reproduces outside this change.\n' >> "$d/decision.md"
+  jobpy "j.create_follow_ups(j.load('$id'), at_merge=True)" &&
+  jobpy "j.create_follow_ups(j.load('$id'), at_merge=True)" &&
+  check "the replacement bundle is filed once" "[$(grep -c '^issue create' "$GH_LOG")]" "[2]" &&
+  check "the new bug is in the replacement" "$(cat "$GH/issue-3.json")" "- [ ] bug: Handle old empty records" &&
+  [[ $(cat "$GH/issue-3.json") != *'Restore the old label'* ]] &&
+  check "both bundle references are recorded" "$(field "$id" "[f['issue'] for f in d['follow_ups']]")" "['2', '3']"
 }
 
 t_reviewer_follow_up_alone_files_nothing() {
