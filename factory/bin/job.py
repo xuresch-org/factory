@@ -38,6 +38,7 @@ Usage:
                                  at the timeout, to a human
   job ci-rerun <job>             request and record a retry of the PR's failed Actions runs
   job stalled                  report stalled jobs without starting their next steps
+  job evidence-prune <days>    rewrite factory-evidence without jobs older than <days>
   job bisect [<base>]           bisect red push CI in a temporary worktree and report the job
   job main-ci <job>              after a merge on GitHub (job merge starts it in the background): wait
                                  for the CI on the base branch at the merge commit, rerun a failing
@@ -136,6 +137,7 @@ import jobfiles  # noqa: E402  (factory/bin/jobfiles.py: how a job folder reads)
 import report_job  # noqa: E402
 import project_skills  # noqa: E402
 import lifecycle  # noqa: E402
+import proof  # noqa: E402
 from jobfiles import first_line, header, section  # noqa: E402
 from lifecycle import REJECTABLE, TERMINAL, WAITING  # noqa: E402
 
@@ -1114,7 +1116,7 @@ def sync(job):
     job["cost_by_agent"] = {"claude": claude, "codex": codex}
     # One row per role, agent and model, in pipeline order, for the dashboard.
     order = ["intake", "spec-writer", "builder", "reviewer-code", "reviewer-security",
-             "reviewer-ux", "reviewer-ui", "approver"]
+             "reviewer-ux", "reviewer-ui", "prover", "approver"]
     rows = list(cost_rows.values())
     rows.sort(key=lambda r: (order.index(r["role"]) if r["role"] in order else len(order), r["agent"]))
     for r in rows:
@@ -1321,6 +1323,8 @@ def classify_checks(checks, head):
     pending_runs = set()
     for c in checks:
         name = c.get("name") or c.get("context") or "?"
+        if name == proof.CONTEXT:
+            continue
         state = (c.get("conclusion") or c.get("state") or c.get("status") or "").upper()
         if c.get("status") and c["status"].upper() != "COMPLETED":
             state = "PENDING"
@@ -1922,6 +1926,18 @@ def review_table(job):
     return "\n".join(rows)
 
 
+def update_pr_block(job, begin, end, content):
+    pr = str(job["pr"])
+    body = gh_json("pr", "view", pr, "--json", "body").get("body") or ""
+    block = f"{begin}\n{content}\n{end}"
+    before, _, rest = body.partition(begin)
+    if end in rest:
+        body = before + block + rest.split(end, 1)[1]
+    else:
+        body = f"{body.rstrip()}\n\n{block}\n"
+    gh("pr", "edit", pr, "--body", body)
+
+
 def update_pr_review(job):
     """Put the review table into the PR description, between its markers. The
     PR is where a human approves, so it shows who reviewed what. Never fails a
@@ -1929,13 +1945,7 @@ def update_pr_review(job):
     if not (GITHUB and job.get("pr")):
         return
     try:
-        body = gh_json("pr", "view", str(job["pr"]), "--json", "body").get("body") or ""
-        block = f"{REVIEW_BEGIN}\n{review_table(job)}\n{REVIEW_END}"
-        if REVIEW_BEGIN in body and REVIEW_END in body:
-            body = body.split(REVIEW_BEGIN)[0] + block + body.split(REVIEW_END, 1)[1]
-        else:
-            body = f"{body.rstrip()}\n\n{block}\n"
-        gh("pr", "edit", str(job["pr"]), "--body", body)
+        update_pr_block(job, REVIEW_BEGIN, REVIEW_END, review_table(job))
     except Exception as e:
         print(f"{job['id']}: couldn't update the PR's review table: {str(e).strip()[:200]}", file=sys.stderr)
 
@@ -2238,6 +2248,11 @@ def grant_conflict_round(job):
 def next_round(job):
     archive_build(job)
     archive_decision(job)
+    cleanup_proof_base(job)
+    if job["round"] and (folder := proof_path(job).parent).is_dir():
+        target = round_dir(job) / "proof"
+        if not target.exists():
+            folder.rename(target)
     if GITHUB and job.get("pr") and job["round"] and not (round_dir(job) / "ci.md").exists():
         head = job.get("review_head") if job["stage"] in {"review", "approve", "merging"} else None
         head = head or git(job, "rev-parse", "HEAD", check=False).stdout.strip()
@@ -2348,6 +2363,128 @@ def newer_report(path, baseline):
         return False
 
 
+def proof_path(job):
+    return job_dir(job["id"]) / "proof" / "proof.md"
+
+
+def proof_requirement(job):
+    """Return (kind, skip reason) for the branch that passed review."""
+    if CONFIG.get("proof", "auto") == "off":
+        return None, "proof is off"
+    if job.get("approve_carried") == job["round"]:
+        return None, "approval carried from an earlier round"
+    kind = proof.kind(job_dir(job["id"]) / "spec.md")
+    if not kind:
+        return None, "spec has no Main claim with a proof kind"
+    if kind == "none":
+        return None, "Main claim has Kind: none"
+    if patterns := CONFIG.get("proof_skip"):
+        paths = changed_files(job["worktree"], jref(job))
+        if paths and all(any(fnmatch.fnmatch(path, p) for p in patterns) for path in paths):
+            return None, "all changed files match proof_skip"
+    return kind, None
+
+
+def proof_record(job):
+    _, skipped = proof_requirement(job)
+    head = job.get("review_head")
+    return ({"state": "skipped", "head": head, "why": skipped} if skipped
+            else proof.result(proof_path(job), head))
+
+
+def proof_base_worktree(job):
+    return Path(f'{job["worktree"]}-base')
+
+
+def cleanup_proof_base(job):
+    where = proof_base_worktree(job)
+    if where.exists():
+        remove_worktree(where, check=False, teardown=proof_path(job).with_name("base-teardown.log"))
+
+
+def prepare_proof_base(job):
+    path = proof_path(job)
+    where = proof_base_worktree(job)
+    log = path.with_name("base-setup.log")
+    base = None
+    try:
+        base = git(job, "merge-base", jref(job), "HEAD").stdout.strip()
+        if not where.exists():
+            run(["git", "worktree", "add", "--detach", str(where), base])
+            setup_worktree(where, log)
+        else:
+            require(run(["git", "rev-parse", "HEAD"], cwd=where).stdout.strip() == base,
+                    f"existing proof base worktree is on a different commit: {where}")
+    except Refused as e:
+        with log.open("a") as out:
+            out.write(f"{e}\n")
+        return None, base
+    return where, base
+
+
+def proof_environment(job, base_where=None, base_head=None):
+    base_port = role_port(job, "reviewer-ui") if base_where else "none"
+    return (f"Port: {role_port(job, 'prover')}. Base worktree: {base_where or 'none'}. Base port: {base_port}. "
+            f"Proof folder: {proof_path(job).parent}/. Head: {job['review_head']}. Base commit: {base_head or 'none'}. "
+            f"Proof time limit: {CONFIG.get('proof_max_minutes', 15)} minutes.")
+
+
+def publish_proof(job, path, record):
+    state, head = record["state"], record["head"]
+    if not GITHUB:
+        TICKETS.comment(job["issue"], f"### Factory proof\n\n**{state}** — {record['why']}")
+        return
+    if not job.get("pr"):
+        return
+    captions = proof.evidence(path)
+    links = {}
+    if CONFIG.get("proof_evidence", "branch") == "branch":
+        try:
+            files = list(proof.uploadable(path.parent, captions))
+            if files:
+                url = job.get("pr_url") or gh_json("pr", "view", str(job["pr"]), "--json", "url")["url"]
+                commit, prefix = proof.EvidenceBranch(REPO).publish(job["id"], head, files)
+                links = proof.links(url.rsplit("/pull/", 1)[0], commit, prefix, files)
+        except (OSError, ValueError, Refused, RuntimeError, subprocess.SubprocessError) as e:
+            print(f"{job['id']}: couldn't publish proof evidence, posting text: {e}", file=sys.stderr)
+    marker = "<!-- factory:proof -->"
+    try:
+        update_pr_block(job, marker, "<!-- /factory:proof -->", proof.render(path, record, captions, links))
+    except (OSError, ValueError, Refused) as e:
+        print(f"{job['id']}: couldn't update the PR's Proof section: {e}", file=sys.stderr)
+    description = {"PROVEN": "proven", "BLOCKED": "blocked: not proven", "FAILED": "main claim failed"}[state]
+    try:
+        gh("api", f"repos/{{owner}}/{{repo}}/statuses/{head}", "-f", f"context={proof.CONTEXT}",
+           "-f", f"state={'failure' if state == 'FAILED' else 'success'}", "-f", f"description={description}")
+    except (OSError, Refused) as e:
+        print(f"{job['id']}: couldn't post the proof status: {e}", file=sys.stderr)
+
+
+def record_proof(job):
+    record = proof_record(job)
+    cleanup_proof_base(job)
+    if not record or record == job.get("proof"):
+        return
+    job["proof"] = record
+    if record["state"] != "skipped":
+        try:
+            publish_proof(job, proof_path(job), record)
+        except (OSError, ValueError, Refused) as e:
+            print(f"{job['id']}: couldn't post proof: {e}", file=sys.stderr)
+
+
+def cmd_evidence_prune(value):
+    require(GITHUB, "factory evidence is only published for GitHub jobs")
+    require(re.fullmatch(r"[1-9][0-9]*", value) is not None, "evidence-prune needs a positive number of days")
+    try:
+        removed = proof.EvidenceBranch(REPO).prune(int(value))
+    except subprocess.CalledProcessError as e:
+        raise Refused((e.stderr or e.stdout).strip()) from e
+    except (OSError, ValueError, OverflowError, subprocess.SubprocessError) as e:
+        raise Refused(str(e)) from e
+    print(f"factory-evidence: pruned {removed} job(s)")
+
+
 def observe_transition(job, target=None, *, reading=None, review_ci=None):
     """Read live facts without applying any ticket, worktree or job changes."""
     stage, d = job["stage"], job_dir(job["id"])
@@ -2450,6 +2587,16 @@ def observe_transition(job, target=None, *, reading=None, review_ci=None):
         disputes = tuple(stuck_disputes(job)) if "CHANGES" in verdicts.values() and not dirty else ()
         return facts(reviews=verdicts, dirty=dirty, head=head, disputes=disputes, review_ci=review_ci)
     if stage == "approve":
+        record = proof_record(job)
+        if record is None:
+            return facts(proof=jobfiles.PENDING)
+        if record["state"] != "skipped" and (job.get("workers") or {}).get("prover"):
+            state, _ = step_report(job, "prover", proof_path(job), entered(job))
+            if state == "running":
+                return facts(problem="the prover is still running")
+        if record["state"] == "FAILED":
+            return facts(proof="FAILED", dirty=bool(git(job, "status", "--porcelain").stdout.strip()),
+                         head=git(job, "rev-parse", "HEAD").stdout.strip())
         decision = d / "decision.md"
         fresh = decision.is_file() and decision.stat().st_mtime > entered(job)
         carried = job.get("approve_carried") == job["round"]
@@ -2464,8 +2611,8 @@ def observe_transition(job, target=None, *, reading=None, review_ci=None):
                 if conflict := base_preflight(job):
                     return conflict
             fixes = section(decision, "Critical findings") if line == "REBUILD" else None
-            return facts(report=line, dirty=dirty, head=head, critical_findings=fixes)
-        return facts(report=line)
+            return facts(report=line, dirty=dirty, head=head, critical_findings=fixes, proof=record["state"])
+        return facts(report=line, proof=record["state"])
     if stage == "merging":
         line = first_line(d / "decision.md")
         approval = newer_report(d / "approval.md", d / "decision.md")
@@ -2766,6 +2913,9 @@ def open_approval(job):
         refresh_deviation_answers(job, snapshot=True)
     job.pop("approve_carried", None)
     carry_approval(job)
+    _, skipped = proof_requirement(job)
+    if skipped:
+        job["proof"] = {"state": "skipped", "head": job.get("review_head"), "why": skipped}
 
 
 def record_review_verdicts(job, verdicts):
@@ -2826,7 +2976,7 @@ def apply_effects(job, decision):
         "escalate_build": escalate_build, "open_review": open_review, "escalate": escalate,
         "publish_round_report": publish_round_report, "record_round_ci": record_round_ci,
         "open_approval": open_approval, "escalate_disputes": escalate_disputes, "maybe_fall_back": maybe_fall_back,
-        "remember_reviewed": remember_reviewed, "update_pr_review": update_pr_review,
+        "remember_reviewed": remember_reviewed, "update_pr_review": update_pr_review, "record_proof": record_proof,
         "record_approval": record_approval, "resume_ticket": resume_ticket, "reset_after_feedback": reset_after_feedback,
         "record_merge_failure": record_merge_failure, "grant_conflict_round": grant_conflict_round,
         "request_human": request_human,
@@ -2876,6 +3026,7 @@ def request_human(job):
 
 
 def cleanup_transition(job):
+    cleanup_proof_base(job)
     if Path(job["worktree"]).exists():
         remove_worktree(job["worktree"], teardown=job_dir(job["id"]) / "worktree-teardown.log")
         run(["git", "branch", "-D", job["branch"]], check=False)
@@ -6207,6 +6358,8 @@ def role_entry(job, role):
         return CONFIG.get("stages_by_risk", {}).get(role, {}).get(risk) or CONFIG["stages"][role]
     if role == "structure":
         return {"agent": "claude", "model": "opus", "effort": "high"}
+    if role == "prover":
+        return {"agent": "claude", "model": "sonnet", "effort": "medium"}
     require(job["agents"], f"{job['id']} isn't routed yet")
     if role == "builder" or re.fullmatch(r"builder-s\d+", role):
         return job["agents"]["builder"]
@@ -6322,7 +6475,7 @@ def worker_place(job, role):
 def job_header(job, role):
     where, branch = worker_place(job, role)
     heavy_note = ""
-    if role.startswith(("builder", "reviewer-")):
+    if role == "prover" or role.startswith(("builder", "reviewer-")):
         invocation = shlex.quote(str(BIN / "heavy"))
         heavy_note = (f" For heavy commands use `FACTORY_JOB={shlex.quote(job['id'])} "
                       f"FACTORY_ROLE={shlex.quote(role)} {invocation} <command>`.")
@@ -6371,7 +6524,7 @@ def role_port(job, role):
     base = CONFIG["ports"]["base"] + CONFIG["ports"]["step"] * n
     if role.startswith("builder-s"):
         return slice_port(job, role.removeprefix("builder-s"))
-    return {"builder": base, "reviewer-ux": base + 1, "reviewer-ui": base + 2}.get(role)
+    return {"builder": base, "reviewer-ux": base + 1, "reviewer-ui": base + 2, "prover": base + 1}.get(role)
 
 
 # ---- Overlap wait ------------------------------------------------------------
@@ -6414,7 +6567,7 @@ def repo_path(token, path_kind, *, allow_top_level_dir=False):
 
 def spec_paths(job):
     """The repo paths this job's spec.md names: backticked tokens and bare words
-    that read as paths (see repo_path), excluding context, sources and out-of-scope paths."""
+    that read as paths (see repo_path), excluding context, sources, the main claim and out-of-scope paths."""
     f = job_dir(job["id"]) / "spec.md"
     if not f.exists():
         return []
@@ -6490,7 +6643,7 @@ def paths_in_spec(text, path_kind):
             heading = line[3:].rstrip()
             lines.append((0, False, False, ()))
             continue
-        if heading in {"Assumptions", "Context", "Sources"} or re.match(
+        if heading in {"Assumptions", "Context", "Sources", "Main claim"} or re.match(
                 r"^\s*(?:(?:[-*+]|\d+[.)])\s+)?\**Operator prerequisites\s*\**:\**", line, re.I):
             continue
         out_of_scope = heading == "Out of scope"
@@ -6818,14 +6971,33 @@ def start_worker(job, role, extra):
         lines.append(f"Number new findings from F{next_finding_number(job, lens)}.")
     if port and (role.startswith("builder") or role in {"reviewer-ux", "reviewer-ui"}):
         lines.append(f"Port: {port}.")
-    if role == "approver":
+    if role in {"prover", "approver"}:
         require(job["stage"] == "approve", f"{job['id']} is in {job['stage']}; see `job next {job['id']}`")
-        if job.get("approve_carried") == job["round"]:
-            die(f"the approval is carried in round {job['round']} (merge-only round, see decision.md); "
-                f"run `job merge {job['id']}`")
         require(not git(job, "status", "--porcelain").stdout.strip()
                 and git(job, "rev-parse", "HEAD").stdout.strip() == job.get("review_head"),
                 "the branch changed after review")
+    if role == "prover":
+        kind, skipped = proof_requirement(job)
+        require(kind, f"proof skipped: {skipped}")
+        path = proof_path(job)
+        _, worker = step_report(job, "prover", path, entered(job))
+        require(not worker and not proof.result(path, job.get("review_head")),
+                f"proof already started or reported; see `job next {job['id']}`")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        base_where, base_head = prepare_proof_base(job) if kind == "changed" else (None, None)
+        lines.append(proof_environment(job, base_where, base_head))
+    if role == "approver":
+        if job.get("approve_carried") == job["round"]:
+            die(f"the approval is carried in round {job['round']} (merge-only round, see decision.md); "
+                f"run `job merge {job['id']}`")
+        record = proof_record(job)
+        require(record, f"the reviewed head needs a proof report; see `job next {job['id']}`")
+        require(record["state"] != "FAILED", f"proof failed; see `job next {job['id']}`")
+        if record["state"] != "skipped":
+            state, _ = step_report(job, "prover", proof_path(job), entered(job))
+            require(state != "running", "the prover is still running")
+        record_proof(job)
+        save(job)
         if conflict := base_preflight(job):
             return finish_merge_failure(job, conflict)
         refresh_deviation_answers(job)
@@ -6924,6 +7096,12 @@ def cmd_send(job, role, text):
     if role == "approver":
         refresh_deviation_answers(job)
         archive_decision(job)
+    if role == "prover":
+        require(job["stage"] == "approve" and proof_requirement(job)[0],
+                "this job does not need a prover")
+        base = proof_base_worktree(job)
+        head = run(["git", "rev-parse", "HEAD"], cwd=base, check=False).stdout.strip() if base.is_dir() else None
+        text = f"{proof_environment(job, base if head else None, head)} {text}"
     context = builder_ci_context(job, role)
     if context is None:
         return
@@ -7066,6 +7244,9 @@ def build_message(job):
         msg = f"Finish the slice leftovers in round-{n}/slice-leftovers.md and record slice evidence in build.md."
     elif (rd / "merge-back.md").exists():
         msg = f"Read round-{n}/merge-back.md and base-sync.md, fix it, and update build.md."
+    elif first_line(round_dir(job, n - 1) / "proof" / "proof.md") == "PROOF: FAILED":
+        msg = (f"Fix the failure in round-{n - 1}/proof/proof.md under `## Failure`, "
+               "push, and update build.md.")
     elif before.get("stage") == "approve" and first_line(d / "decision.md") == "REBUILD":
         msg = "Fix the approver's critical findings in decision.md, push, and record the fix in build.md."
     elif feedback and before and feedback[-1].stat().st_mtime >= entry_time(before):
@@ -7217,6 +7398,21 @@ def next_review(job, since):
 
 
 def next_approve(job, since):
+    if proof_requirement(job)[0]:
+        path = proof_path(job)
+        record = proof.result(path, job.get("review_head"))
+        state, worker = step_report(job, "prover", path, since)
+        if state == "running":
+            return [("wait", waiting("prover", worker))]
+        if not record:
+            if not worker:
+                return [("start", f"{JOB} start {job['id']} prover")]
+            if state == "silent":
+                return [nudge(job, "prover", "proof/proof.md")]
+            return [("send", f"{JOB} send {job['id']} prover " + shlex.quote(
+                f"Write a valid PROOF verdict and Head: {job['review_head']} in proof/proof.md and report again."))]
+        if record["state"] == "FAILED":
+            return [decision_step(job, transition_decision(job), "prover")]
     f = job_dir(job["id"]) / "decision.md"
     carried = job.get("approve_carried") == job["round"] and first_line(f) == "APPROVE"
     step = None if carried else worker_step(job, "approver", f, since)
@@ -7344,7 +7540,7 @@ def stall_step(job, now_s):
             return None
         touched = max(touched, entry_time({"at": command.get("ended") or command["started"]}))
     files = {"intake": [d / "intake.md"], "spec": [d / "spec.md"], "build": [d / "build.md"],
-             "gate": [rd / "checks.md"], "approve": [d / "decision.md"],
+             "gate": [rd / "checks.md"], "approve": [d / "decision.md", proof_path(job)],
              "review": list(rd.glob("review-*.md")), "merging": [rd / "merge-checks.md"]}
     has_report = False
     for path in files[stage]:
@@ -7533,6 +7729,8 @@ def main(argv):
             cmd_merge(resolve(args[0]))
         elif cmd == "ci-rerun" and len(args) == 1:
             cmd_ci_rerun(resolve(args[0]))
+        elif cmd == "evidence-prune" and len(args) == 1:
+            cmd_evidence_prune(args[0])
         elif cmd == "bisect" and len(args) <= 1:
             cmd_bisect(args[0] if args else BASE)
         elif cmd == "main-ci" and len(args) == 1:

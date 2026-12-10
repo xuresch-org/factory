@@ -52,6 +52,7 @@ class Facts:
     merge_outcome: str | None = None
     merge_reason: str | None = None
     critical_findings: str | None = None
+    proof: str | None = None
 
 
 @dataclass(frozen=True)
@@ -246,21 +247,32 @@ def _progression(job, facts, target, max_rounds):
     if stage == "approve":
         if facts.merge_outcome == "conflict":
             return _merge_failure(job, facts)
+        if facts.proof == PENDING:
+            return Decision("refuse", "the reviewed head needs a proof report; see `job next`")
+        if facts.proof == "FAILED":
+            if facts.dirty or facts.head != job.get("review_head"):
+                return Decision("refuse", "the branch changed after review; the prover only writes under proof/")
+            proof = Effect("record_proof")
+            reason = "The main claim failed in proof/proof.md. See the Failure section."
+            if rounds_left(job):
+                return _transition("build", reason, proof, Effect("remember_reviewed"), Effect("next_round"))
+            return _transition("needs-human", reason, proof, Effect("escalate", (reason,)))
         if report not in {"APPROVE", "ESCALATE", "REBUILD"}:
             return Decision("send", "decision.md must start with APPROVE, ESCALATE or REBUILD. Fix it and report again.")
         if facts.dirty or facts.head != job.get("review_head"):
             return Decision("refuse", "the branch changed after review; the approver only writes decision.md")
+        proof = (Effect("record_proof"),)
         if report == "APPROVE":
-            return _transition("merging", "the approver approved", Effect("record_approval", ("approver",)))
+            return _transition("merging", "the approver approved", *proof, Effect("record_approval", ("approver",)))
         if report == "REBUILD":
             if not facts.critical_findings:
                 return Decision("send", "REBUILD needs a nonempty `## Critical findings` section in decision.md.")
             if rounds_left(job):
-                return _transition("build", "the approver found a critical defect", Effect("next_round"))
+                return _transition("build", "the approver found a critical defect", *proof, Effect("next_round"))
             reason = "The approver found a critical defect in the last allowed round."
-            return _transition("needs-human", reason,
+            return _transition("needs-human", reason, *proof,
                                Effect("escalate", (f"{reason}\n\n## Critical findings\n{facts.critical_findings}",)))
-        return _transition("needs-human", "the approver escalated")
+        return _transition("needs-human", "the approver escalated", *proof)
     if stage == "merging":
         reason = facts.merge_reason or "only `job merge` can apply a merge outcome"
         if facts.merge_outcome in {"conflict", "recoverable", "ci-fail", "escalate"}:

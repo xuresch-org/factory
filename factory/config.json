@@ -37,6 +37,11 @@
       "model": "opus",
       "effort": "high"
     },
+    "prover": {
+      "agent": "claude",
+      "model": "sonnet",
+      "effort": "medium"
+    },
     "approver": {
       "agent": "claude",
       "model": "opus",
@@ -325,6 +330,10 @@
   "worktree_teardown": "",
   "heavy_parallel": 1,
   "browser_parallel": 2,
+  "proof": "auto",
+  "proof_skip": [],
+  "proof_evidence": "branch",
+  "proof_max_minutes": 15,
   "heavy_max_minutes": 30,
   "lockfile_regenerate": {},
   "ci_at": "rounds",

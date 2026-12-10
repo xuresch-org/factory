@@ -18,7 +18,8 @@ What it does:
   A block with no matching slot is kept at the end of the file, and said so.
   Shared parts removed by the template are also removed here.
 - factory/config.json: keys the template added are added, also inside nested
-  objects (`labels.factory` into your `labels`); your values stay. Each update
+  objects (`labels.factory` into your `labels`, or the new `stages.prover` into
+  your `stages`); your values stay, including proof opt-outs. Each update
   records the fetched template's version.
 - Never touched: factory/checks.sh, factory/env.sh, factory/jobs/, and
   anything outside factory/ and .claude/skills/factory/.

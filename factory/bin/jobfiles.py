@@ -33,6 +33,7 @@ PENDING, INVALID = "pending", "invalid"
 DECLARATIONS = {
     "review": ("VERDICT", ("PASS", "CHANGES")),
     "checks": ("GATE", ("PASS", "FAIL")),
+    "proof": ("PROOF", ("PROVEN", "FAILED", "BLOCKED")),
 }
 ROUND_GATE_LOCK = ".gate-run.lock"
 
@@ -148,10 +149,12 @@ def section(path, heading):
 
 
 def kind_of(path):
-    """`review` or `checks` for a round artifact's file name, else None."""
+    """The declaration kind for an artifact's file name, else None."""
     name = Path(path).name
     if name in ("checks.md", "merge-checks.md"):
         return "checks"
+    if name == "proof.md":
+        return "proof"
     if name.startswith("review-") and name.endswith(".md"):
         return "review"
     return None
