@@ -371,7 +371,8 @@ stack caches per checkout is rebuilt per job unless it is shared here. See
   outside the job's diff; a bug an open issue already covers gets a comment
   there instead. Small findings inside the diff (review nits, an approver
   item citing a changed file or marked `[in-diff]`) go back to the builder
-  for one more round before the merge, and at the round limit they appear
+  for one nit round before the merge; at the round limit, or when the job
+  already had its one nit round, they appear
   under **Notes for later** on the merged ticket and in the feature PR body,
   with every other bullet. Jobs already underway when the update lands finish
   with the filing rules they started with. When a human approves an

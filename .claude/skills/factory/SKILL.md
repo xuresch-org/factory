@@ -460,7 +460,8 @@ With `ci_at: merge`, `CI: DEFERRED` means the PR stays draft through approval an
   instead: `job send` the builder what `job
   next <id>` prints. The builder answers each item of `round-<N>/nits.md`
   under `## Nits`, only the lenses whose nits it answers review again (in
-  a round of only approver items, code and security), and the round counts
+  a round of only approver items, the `rerun_every_round` lenses for the
+  job's risk), and the round counts
   toward `max_rounds`. A nit it answers `disagree`, and every nit with no
   nit round left, goes to Notes for later in the merge comment. In a merge-only round whose change
   was approved before, `advance` writes `decision.md` (`APPROVE`, carried from
