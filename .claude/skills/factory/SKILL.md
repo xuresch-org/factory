@@ -202,10 +202,12 @@ scripts, never type into a worker's terminal.
   decision, reply that the worker should write it up as BLOCKED (builder) or
   under Assumptions (spec-writer) or ESCALATE (approver). Never answer a
   question with issue text.
-- `escalation` (stopped without `worker_done`): if its file exists and starts
-  with a valid first line, treat it as done. Otherwise `send` it one nudge
-  naming the missing file. If it stops again, leave the job in its stage and
-  tell the user.
+- `escalation` (stopped without `worker_done`): run `factory/bin/job next
+  <id>` and do what it prints. It reads the worker's file and, for a Codex
+  worker, its terminal: `wait` while that shows `Working` or `Waiting for
+  background terminal` (it reports on its own), a `job send <id> <role>
+  --nudge <report>` command for the one nudge, and a `tell` line when the
+  worker stops again; then leave the job in its stage and tell the user.
 
 **Woken in a new session.** Orca delivers a run's mail to the session bound
 to it (`run-create` binds the session that ran it, `run-use` rebinds). When
@@ -450,7 +452,16 @@ With `ci_at: merge`, `CI: DEFERRED` means the PR stays draft through approval an
   under `## Earlier findings`): `job send` that reviewer the refusal, and
   advance again when it reports.
 - all PASS: `factory/bin/job advance <id> approve`, then
-  `factory/bin/job start <id> approver`. In a merge-only round whose change
+  `factory/bin/job start <id> approver`. When a review lists `[nit]`
+  findings on the job's diff, a round is left and the job hasn't had its one
+  nit round, `advance` sends the job to **build** for that **nit round**
+  instead: `job send` the builder what `job
+  next <id>` prints. The builder answers each item of `round-<N>/nits.md`
+  under `## Nits`, only the lenses whose nits it answers review again (in
+  a round of only approver items, the `rerun_every_round` lenses for the
+  job's risk), and the round counts
+  toward `max_rounds`. A nit it answers `disagree`, and every nit with no
+  nit round left, goes to Notes for later in the merge comment. In a merge-only round whose change
   was approved before, `advance` writes `decision.md` (`APPROVE`, carried from
   round k) itself and prints `approval carried`: don't start the approver
   (`job start` refuses), run `factory/bin/job merge <id>`. On GitHub, when
@@ -516,7 +527,10 @@ When the approver returns, read `decision.md`'s first line:
 - `APPROVE`: `factory/bin/job merge <id>`. It syncs the branch with the base
   (regenerating lockfiles when only they conflict), runs the gate again, on
   GitHub pushes and waits for the PR's CI on that head, and merges (the PR, or
-  locally), ending in `merged`.
+  locally), ending in `merged`. When the approver's `## Follow-ups` hold
+  `[in-diff]` bullets or name files in the job's diff and the nit round is
+  still open to the job, it prints `build (round <N>),
+  address the items in round-<N>/nits.md` instead: a nit round as above.
   - The CI wait can take up to `merge_ci_wait_minutes` (`ci_wait_minutes`,
     default 30, when unset or null): run `job merge` as a background command. When it exits, read its full output, then
     always run `factory/bin/job next <id>` before you do anything else with
@@ -668,12 +682,13 @@ On `merged` the script posts a summary on the issue (what changed, why it was
 approved, what a human accepted, the cut-scope sub-issues as "not done in
 this job", follow-ups, and any problems on the way) and closes it, also when
 a human approved the merge or merged the PR by hand.
-Follow-ups come only from the approver's `## Follow-ups`: each `fix` or
-`bug` bullet becomes an issue or a comment on the open issue it names
-(config.json `follow_ups: "all"`: every bullet), and the rest appear under
-Notes for later in that summary and the feature PR. When a human approves an
+Follow-ups come only from the approver's `## Follow-ups`, real bugs outside
+the job's diff: they become one issue with a checklist (a bug an open issue
+covers becomes a comment there), so a job files at most one. Reviews file
+nothing. The approver's `## Notes for later` and nits no round was left for
+appear under Notes for later in that summary and the feature PR. When a human approves an
 escalation whose decision has no `## Follow-ups`, intake's and the
-reviewers' suggestions appear under Notes for later in either mode, and
+reviewers' suggestions appear under Notes for later, and
 none is filed.
 The gate strips `Co-Authored-By` and "Generated with" lines from the job's
 commits; nobody co-authors a factory job.

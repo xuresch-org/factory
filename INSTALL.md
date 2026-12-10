@@ -364,15 +364,20 @@ stack caches per checkout is rebuilt per job unless it is shared here. See
 - `builder.ui_fixes_before_fallback` (default 2): how many rounds the default
   builder gets to carry out the UX/UI reviewers' findings before the fallback
   builder takes over. The last round a job has always goes to the fallback.
-- `follow_ups` (default `"bugs"`): file verified `fix` and `bug` bullets from the
-  approver's final `## Follow-ups` as issues. Other verified bullets go under
-  **Notes for later** on the merged ticket and in the feature PR body.
-  `"all"` files every verified bullet from that same section. New jobs
-  record the setting at creation. Jobs already underway when the update
-  lands finish with the filing rules they started with.
-  When a human approves an escalation whose decision has no
-  `## Follow-ups` section, intake and review suggestions appear under
-  **Notes for later**.
+- Follow-ups have no setting any more; a `follow_ups` key left in an older
+  `config.json` does nothing for new jobs. A job files at most one issue,
+  `Follow-up bugs for <job title>`, with one checklist item per verified
+  `fix` or `bug` bullet from the approver's `## Follow-ups` that lies
+  outside the job's diff; a bug an open issue already covers gets a comment
+  there instead. Small findings inside the diff (review nits, an approver
+  item citing a changed file or marked `[in-diff]`) go back to the builder
+  for one nit round before the merge; at the round limit, or when the job
+  already had its one nit round, they appear
+  under **Notes for later** on the merged ticket and in the feature PR body,
+  with every other bullet. Jobs already underway when the update lands finish
+  with the filing rules they started with. When a human approves an
+  escalation whose decision has no `## Follow-ups` section, intake and
+  review suggestions appear under **Notes for later**.
 - When intake accepts a smaller scope, each bullet under
   `## Left out of scope` becomes a `needs-triage` issue with its reason and
   open question. GitHub links it as a sub-issue. If the link fails or the

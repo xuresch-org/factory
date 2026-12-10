@@ -24,7 +24,7 @@ REBUILD sends the job back to the builder for another round. Use it for a
 **critical** defect you confirmed: a security hole, data loss, a regression
 this branch caused against its base, or a broken main flow, even outside the
 spec's scope. A hole the base already has and this change neither touches
-nor exposes is a `fix` follow-up instead. With no round left the factory
+nor exposes is a follow-up instead. With no round left the factory
 escalates the finding itself. When an earlier round's `decision.md` asked
 for a REBUILD, approve only once each of its critical findings is fixed.
 
@@ -204,30 +204,33 @@ reproduction>: <impact>; <the outcome the fix must reach>`. They stay out
 of `## Follow-ups`.
 
 ## Follow-ups
-Optional. The only list the factory acts on: intake's and the reviewers'
-`## Follow-ups` are leads for it. Check each lead, and each item of your
+Optional. Real bugs outside this job's diff, and small problems inside it
+marked `[in-diff]`: the one list the factory acts on, and reviewers file
+nothing themselves. Intake's and the reviewers'
+`## Follow-ups` are leads for it. Check each lead, and each bug of your
 own, on the final reviewed commit: read the code at file:line or run a
 targeted reproduction. Drop duplicates, items already fixed, speculative
 ones (no current caller reaches the failure) and anything you can't
-confirm. One bullet per kept item: `- type(scope): title: evidence`, the
-evidence being the file:line, or the reproduction and what it showed.
-After the type prefix, the last colon and space ends the title, so a title
-may hold a colon of its own. `fix` marks a confirmed bug; the factory also
-reads `bug`, in any case or Markdown formatting and with a space before the
-scope. Other work takes its own type (feat, refactor, docs, test, chore). When an open
-issue already covers a bug, name that one `#N` and say what its comment
-should add. When the job merges, the factory files each `fix` or `bug` bullet once,
-as a ticket under the parent issue or a comment on `#N`, and lists the
-other bullets under **Notes for later** on the issue and in the feature PR
-(config.json `follow_ups: "all"` files every bullet). A bullet without
-evidence is filed or listed the same way, so give the evidence on each.
-When a human approves an ESCALATE whose decision has no `## Follow-ups`,
-the factory lists intake's and the reviewers' suggestions under **Notes for
-later** and files none of them.
+confirm. A critical problem in the diff is a REBUILD. A non-critical one is
+a bullet starting `- [in-diff] `, with its file:line: the factory sends it,
+and any bullet citing a changed file, back to the builder for the job's one
+nit round before the merge, or to Notes for later when that round is spent.
+One bullet per kept bug outside the diff: `- fix(scope): title: evidence`, the evidence being
+the file:line, or the reproduction and what it showed. After the type
+prefix, the last colon and space ends the title, so a title may hold a
+colon of its own. When an open issue already covers a bug, name that one
+`#N` and say what its comment should add. When the job merges, the factory
+files all bullets together as one issue with a checklist, and comments on
+each `#N` instead of repeating it. A bullet without evidence is filed the
+same way, so give the evidence on each. When a human approves an ESCALATE
+whose decision has no `## Follow-ups`, the factory lists intake's and the
+reviewers' suggestions under **Notes for later** and files none of them.
 
 ## Notes for later
-Optional. One bullet per nit or note a later ticket may pick up, with
-file:line. Anything that blocks the merge goes in the sections above.
+Optional. Everything else a later ticket may pick up: other work (feat,
+refactor, docs, test, chore) and notes, one bullet each with file:line. The
+factory lists them under **Notes for later** in the merge comment and the
+feature PR. Anything that blocks the merge goes in the sections above.
 ```
 
 <!-- include: summary-guidance -->

@@ -41,7 +41,16 @@ if [[ "$1 $2" == "orchestration worker-start" && " $* " == *" structure r"* && -
   echo 'structure worker unavailable' >&2; exit 1
 fi
 if [[ "$1 $2" == "orchestration worker-show" ]]; then  # FAKE_WORKER=running|settled (default)
-  echo "{\"ok\":true,\"result\":{\"stage\":\"${FAKE_WORKER:-settled}\"}}"; exit 0
+  echo "{\"ok\":true,\"result\":{\"stage\":\"${FAKE_WORKER:-settled}\"${FAKE_WORKER_DETAILS:-}}}"; exit 0
+fi
+if [[ "$1 $2" == "orchestration worker-read" ]]; then
+  if [[ ${FAKE_TERMINAL_STATUS:-} == unsupported ]]; then
+    echo 'unknown flag: --source' >&2
+    exit 1
+  fi
+  printf '{"ok":true,"result":{"terminal":{"status":"%s","tail":%s}}}\n' \
+    "${FAKE_TERMINAL_STATUS:-running}" "${FAKE_WORKER_TAIL:-[\"› Ask Codex to do anything\"]}"
+  exit 0
 fi
 if [[ "$1 $2" == "orchestration send" ]]; then  # FAKE_SEND_NEW=1: the worker was gone, Orca starts a follow-up
   to="${*#*--to dispatch:}"; to="${to%% *}"
@@ -57,7 +66,7 @@ EOF
   chmod +x "$dir/bin/orca"
   export ORCA_CLI_COMMAND="$dir/bin/orca" CALLS="$dir/bin/calls.log" SPECS="$dir/bin/specs.log"
   # No orchestrator session unless a test plays one (as A, B ... with a live CLAUDE_PID).
-  unset CLAUDE_CODE_SESSION_ID CLAUDECODE CLAUDE_PID ORCA_TERMINAL_HANDLE FAKE_WORKER
+  unset CLAUDE_CODE_SESSION_ID CLAUDECODE CLAUDE_PID ORCA_TERMINAL_HANDLE FAKE_WORKER FAKE_WORKER_TAIL FAKE_WORKER_DETAILS FAKE_TERMINAL_STATUS
   cd "$dir/repo" || exit 1
   git init -q -b master && git config user.email t@t && git config user.name t
   mkdir -p factory && cp -r "$FIXTURE_SOURCE/bin" "$FIXTURE_SOURCE/agents" "$FIXTURE_SOURCE/config.json" factory/
@@ -387,6 +396,10 @@ elif cmd == ["run", "rerun"]:  # the rerun's results replace the PR's checks (an
     if load("commit-rerun.json") is not None:
         save("commit-checks.json", {**(load("commit-checks.json") or {}), **load("commit-rerun.json")})
 elif cmd == ["pr", "ready"]:
+    fail = load("ready-fail.json")
+    if fail and fail["count"] > 0:
+        fail["count"] -= 1; save("ready-fail.json", fail)
+        sys.exit(fail["stderr"])
     pr["isDraft"] = "--undo" in args; save("pr.json", pr)
 elif cmd == ["pr", "edit"]:  # --body and/or --title
     pr.update({k: opt(f"--{k}") for k in ("body", "title") if f"--{k}" in args}); save("pr.json", pr)
@@ -1025,9 +1038,9 @@ t_final_decision_follow_ups() {
   local mode id jd comment
   for mode in bugs all; do
     new_gh_repo "decision-followups-$mode"
-    if [[ $mode == all ]]; then set_config follow_ups '"all"'; fi
     gh_issue 1 Parent; gh_issue 8 Existing
     id=$(gh_to_merging 1) || return 1
+    job_set "$id" "d['follow_up_mode'] = '$mode'"
     jd="factory/jobs/$id"
     add_follow_up "$id"
     printf '\n## Follow-ups\n- fix(web): Review suggestion: review evidence\n' >> "$jd/round-1/review-code.md"
@@ -1068,6 +1081,7 @@ t_follow_up_prefixes_and_missing_evidence() {
   new_gh_repo followup-prefixes; gh_issue 1 Parent
   local id decision notes
   id=$(gh_to_merging 1) || return 1
+  job_set "$id" "d['follow_up_mode'] = 'bugs'"
   decision="factory/jobs/$id/decision.md"
   cat >> "$decision" <<'MD'
 
@@ -1116,14 +1130,6 @@ t_human_approval_preserves_suggestions_as_notes() {
   check "suggestions are included as notes on the parent" "$(cat "$GH_LOG")" \
     $'**Notes for later**\n\n- Do the other half: it was too big.\n- fix(web): Restore state: reproduced at y.txt:1.' &&
   check "the feature PR has the fallback notes" "$(jobpy "print(j.feature_pr_body('master'))")" 'fix(web): Restore state: reproduced at y.txt:1.'
-}
-
-t_invalid_follow_up_mode_refuses_job_creation() {
-  new_repo invalid-followups; ticket 01 One; commit_all
-  set_config follow_ups '"everything"'
-  if J create f/01 > "$TMP_ROOT/invalid-followups-output" 2>&1; then return 1; fi
-  check "invalid filing mode is reported" "$(cat "$TMP_ROOT/invalid-followups-output")" 'follow_ups must be "bugs" or "all"' &&
-  [[ ! -d factory/jobs ]]
 }
 
 t_legacy_intake_follow_ups_filed_once() {
@@ -2473,7 +2479,7 @@ t_next_through_the_stages() {
   check "intake: start" "$(J next "$id")" "$id: start: $J_ start $id intake" || return 1
   J start "$id" intake >/dev/null
   check "intake: wait" "$(FAKE_WORKER=running J next "$id")" "$id: wait: intake running (started" &&
-  check "settled without a file: nudge" "$(J next "$id")" "$id: send: $J_ send $id intake 'You stopped without writing intake.md" || return 1
+  check "settled without a file: nudge" "$(J next "$id")" "$id: send: $J_ send $id intake --nudge intake.md" || return 1
   intake "$id" low none
   check "intake: route" "$(J next "$id")" "run: factory/bin/route $id" || return 1
   factory/bin/route "$id" >/dev/null
@@ -3507,6 +3513,81 @@ EOF
   check "the next send goes to the follow-up" "$(J send "$id" builder again >/dev/null; grep 'orchestration send' "$CALLS" | tail -1)" "--to dispatch:$d2"
 }
 
+t_codex_background_terminal_keeps_the_worker_running() {
+  new_repo codex-background; ticket 01 One; commit_all
+  local id tail
+  id=$(to_build 01 low none) && J start "$id" builder >/dev/null || return 1
+  export FAKE_WORKER_DETAILS=',"liveness":"live","stopReason":"finished"'
+  local background='["• Waiting for background terminal (6m 28s)","› Ask Codex to do anything"]'
+  for tail in "$background" '["• Working (2m • esc to interrupt)","› Ask Codex to do anything"]'; do
+    check "a finished turn can have active tools" "$(FAKE_WORKER_TAIL="$tail" J next "$id")" "$id: wait: builder running" || return 1
+  done
+  check "terminal lookup uses the dispatch" "$(grep 'worker-read' "$CALLS" | tail -1)" \
+    "--dispatch $(J dispatch "$id" builder) --source terminal" || return 1
+  jobpy '
+from unittest.mock import patch
+from subprocess import TimeoutExpired
+shown = j.orca_worker_result("worker-show", "test-dispatch")
+with patch.object(j.subprocess, "run", side_effect=[
+    j.subprocess.CompletedProcess([], 0, stdout=j.json.dumps({"ok": True, "result": shown})),
+    TimeoutExpired("worker-read", 5),
+]):
+    assert j.dispatch_state("test-dispatch", codex=True) == "settled"
+' || return 1
+  local nudge="send: factory/bin/job send $id builder --nudge build.md"
+  check "an idle prompt with a lingering server is idle" \
+    "$(FAKE_WORKER_TAIL='["2m elapsed · 1 background terminal running · /ps to view","› Ask Codex to do anything"]' J next "$id")" "$nudge" &&
+  check "unrecognized output falls back to the stopped dispatch" "$(FAKE_WORKER_TAIL='[]' J next "$id")" "$nudge" &&
+  check "an older Orca falls back to the stopped dispatch" "$(FAKE_TERMINAL_STATUS=unsupported J next "$id")" "$nudge" &&
+  check "an idle worker can be nudged" "$(J next "$id")" "$nudge" &&
+  check "an exited terminal's captured output cannot keep the worker running" \
+    "$(FAKE_TERMINAL_STATUS=exited FAKE_WORKER_TAIL="$background" J next "$id")" "send: factory/bin/job send $id builder --nudge build.md" &&
+  check "recheck the terminal before sending" "$(FAKE_WORKER_TAIL="$background" J send "$id" builder --nudge build.md)" \
+    "wait: builder running" || return 1
+  if grep -q '^orchestration send' "$CALLS"; then return 1; fi
+  FAKE_TERMINAL_STATUS=unsupported FAKE_SEND_NEW=1 J send "$id" builder --nudge build.md >/dev/null &&
+  check "a second stop is reported even when the terminal is unreadable" "$(FAKE_TERMINAL_STATUS=unsupported J next "$id")" \
+    "tell: builder stopped again without writing build.md" &&
+  check "the nudge reached Orca" "$(grep '^orchestration send' "$CALLS")" "You stopped without writing build.md" &&
+  J send "$id" builder --nudge build.md >/dev/null &&
+  [[ $(grep -c '^orchestration send' "$CALLS") == 1 ]] || return 1
+  build_commit "$id" y.txt built && ready "$id" || return 1
+  : > "$CALLS"
+  check "a fresh report advances even with a background terminal" "$(FAKE_WORKER_TAIL="$background" J next "$id")" \
+    "advance: factory/bin/job advance $id gate" &&
+  ! grep -q '^orchestration worker-read' "$CALLS"
+}
+
+t_stall_watchdog_checks_codex_background_wait() {
+  new_repo stalled-codex; ticket 01 One; commit_all
+  local id; id=$(to_build 01 low none) && J start "$id" builder >/dev/null || return 1
+  export FAKE_WORKER_TAIL='["• Waiting for background terminal (10m 13s)","› Ask Codex to do anything"]'
+  jobpy "
+import time
+job = j.load('$id')
+future = time.time() + 3600
+assert j.stall_step(job, future) is None
+j.os.environ['FAKE_WORKER_TAIL'] = '[\"› Ask Codex to do anything\"]'
+assert j.stall_step(job, future) == 'build has no running step'
+"
+}
+
+t_worker_step_nudge_keeps_nested_report_path() {
+  new_repo nested-nudge; ticket 01 One; commit_all
+  local id; id=$(to_build 01 low none) && J start "$id" builder >/dev/null || return 1
+  jobpy "
+job = j.load('$id')
+report = j.job_dir('$id') / 'reports' / 'slice-1.md'
+assert j.worker_step(job, 'builder', report, j.entered(job)) == (
+    'send', 'factory/bin/job send $id builder --nudge reports/slice-1.md')
+report.parent.mkdir()
+report.write_text('STATUS: READY\\n')
+" &&
+  check "recheck sees the report at its nested path" "$(J send "$id" builder --nudge reports/slice-1.md)" \
+    'check: see `factory/bin/job next '"$id"'`' &&
+  ! grep -q '^orchestration send' "$CALLS"
+}
+
 t_read_only_commands_skip_a_merge() {
   new_repo busy; ticket 01 One; commit_all
   local id; id=$(to_build 01 low none)
@@ -3523,6 +3604,8 @@ EOF
   q=$(J queue); local t2=$(date +%s)
   s=$(J summary); local t3=$(date +%s)
   err=$(timeout 4 factory/bin/job advance "$id" gate 2>&1 >/dev/null)
+  printf '{"command":"merge","pid":2147483647,"since":1}\n' > "factory/jobs/$id/.lock"
+  local stale; stale=$(J next "$id")
   kill "$holder"; wait "$holder" 2>/dev/null
   check "next reports the merge" "$out" "$id: wait: merge in progress since " &&
   check "with the holder's pid" "$out" "(pid $holder)" &&
@@ -3531,9 +3614,54 @@ EOF
   check "queue returns promptly" "[$(( t2 - t1 < 5 ))]" "[1]" &&
   check "summary notes it" "$s" "$id: merge in progress since " &&
   check "summary returns promptly" "[$(( t3 - t2 < 5 ))]" "[1]" &&
+  check "dead pid is ignored" "$stale" "$id: wait: lock held by another job command" &&
   check "a mutating command says why it waits" "$err" "job: $id: merge in progress since " &&
   check "job.json untouched by the readers" "$(field "$id" "d['stage']")" "build" &&
   check "once free, next works again" "$(J next "$id")" "$id: start: factory/bin/job start $id builder"
+}
+
+t_approvals_and_create_do_not_wait_on_peer_locks() {
+  new_repo approval-lock-order
+  ticket 01 First
+  ticket 02 Second '**Branch:** feature/second'
+  ticket 03 Third '**Branch:** feature/third'
+  ticket 04 New
+  set_config heavy_parallel 2
+  set_config concurrency 4
+  export APPROVAL_TEST_DIR="$TMP_ROOT/approval-lock-order"
+  cat >> factory/checks.sh <<'SH'
+if [[ $FACTORY_GATE == merge ]]; then
+  echo entered > "$APPROVAL_TEST_DIR/entered-${PWD##*/}"
+  while [[ ! -e "$APPROVAL_TEST_DIR/release-${PWD##*/}" ]]; do sleep .05; done
+fi
+SH
+  commit_all || return 1
+  local second third p2 p3 out
+  J create f/01 >/dev/null && second=$(to_build 02 low none) && third=$(to_build 03 low none) || return 1
+  local id
+  for id in "$second" "$third"; do
+    build_commit "$id" y.txt "$id" && to_review "$id" || return 1
+    review "$id" 1 code PASS
+    J advance "$id" approve >/dev/null || return 1
+    printf 'ESCALATE\n\n## Why\nHuman decision needed.\n' > "factory/jobs/$id/decision.md"
+    J advance "$id" needs-human >/dev/null || return 1
+  done
+  timeout 20 factory/bin/job approve "$second" > "$APPROVAL_TEST_DIR/second.log" 2>&1 & p2=$!
+  timeout 20 factory/bin/job approve "$third" > "$APPROVAL_TEST_DIR/third.log" 2>&1 & p3=$!
+  trap "touch \"$APPROVAL_TEST_DIR/release-$second\" \"$APPROVAL_TEST_DIR/release-$third\"; wait $p2 $p3" EXIT
+  await_event "$APPROVAL_TEST_DIR/entered-$second" entered && await_event "$APPROVAL_TEST_DIR/entered-$third" entered || return 1
+  timeout 8 factory/bin/job create f/04 > "$APPROVAL_TEST_DIR/create.log" 2>&1 &
+  local create=$!
+  # Create must complete while both approve commands still own their locks.
+  wait "$create" || { cat "$APPROVAL_TEST_DIR/create.log"; return 1; }
+  check "lookup by issue skips busy peers" "$(timeout 3 factory/bin/job next f/04 2>&1)" "skipped $third" || return 1
+  touch "$APPROVAL_TEST_DIR/release-$second"
+  wait "$p2" || { cat "$APPROVAL_TEST_DIR/second.log"; return 1; }
+  check "the post-merge scan names the busy peer" "$(cat "$APPROVAL_TEST_DIR/second.log")" "skipped $third" || return 1
+  touch "$APPROVAL_TEST_DIR/release-$third"
+  wait "$p3" || { cat "$APPROVAL_TEST_DIR/third.log"; return 1; }
+  out=$(cat "$APPROVAL_TEST_DIR/create.log")
+  check "both approvals and create finished" "$(field "$second" "d['stage']") $(field "$third" "d['stage']") $out" "merged merged 004-04-new"
 }
 
 t_sync_skips_a_real_merge_lock() {
@@ -3741,7 +3869,7 @@ t_feedback_carries_only_passes_on_untouched_paths() {
   build_commit "$id" app/copy.ts before && to_review "$id" || return 1
   local lens
   for lens in code ux security; do review "$id" 1 "$lens" PASS; done
-  rv "$id" 1 ui PASS "" "F1 [nit] app/copy.ts:1 shorten it"
+  rv "$id" 1 ui PASS "" "None."
   J advance "$id" approve >/dev/null || return 1
   printf 'ESCALATE\n\n## Why\nHuman decision needed.\n' > "$d/decision.md"
   J advance "$id" needs-human >/dev/null &&
@@ -3789,6 +3917,23 @@ t_gh_merge_waits_for_ci() {
                check "pending: not merged" "[$(grep -c '^pr merge' "$GH_LOG")]" "[0]" ;;
     esac || return 1
   done
+}
+
+t_gh_transient_merge_errors_keep_approval() {
+  new_gh_repo transient-merge; gh_issue 1 One
+  local id out rc
+  id=$(gh_to_merging 1) || return 1
+  gh_pr_set 'pr["isDraft"] = True'
+  printf '{"count":1,"stderr":"GraphQL: Something went wrong"}\n' > "$GH/ready-fail.json"
+  printf '{"count":3,"stderr":"HTTP 503: Service Unavailable"}\n' > "$GH/merge-fail.json"
+  out=$(J merge "$id" 2>&1); rc=$?
+  check "the transient failure is reported" "[$rc] $out" '[1]' &&
+  check "marking ready was retried" "[$(grep -c '^pr ready' "$GH_LOG")]" '[2]' &&
+  check "merging was retried" "[$(grep -c '^pr merge' "$GH_LOG")]" '[3]' &&
+  check "approval survives exhausted retries" "$(head -1 "factory/jobs/$id/decision.md")" APPROVE &&
+  check "job stays in merging" "$(field "$id" "d['stage']")" merging &&
+  check "next offers a merge retry" "$(J next "$id")" "run: factory/bin/job merge $id" &&
+  check "the next invocation can finish" "$(J merge "$id")" "merged PR #7"
 }
 
 t_gh_ci_wait_frees_the_job() {
@@ -4814,7 +4959,7 @@ t_gh_factory_label() {
   (cd ".worktrees/$id" && git push -q -u origin "factory/$id" 2>/dev/null &&
    gh pr create --draft --base master --head "factory/$id" --title "feat: t" --body b >/dev/null)
   to_review "$id"; review "$id" 1 code PASS; J advance "$id" approve >/dev/null
-  printf 'APPROVE\n\n## Follow-ups\n- fix(web): Restore state: confirmed at y.txt:1.\n' > "factory/jobs/$id/decision.md"
+  printf 'APPROVE\n\n## Follow-ups\n- fix(web): Restore state: confirmed at x.txt:1.\n' > "factory/jobs/$id/decision.md"
   check "merged" "$(J merge "$id" 2>&1)" "merged PR #7" &&
   check "follow-up filed with the factory label" "$(grep 'issue create' "$GH_LOG")" "--label needs-triage --label factory" &&
   check "the factory never edits its label" "[$(grep 'issue edit' "$GH_LOG" | grep -c 'factory')]" "[0]"
@@ -5038,7 +5183,7 @@ t_update_adds_nested_config_key() {
   python3 - <<'PY'
 import json; p = "factory/config.json"; c = json.load(open(p))
 del c["labels"]["factory"]; c["labels"]["queue"] = "agent-go"
-del c["structure_review_every"]; del c["stages"]["structure"]; del c["follow_ups"]
+del c["structure_review_every"]; del c["stages"]["structure"]
 json.dump(c, open(p, "w"), indent=2)
 PY
   commit_all
@@ -5052,11 +5197,7 @@ PY
   check "added with the template's value" "$(python3 -c "import json; print(json.load(open('factory/config.json'))['labels'])")" "'factory': $want" &&
   check "own value kept" "$(python3 -c "import json; print(json.load(open('factory/config.json'))['labels']['queue'])")" "agent-go" &&
   check "structure cadence added" "[$(config_value "c['structure_review_every']")]" "[$cadence]" &&
-  check "structure route added" "$(config_value "c['stages']['structure'] == $route")" "True" &&
-  check "follow-up mode added" "$(config_value "c['follow_ups']")" "bugs" || return 1
-  set_config follow_ups '"all"'
-  factory/bin/update "$FACTORY_SRC/.." --force >/dev/null &&
-  check "update keeps the operator's follow-up mode" "$(config_value "c['follow_ups']")" "all"
+  check "structure route added" "$(config_value "c['stages']['structure'] == $route")" "True"
 }
 
 t_update_records_template_version() {
@@ -5277,6 +5418,153 @@ t_earlier_nit_is_not_owed() {
   J advance "$id" approve && [[ $(field "$id" "d['stage']") == approve ]]
 }
 
+t_in_diff_nit_returns_to_builder_and_reruns_only_its_lens() {
+  new_repo nit-round; ticket 01 One
+  set_config rerun_every_round '{"medium":["code","ux","ui"]}'
+  commit_all
+  local id d
+  id=$(to_build 01 medium ui) || return 1
+  d="factory/jobs/$id"
+  build_commit "$id" y.txt before && to_review "$id" || return 1
+  review "$id" 1 code PASS; review "$id" 1 ux PASS
+  rv "$id" 1 ui PASS "" 'F1 [nit] `y.txt:1` Shorten the label.'
+  check "approve starts a new round" "$(J advance "$id" approve)" "build (round 2)" &&
+  check "builder gets the item ID and text" "$(cat "$d/round-2/nits.md")" 'ui F1: `y.txt:1` Shorten the label.' &&
+  check "next points to the item list" "$(J next "$id")" 'round-2/nits.md' || return 1
+  built "$id" ""
+  check "gate requires an answer" "$(J advance "$id" gate 2>&1)" "build.md doesn't answer ui F1" || return 1
+  printf '\n## Nits\n- ui F1: fixed:\n' >> "$d/build.md"
+  check "gate requires a reason" "$(J advance "$id" gate 2>&1)" 'under `## Nits`' || return 1
+  build_commit "$id" y.txt after && built "$id" ""
+  printf '\n## Nits\n- ui F1: fixed: Shortened the label.\n' >> "$d/build.md"
+  regate "$id" &&
+  check "only the UI lens runs again" "$(field "$id" "sorted(d['skipped_reviews'])")" "['code', 'ux']" || return 1
+  review "$id" 2 ui PASS
+  J advance "$id" approve >/dev/null || return 1
+  printf 'APPROVE\n\n## Why\nWorks.\n' > "$d/decision.md"
+  J merge "$id" >/dev/null &&
+  check "no issue is filed for the nit" "$(rg --files .scratch/f/issues -g '*.md' | wc -l)" "1"
+}
+
+t_nits_outside_the_diff_or_round_limit_become_merge_notes() {
+  new_gh_repo nit-notes; gh_issue 1 Parent; set_config max_rounds 1
+  local id d
+  id=$(gh_to_approve 1) || return 1
+  d="factory/jobs/$id"
+  rv "$id" 1 code PASS "" $'F1 [nit] x.txt:1 Clean up the old label.\nF2 [nit] y.txt:1 Shorten the new label.'
+  check "stays in round one" "$(J advance "$id" approve)" "approve (round 1)" || return 1
+  printf 'APPROVE\n\n## Follow-ups\n- fix(ui): Restore the affordance: seen at `y.txt:1`.\n' > "$d/decision.md"
+  J merge "$id" >/dev/null &&
+  check "out-of-diff and exhausted items appear under notes" "$(cat "$GH_LOG")" \
+    $'**Notes for later**\n\n- fix(ui): Restore the affordance: seen at `y.txt:1`.\n\n- x.txt:1 Clean up the old label.\n- y.txt:1 Shorten the new label.' &&
+  check "no issue was filed" "[$(grep -c '^issue create' "$GH_LOG")]" "[0]"
+}
+
+t_nit_round_is_once_per_job_and_disagreement_becomes_a_note() {
+  new_gh_repo single-nit-round; gh_issue 1 Parent
+  local id d
+  id=$(gh_to_approve 1) || return 1
+  d="factory/jobs/$id"
+  rv "$id" 1 code PASS "" "F1 [nit] y.txt:1 Rename the label."
+  check "the first nit starts a round" "$(J advance "$id" approve)" "build (round 2)" || return 1
+  built "$id" ""
+  printf '\n## Nits\n- code F1: disagree: The label matches the spec.\n' >> "$d/build.md"
+  regate "$id" || return 1
+  rv "$id" 2 code PASS "" "F2 [nit] y.txt:1 Reword the tooltip."
+  check "a second review nit does not start round three" "$(J advance "$id" approve)" "approve (round 2)" || return 1
+  printf 'APPROVE\n\n## Follow-ups\n- [in-diff] Simplify the shortcut.\n' > "$d/decision.md"
+  check "an approver nit does not start round three either" "$(J merge "$id")" "merged PR #7" &&
+  check "disputed and later nits are in merge notes" "$(cat "$GH_LOG")" \
+    $'**Notes for later**\n\n- [in-diff] Simplify the shortcut.\n\n- y.txt:1 Rename the label.\n- y.txt:1 Reword the tooltip.' &&
+  check "the nit round is still recorded" "$(field "$id" "d['nit_round']['round']")" "2" &&
+  check "one ordinary round was still available" "$(field "$id" "d['round_limit']")" "3"
+}
+
+t_changes_round_carries_nits_and_preserves_unanswered_ones() {
+  new_gh_repo changes-with-nits; gh_issue 1 Parent
+  local id d notes
+  id=$(gh_to_approve 1) || return 1
+  d="factory/jobs/$id"
+  rv "$id" 1 code CHANGES "" $'F1 [should] y.txt:1 Keep the old control.\nF2 [nit] y.txt:1 Shorten the label.\nF3 [nit] y.txt:1 Reword the tooltip.\nF4 [nit] x.txt:1 Update the old docs.\nF5 [nit] y.txt:1 Rename the button.'
+  J advance "$id" build >/dev/null &&
+  check "the builder gets both in-diff nit IDs" "$(J next "$id")" "code F2, code F3" || return 1
+  built "$id" $'code F1 fixed: Kept the control.\ncode F2 fixed: Shortened the label.\ncode F5 disagree: The name matches the spec.'
+  regate "$id" || return 1
+  rv "$id" 2 code PASS "F1 resolved" "F6 [nit] y.txt:1 Rename the button."
+  check "the disputed nit cannot trigger a dedicated round" "$(J advance "$id" approve)" "approve (round 2)" || return 1
+  printf 'APPROVE\n\n## Why\nWorks.\n' > "$d/decision.md"
+  J merge "$id" >/dev/null || return 1
+  notes=$(cat "$GH_LOG")
+  check "out-of-diff, unanswered, and disputed nits are in the merge notes" "$notes" \
+    $'**Notes for later**\n\n- x.txt:1 Update the old docs.\n- y.txt:1 Reword the tooltip.\n- y.txt:1 Rename the button.' &&
+  [[ $notes != *'Shorten the label.'* ]]
+}
+
+t_approver_in_diff_follow_ups_return_to_builder() {
+  new_gh_repo approver-nits; gh_issue 1 Parent
+  set_config rerun_every_round '{"medium":["code","security"]}'
+  local id d
+  id=$(GH_TEST_RISK=medium GH_TEST_SURFACES=security gh_to_approve 1) || return 1
+  d="factory/jobs/$id"
+  review "$id" 1 security PASS
+  J advance "$id" approve >/dev/null || return 1
+  printf 'APPROVE\n\n## Follow-ups\n- fix(ui): Restore the affordance: seen at `y.txt:1`.\n- [in-diff] Keep the new shortcut consistent.\n' > "$d/decision.md"
+  check "merge command sends the items back" "$(J merge "$id")" "build (round 2)" &&
+  check "the file citation becomes a nit" "$(cat "$d/round-2/nits.md")" 'approver 1: fix(ui): Restore the affordance' &&
+  check "the behavior becomes a nit" "$(cat "$d/round-2/nits.md")" 'approver 2: [in-diff] Keep the new shortcut' || return 1
+  built "$id" ""
+  printf '\n## Nits\n- approver 1: disagree: There is a shortcut.\n- approver 2: fixed: Updated the shortcut.\n' >> "$d/build.md"
+  regate "$id" &&
+  check "required code and security lenses must both rerun" "$(field "$id" "d['reviews']")" "{'code': 'pending', 'security': 'pending'}" || return 1
+  review "$id" 2 code PASS; review "$id" 2 security PASS
+  J advance "$id" approve >/dev/null &&
+  check "approval must run again" "$(field "$id" "d.get('approve_carried')")" "None"
+}
+
+t_approver_bugs_share_one_issue_and_dedupe() {
+  new_gh_repo bundled-bugs; gh_issue 1 Parent; gh_issue 8 Existing 'Already tracked.'
+  gh_issue 6 'fix(api): Reject the unknown route' 'Reproduced at `routes.py:1`. Follow-up of #1.'
+  local id d issue
+  id=$(gh_to_merging 1) || return 1
+  d="factory/jobs/$id"
+  printf '\n## Follow-ups\n- fix(ui): Restore the old label: seen at `x.txt:1`.\n- bug: Handle old empty records: reproduces outside this change.\n- fix: Already tracked by #8: reproduced again.\n- fix(api): Reject unknown route: confirmed at `routes.py:2`.\n' >> "$d/decision.md"
+  J merge "$id" >/dev/null || return 1
+  issue="$GH/issue-9.json"
+  check "issue title comes from the job" "$(cat "$issue")" '"title": "Follow-up bugs for Parent"' &&
+  check "the two fresh bugs are the two checklist items" "$(python3 -c "import json; print(json.load(open('$issue'))['body'].count('- [ ]'))")" 2 &&
+  check "existing issue gets the evidence" "$(rg '^issue comment 8 ' "$GH_LOG" -A5)" 'reproduced again.' &&
+  check "the open issue with similar wording and the same path is reused" "$(field "$id" "[f['issue'] for f in d['follow_ups']]")" "['8', '6', '9']" &&
+  job_set "$id" "d.pop('follow_ups')" &&
+  jobpy "j.create_follow_ups(j.load('$id'), at_merge=True)" &&
+  check "open issue markers prevent a second bundle" "[$(grep -c '^issue create' "$GH_LOG")]" "[1]"
+}
+
+t_new_approver_bug_replaces_a_closed_bundle() {
+  new_gh_repo closed-bundle; gh_issue 1 Parent
+  local id d
+  id=$(gh_to_merging 1) || return 1
+  d="factory/jobs/$id"
+  printf '\n## Follow-ups\n- fix(ui): Restore the old label: confirmed at `x.txt:1`.\n' >> "$d/decision.md"
+  J merge "$id" >/dev/null || return 1
+  gh_issue_set 2 'i["state"] = "CLOSED"'
+  printf -- '- bug: Handle old empty records: reproduces outside this change.\n' >> "$d/decision.md"
+  jobpy "j.create_follow_ups(j.load('$id'), at_merge=True)" &&
+  jobpy "j.create_follow_ups(j.load('$id'), at_merge=True)" &&
+  check "the replacement bundle is filed once" "[$(grep -c '^issue create' "$GH_LOG")]" "[2]" &&
+  check "the new bug is in the replacement" "$(cat "$GH/issue-3.json")" "- [ ] bug: Handle old empty records" &&
+  [[ $(cat "$GH/issue-3.json") != *'Restore the old label'* ]] &&
+  check "both bundle references are recorded" "$(field "$id" "[f['issue'] for f in d['follow_ups']]")" "['2', '3']"
+}
+
+t_reviewer_follow_up_alone_files_nothing() {
+  new_gh_repo reviewer-followup-only; gh_issue 1 Parent
+  local id
+  id=$(gh_to_merging 1) || return 1
+  printf '\n## Follow-ups\n- fix(ui): Restore the old label: seen at `x.txt:1`.\n' >> "factory/jobs/$id/round-1/review-code.md"
+  J merge "$id" >/dev/null &&
+  check "no issue was filed" "[$(grep -c '^issue create' "$GH_LOG")]" "[0]"
+}
+
 t_findings_answered_next_round() {
   new_repo answers; ticket 01 One; commit_all
   local id; id=$(to_build 01 medium ui); build_commit "$id" y.txt y; to_review "$id"
@@ -5304,7 +5592,7 @@ t_findings_answered_next_round() {
   check "next sends that to the reviewer" "$(J next "$id")" "review-code.md does not count" || return 1
   rv "$id" 2 code PASS "F1 still open: the guard misses 0" "None."
   check "still open is no PASS" "$(J advance "$id" approve 2>&1)" "it says PASS but leaves F1 open" || return 1
-  rv "$id" 2 code PASS $'F1 resolved\n' "F3 [nit] y.txt:1 comment"
+  rv "$id" 2 code PASS $'F1 resolved\n' "F3 [nit] x.txt:1 comment"
   check "resolved passes" "$(J advance "$id" approve 2>&1)" "$id: approve"
 }
 
@@ -6051,6 +6339,7 @@ t_lifecycle_conflict_rounds_are_free_and_bounded() {
   lockfile_repo lifecycle-merge 'exit 3'; set_config max_rounds 1
   local id round
   id=$(to_build 01 low none) || return 1
+  job_set "$id" "d['follow_up_mode'] = 'bugs'"
   build_commit "$id" y.txt job; build_commit "$id" deps.lock job; to_review "$id"
   review "$id" 1 code PASS; J advance "$id" approve >/dev/null || return 1
   printf 'APPROVE\n\n## Why\nOriginal approval.\n\n## Follow-ups\n- fix(api): Restore logging: confirmed at y.txt:1.\n' > "factory/jobs/$id/decision.md"
@@ -6156,6 +6445,32 @@ t_lifecycle_advice_checks_intake_slot() {
   check "intake is advised once a slot opens" "$(J next "$id")" "advance: factory/bin/job advance $id intake" &&
   J advance "$id" intake >/dev/null &&
   check "stage persisted" "$(field "$id" "d['stage']")" "intake"
+}
+
+t_advance_shares_admission_lock_with_create() {
+  new_repo intake-admission; ticket 01 One; ticket 02 Two; set_config concurrency 1; commit_all
+  local id; id=$(J create f/01) || return 1
+  needs_info "$id"; echo 'The start page.' | J reply f/01 >/dev/null || return 1
+  jobpy "
+import subprocess
+
+j.lock_admission()
+child = subprocess.Popen(['factory/bin/job', 'advance', '$id', 'intake'],
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+try:
+    try:
+        output, _ = child.communicate(timeout=1)
+    except subprocess.TimeoutExpired:
+        pass
+    else:
+        raise AssertionError(f'advance bypassed the admission lock: {output}')
+    j.cmd_create('f/02')
+finally:
+    j._admission_lock.close()
+output, _ = child.communicate(timeout=5)
+assert child.returncode == 1 and 'concurrency 1 reached' in output, output
+assert j.jobfiles.load_job(j.JOBS, '$id')['stage'] == 'needs-info'
+"
 }
 
 t_lifecycle_advises_the_inline_spec_destination() {

@@ -147,6 +147,12 @@ the review CHANGES; the factory refuses a verdict that doesn't fit. The
 builder answers each one in build.md, `fixed` or `disagree` with evidence,
 and the next review says `resolved`, `still open` or `withdrawn` for every
 id, so nothing is dropped between rounds and nothing settled is reopened.
+A nit names a file:line in the job's diff: when every lens passes, the
+builder gets one nit round to answer them under `## Nits` (`fixed` or
+`disagree`, with a reason), and only the lenses whose nits it answered
+review again. A job gets one nit round; a disputed nit goes to the merge
+notes instead of a second one. Small things get fixed in the job that made them, not filed
+for later.
 A builder that had to "address every finding" either gave in to a wrong one
 or let it burn rounds until the limit. Now a finding the builder disputed
 and the reviewer kept open goes to a human right away, with both sides in
@@ -365,8 +371,11 @@ each stage, round and time in `history`. On acceptance, intake's
 tickets locally). A rerun keeps issues for cuts it still lists and closes
 cuts it takes back. Open cuts awaiting triage block feature finish unless
 the owner uses `--accept-open-scope`. Review observations go under
-`## Follow-ups`. At merge the verified ones become issues or release notes
-according to the `follow_ups` setting.
+`## Follow-ups`, as leads for the approver, whose verified bugs outside the
+diff become one issue with a checklist at merge; the rest become **Notes for
+later**. One issue per job, because jobs that filed every bullet left a
+dozen issues per release, most of them nits on their own diff and some
+duplicates.
 
 **Questions for a human go out when the build starts.** When the spec lists
 `## Needs a human` items and no hold already put them to a human, the factory
