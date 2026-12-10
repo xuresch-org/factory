@@ -204,15 +204,18 @@ reproduction>: <impact>; <the outcome the fix must reach>`. They stay out
 of `## Follow-ups`.
 
 ## Follow-ups
-Optional. Only real bugs outside this job's diff: the one list the factory
-files, and reviewers file nothing themselves. Intake's and the reviewers'
+Optional. Real bugs outside this job's diff, and small problems inside it
+marked `[in-diff]`: the one list the factory acts on, and reviewers file
+nothing themselves. Intake's and the reviewers'
 `## Follow-ups` are leads for it. Check each lead, and each bug of your
 own, on the final reviewed commit: read the code at file:line or run a
 targeted reproduction. Drop duplicates, items already fixed, speculative
 ones (no current caller reaches the failure) and anything you can't
-confirm. A problem in the diff itself is no follow-up: the reviewers' nits
-already went back to the builder, and a critical one is a REBUILD. One
-bullet per kept bug: `- fix(scope): title: evidence`, the evidence being
+confirm. A critical problem in the diff is a REBUILD. A non-critical one is
+a bullet starting `- [in-diff] `, with its file:line: the factory sends it,
+and any bullet citing a changed file, back to the builder for the job's one
+nit round before the merge, or to Notes for later when that round is spent.
+One bullet per kept bug outside the diff: `- fix(scope): title: evidence`, the evidence being
 the file:line, or the reproduction and what it showed. After the type
 prefix, the last colon and space ends the title, so a title may hold a
 colon of its own. When an open issue already covers a bug, name that one

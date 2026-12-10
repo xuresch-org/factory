@@ -455,12 +455,14 @@ With `ci_at: merge`, `CI: DEFERRED` means the PR stays draft through approval an
   advance again when it reports.
 - all PASS: `factory/bin/job advance <id> approve`, then
   `factory/bin/job start <id> approver`. When a review lists `[nit]`
-  findings on the job's diff and a round is left, `advance` sends the job to
-  **build** for a **nit round** instead: `job send` the builder what `job
+  findings on the job's diff, a round is left and the job hasn't had its one
+  nit round, `advance` sends the job to **build** for that **nit round**
+  instead: `job send` the builder what `job
   next <id>` prints. The builder answers each item of `round-<N>/nits.md`
-  under `## Nits`, only the lenses whose nits it answers review again, and
-  the round counts toward `max_rounds`. With no round left the nits go to
-  Notes for later in the merge comment. In a merge-only round whose change
+  under `## Nits`, only the lenses whose nits it answers review again (in
+  a round of only approver items, code and security), and the round counts
+  toward `max_rounds`. A nit it answers `disagree`, and every nit with no
+  nit round left, goes to Notes for later in the merge comment. In a merge-only round whose change
   was approved before, `advance` writes `decision.md` (`APPROVE`, carried from
   round k) itself and prints `approval carried`: don't start the approver
   (`job start` refuses), run `factory/bin/job merge <id>`. On GitHub, when
@@ -526,8 +528,9 @@ When the approver returns, read `decision.md`'s first line:
 - `APPROVE`: `factory/bin/job merge <id>`. It syncs the branch with the base
   (regenerating lockfiles when only they conflict), runs the gate again, on
   GitHub pushes and waits for the PR's CI on that head, and merges (the PR, or
-  locally), ending in `merged`. When the approver's `## Follow-ups` name
-  files in the job's diff and a round is left, it prints `build (round <N>),
+  locally), ending in `merged`. When the approver's `## Follow-ups` hold
+  `[in-diff]` bullets or name files in the job's diff and the nit round is
+  still open to the job, it prints `build (round <N>),
   address the items in round-<N>/nits.md` instead: a nit round as above.
   - The CI wait can take up to `merge_ci_wait_minutes` (`ci_wait_minutes`,
     default 30, when unset or null): run `job merge` as a background command. When it exits, read its full output, then
