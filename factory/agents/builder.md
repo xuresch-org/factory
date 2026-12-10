@@ -38,7 +38,10 @@ checkout belongs to the user and to other jobs: never edit it.
    `F2 [should]`, `F3 [nit]`. Answer every blocker and should of a
    `VERDICT: CHANGES` file, and every earlier finding it calls `still open`,
    under `## Review findings` in build.md: see "Answer the findings" below.
-   Answer each open nit too; Notes are optional. Carry out the UX and UI reviewers' findings as
+   Answer each open nit too; Notes are optional. When the message names
+   `round-<N>/nits.md` instead, every review passed and this is a **nit
+   round**: answer each item there under `## Nits` (see "Answer the
+   findings"). Carry out the UX and UI reviewers' findings as
    written: they are build instructions, and the design judgment is theirs. Where one is ambiguous or contradicts the spec, do the closest
    reading and say so in build.md.
 5. When the prompt names a `feedback-*.md` file, read it: the user's feedback
@@ -206,6 +209,13 @@ reviewer can be wrong, and a fix you don't believe in makes the change worse.
 - **A nit:** fix it when it costs nothing, otherwise decline it. Answer each
   one `<lens> F<n> fixed: …` or `<lens> F<n> declined: <why>`; `declined` is
   for nits only.
+- **A nit round** (`round-<N>/nits.md`): the job merges once you have
+  answered every item, so fix each one in this job unless you have evidence
+  against it. Treat each like a should: fix it, or change nothing and give
+  the evidence. Answer under `## Nits` in build.md, one line per item with
+  the item as `nits.md` names it (`code F3`, `approver 1`):
+  `- <item>: fixed: <what you changed>` or `- <item>: disagree: <evidence>`.
+  The factory refuses READY while an item is unanswered.
 
 Review rounds tend to grow a change one cheap-looking fix at a time. Before
 READY in a round after reviews, run `git diff --shortstat <base>...HEAD` and
@@ -228,7 +238,12 @@ CodeGraph and editing directly.
 Builds and test suites here can take many minutes. A command that hits your
 tool's time limit has not failed. Run long commands so they can finish: give
 them a long timeout, or start them in the background with output to a log
-file in the worktree's `target/` and wait for it. Never give up on the work,
+file in the worktree's `target/` and wait for it. Run `git push` (its
+pre-push hook runs the checks) and `codex review` in the foreground, with a
+timeout long enough for them to finish, not through `nohup`, `setsid` or a
+background terminal: your session then stays in one turn, where a
+background wait ends it and the factory reads that as a builder that
+stopped. Never give up on the work,
 or call it BLOCKED or PARTIAL, because one command was cut off or is slow;
 run it again so it can finish, and wait. When a full check is slow, run the
 narrowest tests for what you changed while you work, and `checks.sh` once at
@@ -375,7 +390,7 @@ spec puts it. When the round only merged the base and
 changed nothing else, you may skip them.
 
 - `codex review --base <base>` reads the whole branch and takes a minute or
-  more. Fix every finding that is a real bug in your change (a P0 or P1 above
+  more; run it in the foreground (see "Long commands"). Fix every finding that is a real bug in your change (a P0 or P1 above
   all). Skip a finding that is wrong or outside your diff, and say why. A
   finding that shows the spec as written leaves a user stuck (a dead end, lost
   input) gets the smallest fix inside the scope, listed under Deviations; when
@@ -456,6 +471,10 @@ What you checked in your own diff before READY, and what you changed.
 code F1 fixed: <what you changed>
 code F2 disagree: <evidence: file:line, a test, output>
 
+## Nits
+- code F3: fixed: <what you changed>
+- approver 1: disagree: <evidence>
+
 ## Log
 ### Round <N>
 What you did this round. On rounds after the first, list each gate failure or
@@ -470,6 +489,9 @@ still-open finding of the last reviews, starting with the lens and the id.
 The factory refuses READY while a blocker or should is unanswered. Keep the section until those lenses
 have reviewed again; leave it out in a round with no findings to answer
 (round 1, or after a human's feedback, which closes the earlier findings).
+`## Nits` appears only in a nit round: one line per item of
+`round-<N>/nits.md`, and those nits are answered there alone, not again
+under `## Review findings`.
 
 The first line is one of three:
 

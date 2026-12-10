@@ -6,7 +6,11 @@
 - **blocker**: the change is wrong for a case the spec intends, or it is
   critical (below). **should**: a
   real problem in this change that people will hit. **nit**: the rest:
-  another path, a rare case, a small cost, taste.
+  another path, a rare case, a small cost, taste. A nit names the file:line
+  in this job's diff it is about. When every lens passes, the builder gets
+  one more round to fix the nits before the merge, so write a nit only for
+  what is worth fixing in this job; an observation about code the diff
+  doesn't touch goes under Notes.
 - The factory makes the verdict follow the severities. CHANGES needs at least
   one blocker or should, new or still open; a review with only nits is a PASS, and a PASS with a blocker or should in it is refused and sent back
   to you. So a finding that shouldn't block is a `[nit]`, and one that
