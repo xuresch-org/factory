@@ -235,6 +235,7 @@ new_gh_repo() {  # new_gh_repo <name>: like new_repo, then GitHub mode; commits 
 #!/usr/bin/env python3
 import json, subprocess, sys
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 d = Path(__file__).resolve().parent
 args = sys.argv[1:]
 with open(d / "gh.log", "a") as f:
@@ -257,14 +258,29 @@ elif cmd == ["issue", "list"]:  # open issues with every --label given (AND), fr
                       if i["state"] == "OPEN" and all(w in [l["name"] for l in i["labels"]] for w in want)]))
 elif cmd == ["api", "--paginate"] and args[2].startswith("repos/{owner}/{repo}/issues?state=open"):
     found = [load(f.name) for f in sorted(d.glob("issue-*.json"))]
-    open_issues = [i for i in found if i["state"] == "OPEN"]
+    labels = parse_qs(urlsplit(args[2]).query).get("labels", [])
+    open_issues = [i for i in found if i["state"] == "OPEN" and all(l in [v["name"] for v in i["labels"]] for l in labels)]
     print("".join(json.dumps(open_issues[i:i + 2]) for i in range(0, len(open_issues), 2)) or "[]")
 elif cmd == ["issue", "create"]:  # a new issue-<n>.json with every --label given
+    fail = d / "issue-create-fail"
+    if fail.exists() and opt("--title") == fail.read_text().strip():
+        sys.exit("HTTP 502: issue create unavailable")
     n = max([int(f.stem.split("-")[1]) for f in d.glob("issue-*.json")], default=0) + 1
-    save(f"issue-{n}.json", {"number": n, "title": opt("--title"), "body": opt("--body"), "author": {"login": "op"},
+    save(f"issue-{n}.json", {"number": n, "id": 1000 + n, "title": opt("--title"), "body": opt("--body"),
+                             "author": {"login": "op"}, "milestone": {"title": opt("--milestone")} if opt("--milestone") else None,
                              "labels": [{"name": args[k + 1]} for k, a in enumerate(args) if a == "--label"],
                              "state": "OPEN", "url": f"https://github.com/o/r/issues/{n}", "comments": []})
     print(f"https://github.com/o/r/issues/{n}")
+elif cmd == ["api", "-X"] and args[3].endswith("/sub_issues"):
+    if (d / "sub-issues-fail").exists():
+        sys.exit("HTTP 404: sub-issues unavailable")
+    parent = int(args[3].split("/")[-2])
+    child_id = int(opt("-F").removeprefix("sub_issue_id="))
+    child = next((load(f.name) for f in d.glob("issue-*.json") if load(f.name).get("id") == child_id), None)
+    if args[2] != "POST" or child is None:
+        sys.exit("expected a POST with the GitHub REST issue ID")
+    save("sub-issues.json", {"parent": parent, "child": child["number"]})
+    print(json.dumps(child))
 elif cmd[0] == "api" and cmd[1].endswith("/dependencies/blocked_by"):  # issue-<n>.json "blocked_by": [numbers]
     n = cmd[1].split("/issues/")[1].split("/")[0]
     if (d / "deps-fail").exists():
@@ -288,6 +304,8 @@ elif cmd[0] == "api" and cmd[1].endswith("/permission"):  # permissions.json {lo
 elif cmd[0] == "api" and cmd[1].startswith("repos/{owner}/{repo}/issues/") and cmd[1].count("/") == 4:
     n = int(cmd[1].split("/")[-1])
     issue = load(f"issue-{n}.json")
+    if issue and issue.get("id") and (d / "issue-id-fail").exists():
+        sys.exit("HTTP 502: issue ID unavailable")
     if pr and n == pr["number"]:
         issue = {"number": n, "pull_request": {}}
     if issue is None:
@@ -336,7 +354,11 @@ elif cmd in (["issue", "comment"], ["pr", "comment"], ["pr", "close"]):
 elif cmd == ["issue", "close"]:  # close-fail: GitHub refuses
     if (d / "close-fail").exists():
         sys.exit("HTTP 403: Resource not accessible by integration")
-    i = load(f"issue-{args[2]}.json"); i["state"] = "CLOSED"; save(f"issue-{args[2]}.json", i)
+    i = load(f"issue-{args[2]}.json")
+    i["state"], i["stateReason"] = "CLOSED", opt("--reason")
+    if opt("--comment"):
+        i["comments"].append({"author": {"login": "op"}, "body": opt("--comment")})
+    save(f"issue-{args[2]}.json", i)
 elif cmd == ["pr", "create"]:
     save("pr.json", {"number": 7, "url": "https://github.com/o/r/pull/7", "headRefName": opt("--head"), "title": opt("--title"),
                      "state": "OPEN", "isDraft": "--draft" in args, "statusCheckRollup": [], "body": opt("--body")})
@@ -1663,6 +1685,137 @@ t_gh_feature_finish_pr_only() {
   check "pr left open" "$out" "is open; merge it on GitHub" &&
   check "not merged" "$(grep -c 'pr merge' "$GH_LOG")" "0" &&
   check "report" "$(head -1 factory/jobs/_features/feature-p.md)" "FINISH: PR OPEN"
+}
+
+cut_scope_intake() {
+  intake "$1" low none
+  sed -i 's/RESCOPED: no/RESCOPED: yes/' "factory/jobs/$1/intake.md"
+  printf '\n## Left out of scope\n\n%s\n' "${2:-- Export archived rows: Storage rules still need a decision: How long should exports be retained?}" \
+    >> "factory/jobs/$1/intake.md"
+  factory/bin/route "$1" >/dev/null && J advance "$1" spec
+}
+
+t_gh_cut_scope_filing() {
+  new_gh_repo cut-scope-filing
+  set_config feature_review false
+  gh_issue 1 Parent '**Branch:** feature/scope'
+  gh_issue_set 1 'i["labels"].append({"name": "feature/scope"}); i["milestone"] = {"title": "Scope release"}'
+  local id out
+  id=$(J create 1) && cut_scope_intake "$id" >/dev/null || return 1
+  check "one cut filed at intake" "$(grep -c '^issue create' "$GH_LOG")" "1" &&
+  check "issue linked to the parent by REST ID" "$(cat "$GH/sub-issues.json")" '{"parent": 1, "child": 2}' &&
+  check "uses the numeric REST id" "$(cat "$GH_LOG")" 'sub_issues -F sub_issue_id=1002' &&
+  check "the issue title matches the bullet" "$(cat "$GH/issue-2.json")" '"title": "Export archived rows"' &&
+  check "the reason is in the body" "$(cat "$GH/issue-2.json")" 'Storage rules still need a decision' &&
+  check "the question is in the body" "$(cat "$GH/issue-2.json")" 'How long should exports be retained?' &&
+  check "child points back to its parent" "$(cat "$GH/issue-2.json")" 'Part of #1.' &&
+  check "child stays in the same factory feature" "$(cat "$GH/issue-2.json")" '**Branch:** feature/scope' &&
+  check "triage label only" "$(cat "$GH/issue-2.json")" '"labels": [{"name": "needs-triage"}]' &&
+  check "feature milestone copied" "$(cat "$GH/issue-2.json")" '"milestone": {"title": "Scope release"}' &&
+  jobpy "j.file_cut_scope(j.load('$id')); j.close_merged(j.load('$id'))" &&
+  check "retry creates no duplicate" "$(grep -c '^issue create' "$GH_LOG")" "1" &&
+  check "parent merge comment lists the cut as unfinished" "$(cat "$GH_LOG")" $'**Not done in this job**\n- #2: Export archived rows'
+}
+
+t_gh_cut_scope_feature_finish() {
+  new_gh_repo cut-scope-feature
+  set_config feature_review false
+  gh_issue 1 Parent '**Branch:** feature/scope'
+  local id out
+  id=$(J create 1) && cut_scope_intake "$id" >/dev/null || return 1
+  printf 'Decline the original job.\n' | J reject "$id" >/dev/null || return 1
+  out=$(J finish feature/scope --pr 2>&1) && return 1
+  check "untriaged scope from a rejected job refuses finish" "$out" "FINISH: OPEN SCOPE" &&
+  check "the API limits the scope lookup to triage issues" "$(cat "$GH_LOG")" 'state=open&per_page=100&labels=needs-triage' &&
+  check "finish report identifies the cut" "$(cat factory/jobs/_features/feature-scope.md)" '- #2: Export archived rows' &&
+  [[ ! -e "$GH/pr.json" ]] &&
+  J finish feature/scope --pr --accept-open-scope >/dev/null &&
+  check "feature PR lists the accepted open scope" "$(cat "$GH/pr.json")" 'Open scope accepted for this release\n\n- #2: Export archived rows' &&
+  check "finish state records what was accepted" "$(cat factory/jobs/_features/feature-scope.json)" '- #2: Export archived rows' ||
+    return 1
+  gh_issue_set 2 'i["labels"] = [{"name": "ready-for-agent"}]'
+  out=$(J finish feature/scope --pr --accept-open-scope 2>&1) && return 1
+  check "ready scope still has to build" "$out" "still has open work: #2" || return 1
+  gh_issue_set 2 'i["state"] = "CLOSED"; i["labels"] = [{"name": "needs-triage"}]'
+  J finish feature/scope --pr >/dev/null &&
+  check "closed scope no longer appears in the PR" "[$(grep -c 'Export archived rows' "$GH/pr.json")]" "[0]"
+}
+
+t_gh_cut_scope_link_fallback() {
+  local failure id
+  for failure in post lookup; do
+    new_gh_repo "cut-scope-fallback-$failure"; gh_issue 1 Parent
+    case $failure in
+      post) touch "$GH/sub-issues-fail" ;;
+      lookup) touch "$GH/issue-id-fail" ;;
+    esac
+    id=$(J create 1) && cut_scope_intake "$id" >/dev/null 2>&1 || return 1
+    check "cut is recorded when the link fails" "$(field "$id" "d['cut_scope'][0]['issue']")" "2" &&
+    check "child has the fallback reference" "$(cat "$GH/issue-2.json")" "Part of #1." &&
+    check "parent links to the cut issue" "$(cat "$GH_LOG")" $'### Factory: scope left out\n\n- #2: Export archived rows' &&
+    [[ ! -e "$GH/sub-issues.json" ]] || return 1
+  done
+}
+
+t_gh_cut_scope_rewind() {
+  new_gh_repo cut-scope-rewind; gh_issue 1 Parent
+  local id
+  id=$(J create 1) && cut_scope_intake "$id" >/dev/null || return 1
+  job_set "$id" "d['cut_scope'][0]['source_key'] = 'legacy-bullet-hash'"
+  printf 'Clarify the cut.\n' | J rewind "$id" intake >/dev/null &&
+  cut_scope_intake "$id" '- EXPORT archived rows: Retention needs input: What is the retention limit?' >/dev/null &&
+  check "rewind with changed wording keeps the same child" "$(field "$id" "[f['issue'] for f in d['cut_scope']]")" "['2']" &&
+  [[ $(grep -c '^issue create' "$GH_LOG") == 1 ]] || return 1
+  printf 'Include the export in this job.\n' | J rewind "$id" intake >/dev/null || return 1
+  intake "$id" low none
+  factory/bin/route "$id" >/dev/null && J advance "$id" spec >/dev/null &&
+  check "removed cut closed as not planned" "$(cat "$GH/issue-2.json")" '"state": "CLOSED"' &&
+  check "close records why" "$(cat "$GH/issue-2.json")" 'Factory intake no longer cuts this work from #1.' &&
+  check "close records the GitHub reason" "$(cat "$GH/issue-2.json")" '"stateReason": "not planned"' &&
+  [[ $(field "$id" "d['cut_scope']") == '[]' ]]
+}
+
+t_gh_cut_scope_partial_retry() {
+  new_gh_repo cut-scope-retry; gh_issue 1 Parent
+  local id out
+  id=$(J create 1) || return 1
+  printf 'Reports: Add a retention rule\n' > "$GH/issue-create-fail"
+  out=$(cut_scope_intake "$id" $'  * Exports: Add a retention rule: An operator needs\n    to make the decision: What should the\n    default be?\n- Reports: Add a retention rule: Disclosure needs review: Who can export them?' 2>&1) && return 1
+  check "second create fails" "$out" "issue create unavailable" &&
+  check "first cut persists" "$(field "$id" "[f['issue'] for f in d['cut_scope']]")" "['2']" &&
+  check "indented star bullet keeps its title colon" "$(cat "$GH/issue-2.json")" '"title": "Exports: Add a retention rule"' &&
+  check "wrapped reason survives" "$(cat "$GH/issue-2.json")" 'An operator needs to make the decision' &&
+  check "wrapped question survives" "$(cat "$GH/issue-2.json")" 'What should the default be?' || return 1
+  rm "$GH/issue-create-fail"
+  J advance "$id" spec >/dev/null &&
+  [[ $(grep -c '^issue create .*--title Exports:' "$GH_LOG") == 1 ]] &&
+  check "retry only files the missing cut" "$(field "$id" "[f['issue'] for f in d['cut_scope']]")" "['2', '3']"
+}
+
+t_cut_scope_empty_rescope_warns() {
+  new_repo cut-scope-warning; ticket 01 Parent; commit_all
+  local id out warning='RESCOPED: yes but intake.md has no bullets'
+  id=$(J create f/01) && out=$(cut_scope_intake "$id" 'None.' 2>&1) || return 1
+  check "warning is visible to the orchestrator" "$out" "warning: $warning" &&
+  check "warning is recorded in history" "$(field "$id" "[h['reason'] for h in d['history']]")" "$warning" &&
+  [[ $(field "$id" "d.get('cut_scope', [])") == '[]' ]]
+}
+
+t_local_cut_scope_backlog() {
+  new_repo cut-scope-local; ticket 01 Parent '**Branch:** feature/scope'; commit_all
+  set_config feature_review false
+  local id child out
+  id=$(J create f/01) && cut_scope_intake "$id" >/dev/null || return 1
+  child=.scratch/f/issues/02-export-archived-rows.md
+  check "local child stays in triage" "$(cat "$child")" "**Status:** needs-triage" &&
+  check "local child points to parent" "$(cat "$child")" "Part of f/01." &&
+  check "local parent points to child" "$(cat .scratch/f/issues/01-t.md)" "f/02: Export archived rows" &&
+  jobpy "j.close_merged(j.load('$id'))" || return 1
+  job_set "$id" "d['stage'] = 'merged'"
+  out=$(J finish feature/scope 2>&1) && return 1
+  check "local finish also waits for triage" "$out" "FINISH: OPEN SCOPE" || return 1
+  sed -i 's/needs-triage/backlog/' "$child"
+  check "backlog clears the hold with the branch still on the ticket" "$(J finish feature/scope 2>&1)" "merged into master"
 }
 
 t_gh_finish_pulls_origin_after_local_merge() {

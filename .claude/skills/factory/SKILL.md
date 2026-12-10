@@ -60,8 +60,8 @@ yourself: the scripts do. Say "issue" for both.
 Labels are the mattpocock/skills triage roles. A human triages with
 `/triage`, outside the factory; `ready-for-agent` hands an issue to it. The
 scripts move the labels: `needs-info` and `ready-for-human` while a job waits,
-`needs-triage` when intake turns an issue away, `wontfix` when a human rejects
-a job.
+`needs-triage` when intake turns an issue away or cuts part of it, `wontfix`
+when a human rejects a job.
 
 When `job tracker` prints a `label factory <name>` line (`labels.factory` in
 `config.json`, or a `factory` row in `triage-labels.md`), people also work on
@@ -606,6 +606,27 @@ before `job finish <branch>` merges an existing PR.
 When a human already merged that PR, `job finish` says `the branch is done`
 (`FINISH: MERGED`) and removes the kept worktree: the feature is finished.
 
+**Cut scope.** Each bullet under intake's `## Left out of scope` becomes a
+`needs-triage` sub-issue of the original issue as soon as intake ends,
+carrying the open question; the factory never builds one unasked. While any
+of them for one of the feature's jobs is still open with `needs-triage`,
+`job finish` refuses with `FINISH: OPEN SCOPE` and lists them. This includes
+cuts from jobs that were later rejected. Show the user each issue with
+its open question and apply the owner's choice:
+
+- **Build it**: swap `needs-triage` for `ready-for-agent`, then
+  **/factory run <n>** on the feature, where it runs as its own job.
+- **Backlog**: swap `needs-triage` for `backlog`, remove the `**Branch:**`
+  line from the issue body, and drop its feature milestone if assigned.
+- **Not planned**: `gh issue close <n> --reason "not planned"`.
+
+Locally, set the ticket's `Status:` line instead of labels. If a local
+feature spec supplies `Branch:`, set the backlog ticket's `Branch:` to the
+configured base branch to override it. Then run
+`job finish <branch>` again. Only when the user says to finish with them
+still open, run `job finish <branch> --accept-open-scope`: it goes on and
+lists them in the feature PR body.
+
 **Mid-feature reviews.** With `feature_review_every: N` in `config.json`
 (default 0, off), `job merge` starts a mid-feature review itself after every
 N-th job merged into a feature branch while the feature still has open
@@ -619,8 +640,9 @@ user its first line. New tickets come only from the final review, when no
 ticket of the feature is open.
 
 On `merged` the script posts a summary on the issue (what changed, why it was
-approved, what a human accepted, follow-ups, and any problems on the way) and
-closes it, also when a human approved the merge or merged the PR by hand.
+approved, what a human accepted, the cut-scope sub-issues as "not done in
+this job", follow-ups, and any problems on the way) and closes it, also when
+a human approved the merge or merged the PR by hand.
 Follow-ups come only from the approver's `## Follow-ups`: each `fix` or
 `bug` bullet becomes an issue or a comment on the open issue it names
 (config.json `follow_ups: "all"`: every bullet), and the rest appear under

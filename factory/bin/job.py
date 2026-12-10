@@ -55,7 +55,9 @@ Usage:
                                  with its result (all go to accepted.md)
   job rewind <job> <stage>       back to intake, spec or build with your feedback (stdin)
   job route-set <job> k=v...     override for this job: builder=claude/opus, code=codex, ux=claude/sonnet
-  job finish <branch> [--pr]     every ticket for a feature branch is done: sync, check, feature review, merge
+  job finish <branch> [--pr] [--accept-open-scope]
+                                 sync, check, review and merge a feature branch. --accept-open-scope records
+                                 cut issues still in triage in the PR and allows finish to proceed.
                                  (--pr: open the pull request and leave it open). Run again on an open
                                  PR: its comments go to _features/<branch>-pr-comments.md, and any not
                                  triaged yet send it back to the feature review instead of PR OPEN
@@ -123,6 +125,7 @@ import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import quote as url_quote
 
 sys.dont_write_bytecode = True  # no __pycache__ in factory/bin of the repos the factory runs in
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -2557,6 +2560,7 @@ def post_intake(job, decision):
     i = job["intake"]
     title = f"### Factory intake: {decision}"
     if decision == "ACCEPT":
+        file_cut_scope(job)
         title += f" (risk {i['risk']}, surfaces: {', '.join(i['surfaces']) or 'none'})"
         if i.get("risk_raised"):
             print(f"{job['id']}: risk raised {i['risk_raised']}")
@@ -3260,6 +3264,108 @@ def cmd_slice_done(job, k):
     finish_slices(job)
 
 
+# ---- Scope cut at intake ---------------------------------------------------
+
+
+def cut_scope_items(path):
+    bullets = []
+    current = None
+    for line in (section(path, "Left out of scope") or "").splitlines():
+        if match := re.match(r"^\s*[-*]\s+(.+)$", line):
+            current = [match[1].strip()]
+            bullets.append(current)
+        elif not line.strip():
+            current = None
+        elif current is not None:
+            current.append(line.strip())
+    for parts in bullets:
+        text = " ".join(parts)
+        if text.casefold() in {"none", "none."}:
+            continue
+        fields = [part.strip() for part in text.rsplit(": ", 2)]
+        require(len(fields) == 3 and all(fields), f"{path}: expected a cut-scope title, reason and open question: {text}")
+        yield fields
+
+
+def link_cut_scope(job, ref, title):
+    parent = job["issue"]
+    if GITHUB:
+        path = "repos/{owner}/{repo}/issues"
+        try:
+            child = gh_json("api", f"{path}/{ref}")
+            require(isinstance(child.get("id"), int), f"issue #{ref} has no GitHub REST ID")
+            gh("api", "-X", "POST", f"{path}/{parent}/sub_issues", "-F", f"sub_issue_id={child['id']}")
+            return
+        except (Refused, ValueError) as e:
+            print(f"{job['id']}: couldn't link #{ref} as a sub-issue: {e}", file=sys.stderr)
+    try:
+        TICKETS.comment(parent, f"### Factory: scope left out\n\n- {ticket_ref(ref)}: {title}")
+    except (Refused, OSError) as e:
+        print(f"{job['id']}: couldn't post the cut scope on {parent}: {e}", file=sys.stderr)
+
+
+def ticket_ref(ref):
+    return f"#{ref}" if GITHUB else str(ref)
+
+
+def close_removed_cut(job, ref):
+    comment = f"Factory intake no longer cuts this work from {ticket_ref(job['issue'])}."
+    if GITHUB:
+        if gh_json("issue", "view", str(ref), "--json", "state")["state"] == "OPEN":
+            gh("issue", "close", str(ref), "--reason", "not planned", "--comment", f"{MARKER}\n{comment}")
+    elif ticket_path(ref, missing_ok=True) is not None and local_issue(ref)["state"] == "OPEN":
+        TICKETS.reject(ref, comment)
+        commit_ticket(ref, f"chore(factory): close {ref} as no longer cut")
+
+
+def cut_scope_key(parent, title):
+    normalized = re.sub(r"[^\w]+", " ", title.casefold()).strip()
+    return hashlib.sha256(f"{parent}\0{normalized}".encode()).hexdigest()
+
+
+def file_cut_scope(job):
+    path = job_dir(job["id"]) / "intake.md"
+    parent, branch = job["issue"], jbase(job)
+    pending = {cut_scope_key(parent, fields[0]): fields for fields in cut_scope_items(path)}
+    if not pending and header(path).get("RESCOPED") == "yes":
+        warning = "RESCOPED: yes but intake.md has no bullets under ## Left out of scope"
+        print(f"{job['id']}: warning: {warning}", file=sys.stderr)
+        if job["history"][-1]["reason"] != warning:
+            record_transition(job, warning)
+            save(job)
+    for item in list(job.get("cut_scope", [])):
+        # Older records keyed the entire bullet. Their saved title still identifies the issue.
+        key = cut_scope_key(parent, item["title"])
+        if key in pending:
+            continue
+        close_removed_cut(job, item["issue"])
+        job["cut_scope"].remove(item)
+        save(job)
+    for item in job.get("cut_scope", []):
+        pending.pop(cut_scope_key(parent, item["title"]), None)
+    if not pending:
+        return
+    labels = [FACTORY_LABEL] if FACTORY_LABEL else []
+    feature_flags = []
+    if GITHUB and branch != BASE:
+        issue = gh_json("issue", "view", str(parent), "--json", "milestone")
+        if milestone := (issue.get("milestone") or {}).get("title"):
+            feature_flags = ["--milestone", milestone]
+    for key, (title, why, question) in pending.items():
+        body = f"Part of {ticket_ref(parent)}.\n\n## Why it was cut\n\n{why}\n\n## Open question\n\n{question}"
+        if branch != BASE:
+            body = f"**Branch:** {branch}\n\n{body}"
+        if GITHUB:
+            flags = [arg for label in dict.fromkeys([LABELS["returned"], *labels]) for arg in ("--label", label)]
+            url = gh("issue", "create", *flags, *feature_flags, "--title", title, "--body", body).strip()
+            ref = url.rsplit("/", 1)[-1]
+        else:
+            ref = file_local_triage_issue(job, title, body, labels)
+        job.setdefault("cut_scope", []).append({"issue": ref, "title": title, "source_key": key})
+        save(job)
+        link_cut_scope(job, ref, title)
+
+
 # ---- Follow-ups from the final decision -------------------------------------
 
 
@@ -3368,12 +3474,16 @@ def file_follow_up(job, title, body):
                  *(["--label", FACTORY_LABEL] if FACTORY_LABEL else []), "--title", title,
                  "--body", f"{body}\n\nFollow-up of #{job['issue']}.").strip()
         return url.rsplit("/", 1)[-1]
+    return file_local_triage_issue(job, title, body, [FACTORY_LABEL] if FACTORY_LABEL else [])
+
+
+def file_local_triage_issue(job, title, body, labels):
     folder = ticket_path(job["issue"]).parent
     numbers = [int(p.name.split("-")[0]) for p in folder.glob("*.md") if p.name[:2].isdigit()]
     nn = f"{max(numbers, default=0) + 1:02d}"
     path = folder / f"{nn}-{slugify(title)}.md"
     path.write_text(f"# {nn}: {title}\n\n{body}\n\n**Blocked by:** None\n\n"
-                    + (f"**Labels:** {FACTORY_LABEL}\n\n" if FACTORY_LABEL else "")
+                    + (f"**Labels:** {', '.join(labels)}\n\n" if labels else "")
                     + f"**Status:** {LABELS['returned']}\n")
     return f"{folder.parent.name}/{nn}"
 
@@ -4255,28 +4365,56 @@ def cmd_route_set(job, assignments):
 # ---- Feature branches: finish ---------------------------------------------
 
 
-def open_work_for(branch):
+def open_work_for(branch, *, cut_scope=()):
     """Jobs and tickets that still target <branch>."""
     jobs = [f"job {j['id']} ({j['stage']})" for j in all_jobs() if jbase(j) == branch and j["stage"] not in TERMINAL]
     tickets = []
     if GITHUB:
         for name in (LABELS["queue"], LABELS["needs_info"], LABELS["needs_human"], LABELS["returned"]):
             for i in list_issues(name):
+                if name == LABELS["returned"] and str(i["number"]) in cut_scope:
+                    continue
                 if ticket_directive(fetch_issue(i["number"]), "Branch") == branch:
                     tickets.append(f"#{i['number']}")
     else:
         for path in sorted(SCRATCH.glob("*/issues/*.md")):
             key = issue_key(str(path))
             issue = local_issue(key)
+            status = ticket_status(path.read_text())
+            if key in cut_scope and status not in {LABELS["queue"], LABELS["needs_info"], LABELS["needs_human"]}:
+                continue
             if issue["state"] == "OPEN" and ticket_directive(issue, "Branch") == branch:
-                tickets.append(f"{key} ({ticket_status(path.read_text())})")
+                tickets.append(f"{key} ({status})")
     return jobs, sorted(set(tickets))
+
+
+def feature_cut_scope(branch):
+    return {item["issue"]: item["title"] for job in peer_jobs() if jbase(job) == branch
+            for item in job.get("cut_scope", [])}
+
+
+def untriaged_cut_scope(branch, cut_scope):
+    if not cut_scope:
+        return []
+    issues = (gh_api_list(f"repos/{{owner}}/{{repo}}/issues?state=open&per_page=100&labels={url_quote(LABELS['returned'])}")
+              if GITHUB else
+              (local_issue(ref) for ref in cut_scope if ticket_path(ref, missing_ok=True) is not None))
+    pending = []
+    for issue in issues:
+        ref = str(issue["number"])
+        if (ref in cut_scope and "pull_request" not in issue and issue["state"].upper() == "OPEN"
+                and LABELS["returned"] in {label["name"] for label in issue["labels"]}
+                and ticket_directive(issue, "Branch") == branch):
+            pending.append(f"- {ticket_ref(ref)}: {cut_scope[ref]}")
+    return sorted(pending)
 
 
 def feature_hint(job):
     if jbase(job) != BASE:
-        jobs, tickets = open_work_for(jbase(job))
-        if not jobs and not tickets:
+        branch = jbase(job)
+        cut_scope = feature_cut_scope(branch)
+        jobs, tickets = open_work_for(branch, cut_scope=cut_scope)
+        if not jobs and not tickets and not untriaged_cut_scope(branch, cut_scope):
             print(f"{job['id']}: every ticket for {jbase(job)} is done; "
                   f"run `factory/bin/job finish {jbase(job)}` to merge it into {BASE}")
 
@@ -4346,8 +4484,8 @@ def write_pr_comments(branch, number, comments, triage):
     return path
 
 
-def feature_pr_body(branch, previous=None):
-    blocks = []
+def feature_pr_body(branch, previous=None, open_scope=()):
+    blocks = ["### Open scope accepted for this release\n\n" + "\n".join(open_scope)] if open_scope else []
     for job in peer_jobs():
         if job["stage"] != "merged" or jbase(job) != branch:
             continue
@@ -4373,7 +4511,10 @@ def feature_pr_body(branch, previous=None):
             items.append(f"#### Notes for later\n\n{text}")
         if items:
             blocks.append(f"### {job['id']} (#{job['issue']})\n\n" + "\n\n".join(items))
-    body = f"Every factory ticket for {branch} is done." if previous is None else previous
+    done = f"Every factory ticket for {branch} is done."
+    body = done if previous is None else previous
+    if open_scope and body.startswith(done):
+        body = f"Factory release for {branch}." + body[len(done):]
     start, end = "<!-- factory:release-notes -->", "<!-- /factory:release-notes -->"
     notes = "\n".join((start, "", "\n\n".join(blocks), "", end)) if blocks else ""
     if embedded := re.search(re.escape(start) + r".*?" + re.escape(end), body, re.S):
@@ -4410,7 +4551,7 @@ def finish_ci(state, state_file, number, tip, stop):
         persist(context)
 
 
-def cmd_finish(branch, pr_only=False):
+def cmd_finish(branch, pr_only=False, accept_open_scope=False):
     """Merge a finished feature branch into base_branch: sync, full checks, merge.
     With pr_only (`--pr`) the same steps, then the pull request stays open for a
     human to merge. Anything that doesn't go through cleanly is left for a human."""
@@ -4418,9 +4559,9 @@ def cmd_finish(branch, pr_only=False):
         die("--pr opens a GitHub pull request; this repo uses local tickets")
     if branch == BASE:
         die(f"{branch} is base_branch; finish merges a feature branch into it")
-    jobs, tickets = open_work_for(branch)
-    if jobs or tickets:
-        die(f"{branch} still has open work: " + ", ".join(jobs + tickets))
+    cut_scope = feature_cut_scope(branch)
+    open_scope = untriaged_cut_scope(branch, cut_scope)
+    jobs, tickets = open_work_for(branch, cut_scope=cut_scope)
     slug = re.sub(r"[^\w-]", "-", branch)
     report_dir = JOBS / "_features"
     report_dir.mkdir(parents=True, exist_ok=True)
@@ -4430,15 +4571,24 @@ def cmd_finish(branch, pr_only=False):
         report.write_text(f"FINISH: {status}\n\n# {branch} → {BASE}\n\n{why}\n")
         die(f"{branch}: {status.lower()}, needs a human: {why.splitlines()[0]} (factory/jobs/_features/{slug}.md)")
 
+    scope_blocked = open_scope and not accept_open_scope
+    if (jobs or tickets) and not scope_blocked:
+        die(f"{branch} still has open work: " + ", ".join(jobs + tickets))
+    finish_command = f"job finish {branch}" + (" --pr" if pr_only else "") + (
+        " --accept-open-scope" if accept_open_scope else "")
+
     if GITHUB:
         run(["git", "fetch", "origin"])
         done = merged_feature_pr(branch)
-        if done:  # a human merged the PR `--pr` left open: nothing to sync, check or review
+        if done and not (jobs or tickets):  # a human merged the PR `--pr` left open
             report.write_text(f"FINISH: MERGED\n\n# {branch} → {BASE}\n\nPull request #{done['number']} was "
                               f"merged on GitHub" + (f" at {done['mergedAt']}" if done.get("mergedAt") else "") + ".\n")
             finish_cleanup(branch)
             print(f"{branch}: pull request #{done['number']} is merged into {BASE}; the branch is done")
             return
+    if scope_blocked:
+        stop("OPEN SCOPE", "FINISH: OPEN SCOPE. Triage these issues or rerun with `--accept-open-scope`.\n\n"
+             + "\n".join(open_scope))
     where = branch_worktree(branch)
     temp = None
     kept = worktree_base() / f"_finish-{slug}"
@@ -4476,6 +4626,9 @@ def cmd_finish(branch, pr_only=False):
                 stop("FAIL", f"checks.sh fails on {branch} after syncing with {BASE}:\n\n```\n{tail}\n```")
             state["checked"] = tip
             state_file.write_text(json.dumps(state, indent=2))
+        if state.get("accepted_open_scope", []) != open_scope:
+            state["accepted_open_scope"] = open_scope
+            state_file.write_text(json.dumps(state, indent=2))
         verdict = None
         # PR comments need the reviewer's triage even with feature_review off.
         if CONFIG.get("feature_review", True) or state.get("pr_comments"):
@@ -4489,8 +4642,7 @@ def cmd_finish(branch, pr_only=False):
                 review.unlink(missing_ok=True)
                 temp = None  # keep the worktree for the reviewer
                 print(f"{branch}: synced and checked; start the feature review: "
-                      f"`factory/bin/job feature-review {branch}`, then run `job finish {branch}"
-                      + (" --pr" if pr_only else "") + "` again")
+                      f"`factory/bin/job feature-review {branch}`, then run `{finish_command}` again")
                 return
             if verdict != "VERDICT: PASS":
                 stop("REVIEW", f"The feature review asks for changes; see `factory/jobs/_features/{slug}-review.md`."
@@ -4499,7 +4651,7 @@ def cmd_finish(branch, pr_only=False):
             run(["git", "push", "origin", branch], cwd=where)
             prs = gh_json("pr", "list", "--head", branch, "--base", BASE, "--state", "open", "--json", "number,body")
             previous = (prs[0].get("body") or "") if prs else None
-            body = feature_pr_body(branch, previous)
+            body = feature_pr_body(branch, previous, open_scope)
             number = prs[0]["number"] if prs else gh("pr", "create", "--base", BASE, "--head", branch,
                                                       "--title", f"chore(factory): merge {branch}", "--body",
                                                       body).strip().rsplit("/", 1)[-1]
@@ -4516,7 +4668,7 @@ def cmd_finish(branch, pr_only=False):
                     if missed and verdict:
                         stop("COMMENTS", f"The feature review left PR comments untriaged: {', '.join(missed)}. "
                                          f"See `{listing}`; triage them in `factory/jobs/_features/{slug}-review.md` "
-                                         f"(`## PR comments`), then run `job finish {branch} --pr` again.")
+                                         f"(`## PR comments`), then run `{finish_command}` again.")
                     state.update({"worktree": where, "tip": tip, "reviewed": tip, "pr_comments": str(listing),
                                   "pr_comments_untriaged": untriaged})
                     state_file.write_text(json.dumps(state, indent=2))
@@ -4527,7 +4679,7 @@ def cmd_finish(branch, pr_only=False):
                                       f"see `{listing}`. Not merged.\n")
                     print(f"{branch}: pull request #{number} has {len(untriaged)} untriaged comment(s) ({listing}); "
                           f"start the feature review on them: `factory/bin/job feature-review {branch}`, then run "
-                          f"`job finish {branch}" + (" --pr" if pr_only else "") + "` again")
+                          f"`{finish_command}` again")
                     return
                 if comments:
                     triaged = f"; its {len(comments)} comment(s) are triaged ({listing})"
@@ -4537,7 +4689,7 @@ def cmd_finish(branch, pr_only=False):
                                   + (", reviewed" if CONFIG.get("feature_review", True) else "")
                                   + f"; pull request {url} opened at {now()}, not merged{triaged}.\n")
                 print(f"{branch}: pull request {url} is open{triaged}; merge it on GitHub. When reviewers have "
-                      f"commented, run `job finish {branch} --pr` again to triage their comments")
+                      f"commented, run `{finish_command}` again to triage their comments")
                 return
             finish_ci(state, state_file, number, tip, stop)
             gh("pr", "merge", str(number), f"--{CONFIG['merge_method']}")
@@ -4550,7 +4702,8 @@ def cmd_finish(branch, pr_only=False):
             remove_worktree(temp, check=False)
     report.write_text(f"FINISH: MERGED\n\n# {branch} → {BASE}\n\nSynced, checked"
                       + (", reviewed" if CONFIG.get("feature_review", True) else "")
-                      + f" and merged at {now()}.\n")
+                      + f" and merged at {now()}.\n"
+                      + ("\n## Open scope accepted for this release\n\n" + "\n".join(open_scope) + "\n" if open_scope else ""))
     finish_cleanup(branch)
     print(f"{branch}: merged into {BASE}")
 
@@ -4629,6 +4782,8 @@ def cmd_feature_review(branch):
         die(f"run `job finish {branch}` first: it syncs and checks the branch")
     state = json.loads(state_file.read_text())
     lines = ["Mode: final (every ticket of the feature is done)."]
+    if pending := state.get("accepted_open_scope"):
+        lines = ["Mode: final. The operator accepted these open cut-scope issues for this release:\n" + "\n".join(pending)]
     notes = feature_file(branch, "-integration.md")
     if notes.exists():
         lines.append(f"Integration notes from the mid-feature reviews: {notes}.")
@@ -5211,6 +5366,9 @@ def merge_summary(job, rough):
     if job.get("follow_ups"):
         lines += ["", "**Follow-ups**"] + [f"- {f['title']}" + (f" ({f['issue']})" if f.get("issue") else "")
                                            for f in job["follow_ups"]]
+    if job.get("cut_scope"):
+        lines += ["", "**Not done in this job**"] + [
+            f"- {ticket_ref(item['issue'])}: {item['title']}" for item in job["cut_scope"]]
     if rough:
         lines += ["", "**Not a clean run:** " + "; ".join(rough) + "."
                   + (" A retro runs and writes factory/jobs/" + job["id"] + "/retro.md." if retro_reason(job) else "")]
@@ -7383,8 +7541,9 @@ def main(argv):
             cmd_rewind(resolve(args[0]), args[1], sys.stdin.read())
         elif cmd == "route-set" and len(args) >= 2:
             cmd_route_set(resolve(args[0]), args[1:])
-        elif cmd == "finish" and len([a for a in args if a != "--pr"]) == 1:
-            cmd_finish(next(a for a in args if a != "--pr"), pr_only="--pr" in args)
+        elif cmd == "finish" and len([a for a in args if a not in {"--pr", "--accept-open-scope"}]) == 1:
+            cmd_finish(next(a for a in args if a not in {"--pr", "--accept-open-scope"}),
+                       pr_only="--pr" in args, accept_open_scope="--accept-open-scope" in args)
         elif cmd == "feature-review" and len([a for a in args if a != "--mid"]) == 1:
             branch = next(a for a in args if a != "--mid")
             cmd_mid_review(branch) if "--mid" in args else cmd_feature_review(branch)

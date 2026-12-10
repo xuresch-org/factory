@@ -64,7 +64,8 @@ It beats the issue where they disagree.
 
 - **ACCEPT** when the request is clear, fits the project, and can be built and
   reviewed as one pull request. If it is too big, accept a smaller first slice
-  that is useful on its own, and say what you left out. If it is vague but the
+  that is useful on its own, and list what you cut under
+  `## Left out of scope`. If it is vague but the
   code makes the sensible reading obvious, accept that reading and say so.
 - **NEEDS-INFO** when a decision only the author can make blocks the work, and
   the code doesn't answer it. Ask the fewest questions that unblock it, each
@@ -100,6 +101,9 @@ For ACCEPT, also size it, before you write the Scope:
     and its tests, each importer or exporter, the CLI and the native UI. The
     spec writer cuts it into slices, and parallel builders build them.
   - **Rescope** when a smaller first slice is useful on its own (as above).
+    Cut only what is really separate from the slice or needs the owner's
+    decision before anyone builds it; work that is only too large stays in
+    Scope or goes into a SPLIT.
   - **NEEDS-INFO** when it is too big and doesn't divide cleanly, or a split
     would need a decision first. Ask the author to narrow it or to split the
     ticket.
@@ -180,10 +184,15 @@ For ACCEPT, only when the issue brings in a term the project doesn't use yet:
 `- <term>: <where it would appear>; existing words checked: <list>`.
 Leave the section out otherwise.
 
+## Left out of scope
+For ACCEPT with RESCOPED: yes: one bullet per piece of what the issue asked
+for that this job won't build, as
+`- <what was asked>: <why cut>: <open question>`.
+Use no colon followed by a space in the reason or question.
+
 ## Follow-ups
-For ACCEPT with RESCOPED: yes, or a REJECT that names work worth doing
-separately: one bullet per piece of work you left out that should become its
-own ticket, as `- <short imperative title>: <what to check and why it matters>`.
+Observations only: separate work you noticed that the issue didn't ask for,
+as `- <short imperative title>: <what to check and why it matters>`.
 Write "None." when there is nothing.
 ```
 
@@ -198,15 +207,21 @@ Write "None." when there is nothing.
   title, so the PR's title too.
 <!-- include: summary-guidance -->
 - `RESCOPED: yes` when your Scope differs from what the issue asked for.
+- Each `## Left out of scope` bullet is ordered work, so it is never lost:
+  the factory files it at once as a `needs-triage` sub-issue of this issue,
+  with your open question in its body, and the owner decides whether it gets
+  built. Write the open question as the decision the owner has to make
+  before anyone builds it ("Should a failed export retry, and how often?"),
+  answerable without reading this job.
 - `## Follow-ups` are suggestions for the approver, who checks each on the
   final change and decides what reaches its decision; the factory files
   nothing from intake. They stand in your intake comment, so they stay
   visible when the job stops before approval, and a human can still pull
   one back into this ticket.
 - List only real, separate work under `## Follow-ups`, not what you merely
-  mention in Why. When a piece belongs to what the ticket asks for and only
-  size argues for leaving it out, keep it or SPLIT instead of a follow-up.
-  Work whose change lies only in protected paths is no follow-up (the
+  mention in Why. A piece the issue asks for goes under
+  `## Left out of scope`, never under `## Follow-ups`.
+- Work whose change lies only in protected paths goes in neither list (the
   factory can't build it): name it in Why as a change for a human.
 - The factory posts everything below the header as a comment on the issue, so
   write it for the issue's author: plain, short, and polite.
