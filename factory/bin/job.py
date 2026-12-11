@@ -3622,6 +3622,10 @@ def cut_scope_key(parent, title):
     return hashlib.sha256(f"{parent}\0{normalized}".encode()).hexdigest()
 
 
+def with_ticket_branch(body, branch):
+    return f"**Branch:** {branch}\n\n{body}" if branch != BASE else body
+
+
 def file_cut_scope(job):
     path = job_dir(job["id"]) / "intake.md"
     parent, branch = job["issue"], jbase(job)
@@ -3652,8 +3656,7 @@ def file_cut_scope(job):
             feature_flags = ["--milestone", milestone]
     for key, (title, why, question) in pending.items():
         body = f"Part of {ticket_ref(parent)}.\n\n## Why it was cut\n\n{why}\n\n## Open question\n\n{question}"
-        if branch != BASE:
-            body = f"**Branch:** {branch}\n\n{body}"
+        body = with_ticket_branch(body, branch)
         if GITHUB:
             flags = [arg for label in dict.fromkeys([LABELS["returned"], *labels]) for arg in ("--label", label)]
             url = gh("issue", "create", *flags, *feature_flags, "--title", title, "--body", body).strip()
@@ -3781,7 +3784,40 @@ def follow_up_sources(job, at_merge):
         yield job_dir(job["id"]) / "decision.md", None
 
 
+FOLLOW_UP_DEFAULT_BRANCH = "<!-- factory:follow-up-default-branch -->"
+
+
+def follow_up_branch_note(job):
+    branch = jbase(job)
+    if branch == BASE:
+        return ""
+    if GITHUB:
+        run(["git", "fetch", "--prune", "--no-tags", "origin"])
+    ref = f"refs/remotes/origin/{branch}" if GITHUB else f"refs/heads/{branch}"
+    tip = run(["git", "rev-parse", "--verify", "-q", ref], check=False).stdout.strip()
+    if not tip:
+        return f"The original branch `{branch}` has been deleted."
+    # A branch still at the job's fork point may simply be waiting for its first merge.
+    merged = tip != job.get("fork_point") and run(
+        ["git", "merge-base", "--is-ancestor", tip, ref_of(BASE)], check=False).returncode == 0
+    if not merged:
+        if GITHUB:
+            merged = merged_feature_pr(branch, tips=(tip,))
+        else:
+            report = feature_file(branch, ".md")
+            merged = first_line(report) == "FINISH: MERGED" and header(report).get("FEATURE HEAD") == tip
+    if merged:
+        return f"The original branch `{branch}` has already been merged into `{BASE}`."
+    return ""
+
+
 def file_follow_up(job, title, body):
+    if note := follow_up_branch_note(job):
+        body = f"{note} This follow-up targets the factory's default base branch (`{BASE}`).\n\n{body}"
+        if not GITHUB:
+            body = f"{FOLLOW_UP_DEFAULT_BRANCH}\n\n{body}"
+    else:
+        body = with_ticket_branch(body, jbase(job))
     if GITHUB:
         url = gh("issue", "create", "--label", LABELS["returned"],
                  *(["--label", FACTORY_LABEL] if FACTORY_LABEL else []), "--title", title,
@@ -5095,7 +5131,8 @@ def cmd_finish(branch, pr_only=False, accept_open_scope=False):
     finally:
         if temp:
             remove_worktree(temp, check=False)
-    report.write_text(f"FINISH: MERGED\n\n# {branch} → {BASE}\n\nSynced, checked"
+    report.write_text("FINISH: MERGED\n" + (f"FEATURE HEAD: {tip}\n" if not GITHUB else "")
+                      + f"\n# {branch} → {BASE}\n\nSynced, checked"
                       + (", reviewed" if CONFIG.get("feature_review", True) else "")
                       + f" and merged at {now()}.\n"
                       + ("\n## Open scope accepted for this release\n\n" + "\n".join(open_scope) + "\n" if open_scope else ""))
@@ -5103,14 +5140,15 @@ def cmd_finish(branch, pr_only=False, accept_open_scope=False):
     print(f"{branch}: merged into {BASE}")
 
 
-def merged_feature_pr(branch):
+def merged_feature_pr(branch, *, tips=None):
     """The merged pull request from <branch> into the base ({number, mergedAt}),
     when the branch has nothing on origin after it; else None. A branch that got
     new commits after an earlier merged PR isn't done."""
     prs = gh_json("pr", "list", "--head", branch, "--base", BASE, "--state", "merged",
                   "--json", "number,headRefOid,mergedAt")
-    tips = [run(["git", "rev-parse", "--verify", "-q", ref], check=False).stdout.strip()
-            for ref in (f"refs/remotes/origin/{branch}", f"refs/heads/{branch}")]
+    if tips is None:
+        tips = [run(["git", "rev-parse", "--verify", "-q", ref], check=False).stdout.strip()
+                for ref in (f"refs/remotes/origin/{branch}", f"refs/heads/{branch}")]
     for pr in prs:
         head = pr.get("headRefOid")
         if not head or all(not t or t == head or run(["git", "merge-base", "--is-ancestor", t, head],
@@ -5279,6 +5317,8 @@ def ticket_directive(issue, name):
     """A `**<Name>:** value` line in the ticket, or (local) in its feature's spec.md."""
     value = directive(issue.get("body"), name)
     if value is None and not GITHUB:
+        if name == "Branch" and FOLLOW_UP_DEFAULT_BRANCH in (issue.get("body") or "").splitlines():
+            return None
         spec = ticket_path(issue["number"]).parent.parent / "spec.md"
         if spec.exists():
             value = directive(spec.read_text(), name)

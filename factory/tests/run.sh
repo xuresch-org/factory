@@ -370,6 +370,7 @@ elif cmd == ["issue", "close"]:  # close-fail: GitHub refuses
     save(f"issue-{args[2]}.json", i)
 elif cmd == ["pr", "create"]:
     save("pr.json", {"number": 7, "url": "https://github.com/o/r/pull/7", "headRefName": opt("--head"), "title": opt("--title"),
+                     "baseRefName": opt("--base"),
                      "state": "OPEN", "isDraft": "--draft" in args, "statusCheckRollup": [], "body": opt("--body")})
     print("https://github.com/o/r/pull/7")
 elif cmd == ["pr", "list"]:  # --state open (default), merged or all
@@ -412,7 +413,7 @@ elif cmd == ["pr", "merge"]:
     sha = MAIN_SHA
     if (d / "merge-updates-base").exists():
         sha = head()
-        subprocess.run(["git", "push", (d / "../origin.git").resolve(), f"{sha}:refs/heads/master"],
+        subprocess.run(["git", "push", (d / "../origin.git").resolve(), f"{sha}:refs/heads/{pr['baseRefName']}"],
                        check=True, capture_output=True)
     pr["state"], pr["mergedHead"], pr["mergeCommit"] = "MERGED", head(), {"oid": sha}; save("pr.json", pr)
 else:
@@ -453,14 +454,15 @@ gh_pr_set() {  # gh_pr_set <python statement on pr>: edit the fake's pr.json
 }
 
 gh_to_gate() {  # gh_to_gate <issue> [<file> <content>...]: create .. gate on GitHub, PR pushed
-  local id; id=$(J create "$1") || return 1; shift  # the build commits y.txt, or the files given
+  local id base; id=$(J create "$1") || return 1; shift  # the build commits y.txt, or the files given
+  base=$(field "$id" "d['base']") || return 1
   intake "$id" "${GH_TEST_RISK:-low}" "${GH_TEST_SURFACES:-none}"
   factory/bin/route "$id" >/dev/null && J advance "$id" spec >/dev/null || return 1
   echo "# Spec" > "factory/jobs/$id/spec.md"; J advance "$id" build >/dev/null || return 1
   (( $# )) || set -- y.txt y
   while (( $# )); do mkdir -p ".worktrees/$id/$(dirname "$1")"; build_commit "$id" "$1" "$2"; shift 2; done
   (cd ".worktrees/$id" && git push -q -u origin "factory/$id" 2>/dev/null &&
-   gh pr create --draft --base master --head "factory/$id" --title "feat: t" --body b >/dev/null) || return 1
+   gh pr create --draft --base "$base" --head "factory/$id" --title "feat: t" --body b >/dev/null) || return 1
   ready "$id"; J advance "$id" gate >/dev/null || return 1
   echo "$id"
 }
@@ -5608,6 +5610,75 @@ t_approver_bugs_share_one_issue_and_dedupe() {
   job_set "$id" "d.pop('follow_ups')" &&
   jobpy "j.create_follow_ups(j.load('$id'), at_merge=True)" &&
   check "open issue markers prevent a second bundle" "[$(grep -c '^issue create' "$GH_LOG")]" "[1]"
+}
+
+t_bundled_follow_up_keeps_feature_branch() {
+  new_gh_repo bundled-feature; set_config feature_review_every 0
+  gh_issue 1 Parent '**Branch:** feature/p'
+  local id next
+  id=$(gh_to_merging 1) || return 1
+  touch "$GH/merge-updates-base"
+  printf '\n## Follow-ups\n- fix(ui): Restore the old label: seen at `x.txt:1`.\n' >> "factory/jobs/$id/decision.md"
+  J merge "$id" >/dev/null &&
+  check "bundle names the parent job's feature branch" "$(cat "$GH/issue-2.json")" '**Branch:** feature/p' &&
+  gh issue edit 2 --remove-label needs-triage --add-label ready-for-agent &&
+  next=$(J create 2) &&
+  [[ $(field "$next" "d['base'], d['base_ref']") == "('feature/p', 'origin/feature/p')" ]]
+}
+
+t_bundled_follow_up_falls_back_after_feature_merge_or_deletion() {
+  local scenario id next body
+  for scenario in merged deleted; do
+    new_gh_repo "bundled-$scenario"; gh_issue 1 Parent '**Branch:** feature/p'
+    id=$(J create 1) || return 1
+    git switch -qc feature/p && printf p > p.txt && commit_all &&
+    git push -q origin feature/p && git switch -q master || return 1
+    if [[ $scenario == merged ]]; then
+      # The merged PR is necessary to detect a squash merge with the branch still on origin.
+      git merge -q --squash feature/p >/dev/null && git commit -qm 'feat: squash p' &&
+      git push -q origin master &&
+      gh pr create --head feature/p --base master --title 'feat: add p' >/dev/null &&
+      gh pr merge 7 --squash || return 1
+    else
+      # Delete at origin without pruning the checkout's existing remote-tracking ref.
+      git --git-dir=../origin.git update-ref -d refs/heads/feature/p &&
+      git show-ref --verify -q refs/remotes/origin/feature/p || return 1
+    fi
+    printf 'APPROVE\n\n## Follow-ups\n- fix(ui): Restore the old label: seen at `x.txt:1`.\n' > "factory/jobs/$id/decision.md"
+    jobpy "j.create_follow_ups(j.load('$id'), at_merge=True)" || return 1
+    body=$(cat "$GH/issue-2.json") &&
+    [[ $body != *'**Branch:**'* ]] &&
+    check "bundle explains the $scenario branch" "$body" "$scenario" &&
+    check "bundle explicitly targets the default" "$body" 'default base branch (`master`)' &&
+    gh issue edit 2 --remove-label needs-triage --add-label ready-for-agent &&
+    next=$(J create 2) &&
+    [[ $(field "$next" "d['base']") == master ]] || return 1
+  done
+}
+
+t_local_follow_up_branch_and_default() {
+  new_repo local-follow-up-branch; ticket 01 Parent; set_config feature_review false merge_method '"squash"'
+  printf '# Feature\n\n**Branch:** feature/p\n' > .scratch/f/spec.md
+  commit_all
+  local id next issue
+  id=$(J create f/01) || return 1
+  git switch -q feature/p && printf p > p.txt && commit_all && git switch -q master || return 1
+  printf 'APPROVE\n\n## Follow-ups\n- fix(ui): Restore the old label: seen at `x.txt:1`.\n' > "factory/jobs/$id/decision.md"
+  jobpy "j.create_follow_ups(j.load('$id'), at_merge=True)" || return 1
+  issue=$(printf '%s\n' .scratch/f/issues/02-*.md)
+  check "local bundle names the feature branch" "$(cat "$issue")" '**Branch:** feature/p' || return 1
+  printf '\n- fix(ui): Restore the old button: seen at `x.txt:2`.\n' >> "factory/jobs/$id/decision.md"
+  job_set "$id" "d['stage'] = 'merged'"
+  sed -i -E 's/Status:\*\* (ready-for-agent|needs-triage)/Status:** done/' .scratch/f/issues/01-t.md "$issue"
+  J finish feature/p >/dev/null &&
+  ! git merge-base --is-ancestor feature/p master || return 1
+  jobpy "j.create_follow_ups(j.load('$id'), at_merge=True)" || return 1
+  issue=$(printf '%s\n' .scratch/f/issues/03-*.md)
+  ! rg -q '^\*\*Branch:' "$issue" &&
+  check "local bundle explains the squash merge" "$(cat "$issue")" 'has already been merged' &&
+  sed -i 's/Status:\*\* needs-triage/Status:** ready-for-agent/' "$issue" &&
+  next=$(J create f/03) &&
+  [[ $(field "$next" "d['base']") == master ]]
 }
 
 t_new_approver_bug_replaces_a_closed_bundle() {
