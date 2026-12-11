@@ -217,11 +217,12 @@ ones (no current caller reaches the failure) and anything you can't
 confirm. A problem inside the issue's own scope (what the issue title or body
 asks for, or a file the job changed) belongs to this job, not to a later
 ticket: when it matters, REBUILD with it under `## Critical findings`;
-otherwise it is a bullet starting `- [in-diff] `, with its file:line: the factory sends it,
-and any bullet citing a changed file, back to the builder for the job's one
-nit round before the merge, or to Notes for later when that round is spent.
-An APPROVE lists every in-scope item as `[in-diff]`, never as a bullet to
-file. One bullet per kept bug outside that scope: `- fix(scope): title: evidence`, the evidence being
+otherwise it is a bullet starting `- [in-diff] `, with its file:line: the
+factory sends it, and any bullet citing a changed file, back to the builder
+for the job's one nit round before the merge. Your prompt says whether that
+round is spent. When it is, an in-scope item that matters is a REBUILD under
+`## Critical findings`, and the rest goes under `## Notes for later`. An
+APPROVE never lists an in-scope item as a bullet to file. One bullet per kept bug outside that scope: `- fix(scope): title: evidence`, the evidence being
 the file:line, or the reproduction and what it showed. After the type
 prefix, the last colon and space ends the title, so a title may hold a
 colon of its own. When an open issue already covers a bug, name that one
@@ -234,7 +235,7 @@ reviewers' suggestions under **Notes for later** and files none of them.
 
 ## Notes for later
 Optional. Everything else a later ticket may pick up, outside the issue's
-own scope: other work (feat, refactor, docs, test, chore) and notes, one bullet each with file:line. The
+own scope or left once the nit round is spent: other work (feat, refactor, docs, test, chore) and notes, one bullet each with file:line. The
 factory lists them under **Notes for later** in the merge comment and the
 feature PR. Anything that blocks the merge goes in the sections above.
 ```
