@@ -92,16 +92,23 @@ def _transition(stage, reason, *effects, legacy_target=None):
     return Decision("advance", reason, stage, effects + (Effect("finish"),), legacy_target)
 
 
-def _rewind(job, target, max_rounds):
+def _rewind(job, target, max_rounds, facts):
     if target not in {"intake", "spec", "build"}:
         return Decision("refuse", "rewind to intake, spec or build")
-    if job["stage"] not in REWINDABLE:
+    from_merge = job["stage"] == "merging" and target == "build"
+    if from_merge:
+        if facts.merged:
+            return Decision("refuse", "the pull request is already merged" if job.get("pr")
+                            else "the branch is already merged")
+    elif job["stage"] not in REWINDABLE:
         return Decision("refuse", f'{job["id"]} is in {job["stage"]}; '
                         f'only {", ".join(sorted(REWINDABLE))} jobs can be rewound')
-    allowance = max(job["round_limit"], job["round"] + max_rounds)
+    allowance = max(job["round_limit"], job["round"] + (1 if from_merge else max_rounds))
     effects = (Effect("reset_after_feedback", (allowance,)),)
     if target == "build":
         effects += (Effect("next_round"), Effect("sync_with_base"))
+    if from_merge and facts.nits:
+        effects += (Effect("open_nit_round", (facts.nits,)),)
     return Decision("rewind", "the operator requested a rewind", target, effects)
 
 
@@ -328,7 +335,7 @@ def decide(job, facts=None, *, target=None, intent="advance", max_rounds=0):
     """Use the same decision for advice and application. A target is a check,
     except for explicit operator actions such as rejection and rewind."""
     if intent == "rewind":
-        return _rewind(job, target, max_rounds)
+        return _rewind(job, target, max_rounds, facts or Facts())
     old = job["stage"]
     if target is not None and not legal_target(old, target):
         return Decision("refuse", f'{job["id"]}: {old} → {target} is not a legal transition')

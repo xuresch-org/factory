@@ -191,6 +191,9 @@ from pathlib import Path
 if sys.argv[2] == "worker-start":
     (Path(os.environ["PROOF_TEST_ROOT"]) / "prompt").write_text(sys.stdin.read())
     print(json.dumps({"ok": True, "result": {"dispatchId": "test-dispatch"}}))
+elif sys.argv[2] == "send":
+    (Path(os.environ["PROOF_TEST_ROOT"]) / "message").write_text(sys.argv[sys.argv.index("--body") + 1])
+    print(json.dumps({"ok": True, "result": {"messageId": "test-message"}}))
 else:
     print(json.dumps({"ok": True, "result": {"stage": "settled"}}))
 """)
@@ -204,6 +207,19 @@ else:
         path = self.fake / name
         path.write_text(f"#!{sys.executable}\n{source.lstrip()}")
         path.chmod(0o755)
+
+    def install_checkout_only_push_hook(self):
+        hooks = self.root / "hooks"
+        hooks.mkdir()
+        self.git("config", "core.hooksPath", hooks)
+        hook = hooks / "pre-push"
+        hook.write_text('#!/bin/sh\nwhile read -r local_ref sha remote_ref remote_sha; do\n'
+                        '    if [ "$sha" != "$(git rev-parse HEAD)" ]; then\n'
+                        '        echo "check out the commit being pushed" >&2\n'
+                        '        exit 1\n'
+                        '    fi\n'
+                        'done\n')
+        hook.chmod(0o755)
 
     def spec(self, kind, extra=""):
         (self.folder / "spec.md").write_text(f"## Main claim\nKind: {kind}\n{extra}")
@@ -219,6 +235,12 @@ else:
 
     def next(self):
         return factory.next_approve(self.job, 1)[0]
+
+    def start_approver(self):
+        with patch.object(factory, "base_preflight", return_value=None), \
+                patch.object(factory, "job_brief", return_value=self.folder / "approver.md"), \
+                patch.object(factory, "open_default_questions", return_value=None):
+            factory.start_worker(self.job, "approver", "")
 
     @staticmethod
     def finish(job, stage, _reason):
@@ -370,7 +392,12 @@ else:
         (self.repo / "staged").touch()
         self.git("add", "staged")
         staged = self.git("diff", "--cached", "--name-only")
-        factory.record_proof(self.job)
+        self.install_checkout_only_push_hook()
+        rejected = subprocess.run([self.real_git, "push", "origin", f"{self.head}:refs/heads/job"],
+                                  cwd=self.repo, capture_output=True, text=True)
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn("check out the commit being pushed", rejected.stderr)
+        self.start_approver()
         tip = self.git("rev-parse", proof.REF, cwd=self.remote)
         paths = self.git("ls-tree", "-r", "--name-only", tip, cwd=self.remote).splitlines()
         prefix = f"{self.job['id']}/{self.head[:7]}"
@@ -381,6 +408,7 @@ else:
         self.assertEqual(self.git("diff", "--cached", "--name-only"), staged)
         body = (self.root / "pr-body").read_text()
         self.assertIn("Existing PR description", body)
+        self.assertEqual(body.count("<!-- factory:proof -->"), 1)
         self.assertIn(f"**PROVEN** on `{self.head[:7]}`", body)
         self.assertIn(f"Before: differs ({self.base})", body)
         self.assertIn("| Before | After |", body)
@@ -402,14 +430,72 @@ else:
         folder = self.report("PROVEN", evidence="- `after-1-home.png` — New page")
         (folder / "after-1-home.png").write_bytes(b"image")
         (self.root / "reject-push").touch()
+        self.start_approver()
+        self.assertIn(proof.TEXT_FALLBACK, (self.root / "prompt").read_text())
+        fallback = (self.root / "pr-body").read_text()
+        self.assertEqual(fallback.count("<!-- factory:proof -->"), 1)
+        self.assertIn(f"**PROVEN** on `{self.head[:7]}`", fallback)
+        self.assertIn("`proof/after-1-home.png` (local only)", fallback)
+        self.assertNotIn("![New page]", fallback)
+        self.assertIn(f"statuses/{self.head} -f context=factory/proof -f state=success",
+                      (self.root / "statuses").read_text())
+        with patch.object(factory, "next_steps", side_effect=lambda _: []), \
+                patch.object(factory, "check_comments", return_value=False), \
+                patch.object(factory, "comments_tell", return_value=None):
+            tell = ("tell", proof.TEXT_FALLBACK)
+            with patch.object(factory, "busy", return_value="merge in progress"):
+                self.assertNotIn(tell, factory.steps_and_comments(self.job))
+            self.assertIn(tell, factory.steps_and_comments(self.job))
+            self.job = factory.jobfiles.load_job(factory.JOBS, self.job["id"])
+            self.assertNotIn(tell, factory.steps_and_comments(self.job))
         factory.record_proof(self.job)
         self.job.pop("proof")
         self.config["proof_evidence"] = "off"
         factory.record_proof(self.job)
+        self.assertNotIn("evidence_fallback", self.job["proof"])
         body = (self.root / "pr-body").read_text()
         self.assertEqual(body.count("<!-- factory:proof -->"), 1)
         self.assertIn("`proof/after-1-home.png` (local only)", body)
         self.assertEqual((self.root / "pushes").read_text().count("push "), 1)
+
+    def test_approver_knows_whether_the_nit_round_is_spent(self):
+        self.spec("none")
+        self.start_approver()
+        self.assertIn("has not spent its nit round", (self.root / "prompt").read_text())
+        self.job["nit_round"] = {"round": 1, "items": {}}
+        self.start_approver()
+        with patch.object(factory, "job_brief", return_value=self.folder / "approver.md"):
+            factory.cmd_send(self.job, "approver", "Continue approval.")
+        for path in ("prompt", "message"):
+            content = (self.root / path).read_text()
+            self.assertIn("nit round is already spent", content)
+            self.assertIn("REBUILD with `## Critical findings`", content)
+            self.assertIn("`## Notes for later`", content)
+
+    def test_approver_sees_fallback_even_if_a_github_post_fails(self):
+        self.spec("new")
+        folder = self.report("PROVEN", evidence="- `after-1-home.png` — New page")
+        (folder / "after-1-home.png").write_bytes(b"image")
+        (self.root / "reject-push").touch()
+        for failure in ("reject-pr-edit", "reject-status"):
+            with self.subTest(failure=failure):
+                marker = self.root / failure
+                marker.touch()
+                self.start_approver()
+                saved = factory.jobfiles.load_job(factory.JOBS, self.job["id"])
+                self.assertTrue(saved["proof"]["evidence_fallback"])
+                self.assertTrue(saved["proof"]["publication_pending"])
+                self.assertIn(proof.TEXT_FALLBACK, (self.root / "prompt").read_text())
+                with patch.object(factory, "next_steps", side_effect=lambda _: []), \
+                        patch.object(factory, "check_comments", return_value=False), \
+                        patch.object(factory, "comments_tell", return_value=None):
+                    self.assertIn(("tell", proof.TEXT_FALLBACK), factory.steps_and_comments(self.job))
+                    marker.unlink()
+                    factory.record_proof(self.job)
+                    self.assertTrue(self.job["proof"]["evidence_fallback"])
+                    self.assertNotIn("publication_pending", self.job["proof"])
+                    self.assertNotIn(("tell", proof.TEXT_FALLBACK), factory.steps_and_comments(self.job))
+                self.job.pop("proof")
 
     def test_failed_publication_is_eligible_for_retry(self):
         self.spec("new")
@@ -446,6 +532,7 @@ else:
             old, _ = branch.publish("12-old", self.head, [path])
         recent, _ = branch.publish("17-proof", self.head, [path])
         self.assertEqual(self.git("rev-parse", f"{recent}^", cwd=self.remote), old)
+        self.install_checkout_only_push_hook()
         self.assertEqual(branch.prune(7), 1)
         tip = self.git("rev-parse", proof.REF, cwd=self.remote)
         self.assertEqual(self.git("rev-list", "--count", tip, cwd=self.remote), "1")

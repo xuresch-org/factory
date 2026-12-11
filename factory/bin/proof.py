@@ -13,6 +13,7 @@ import jobfiles
 
 CONTEXT = "factory/proof"
 REF = "refs/heads/factory-evidence"
+TEXT_FALLBACK = "Proof evidence fell back to text on the PR. See proof/proof.md for local evidence."
 IMAGE = re.compile(r"\.(?:png|jpe?g|webp|gif)$", re.I)
 VIDEO = re.compile(r"\.(?:webm|mp4)$", re.I)
 EVIDENCE = re.compile(r"^- `([\w.-]+)`\s*(?:—|-|:)\s*(.+)$", re.M)
@@ -115,7 +116,8 @@ class EvidenceBranch:
             commit = self.commit(tip, add, f"chore(evidence): add proof for {head[:7]}")
             if commit == tip:
                 break
-            push = self.git("push", "origin", f"{commit}:{REF}", check=False)
+            # The evidence commit contains media and has no working checkout for the project hook.
+            push = self.git("push", "--no-verify", "origin", f"{commit}:{REF}", check=False)
             if push.returncode == 0:
                 break
             # A competing append (or branch creation) can race this push.
@@ -152,7 +154,7 @@ class EvidenceBranch:
         history = "\n".join(f"Factory-Evidence-Job: {when} {job_id}"
                             for job_id, when in sorted(latest.items()) if when >= cutoff)
         commit = self.commit(tip, remove, f"chore(evidence): prune old proof files\n\n{history}", orphan=True)
-        self.git("push", f"--force-with-lease={REF}:{tip}", "origin", f"{commit}:{REF}")
+        self.git("push", "--no-verify", f"--force-with-lease={REF}:{tip}", "origin", f"{commit}:{REF}")
         return len({path.split("/", 1)[0] for path in drop})
 
 

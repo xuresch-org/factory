@@ -516,6 +516,10 @@ live on the orphan branch `factory-evidence` (config.json `proof_evidence:
 `factory/proof` status is the factory's own, never a CI check: don't read it
 as CI or make it a required check.
 See `factory/bin/job evidence-prune <days>` in INSTALL.md when the evidence branch needs pruning.
+When `job start <id> approver` or `job next` prints `Proof evidence fell back
+to text on the PR` (a `tell:` line `job next` shows once), the PR has the verdict and
+steps but no screenshots: tell the user in your next message that the
+screenshots are missing from the PR and sit in the job's `proof/` folder.
 
 **approve.** `job start <id> approver`, and `advance <id> needs-human` after an
 ESCALATE, first check that the branch merges with the base. On a conflict they
@@ -531,6 +535,15 @@ When the approver returns, read `decision.md`'s first line:
   `[in-diff]` bullets or name files in the job's diff and the nit round is
   still open to the job, it prints `build (round <N>),
   address the items in round-<N>/nits.md` instead: a nit round as above.
+  - When the user wants the approver's follow-ups done in this job instead
+    of filed after the merge: stop `job merge` if it runs, then `job rewind
+    <id> build` with their words on stdin, as in **Changing course**. From
+    `merging` it drops the approval and opens the next build round (counted
+    toward `max_rounds`) with the `## Follow-ups` bullets as its items. At
+    the round limit it grants one more round: the user's ask is the owner
+    action that pays for it. It refuses once the PR merged. When another
+    command holds the job (a `job merge`, say), it waits briefly, then
+    refuses naming the holder: let that finish or stop it, and rewind again.
   - The CI wait can take up to `merge_ci_wait_minutes` (`ci_wait_minutes`,
     default 30, when unset or null): run `job merge` as a background command. When it exits, read its full output, then
     always run `factory/bin/job next <id>` before you do anything else with
