@@ -204,7 +204,9 @@ stack caches per checkout is rebuilt per job unless it is shared here. See
   the committed files from the PR. The PR head stays at the reviewed commit.
   The factory needs permission to push the branch and publish a commit status.
   Use `"off"` for a text-only Proof section, which also applies if the push
-  fails. Evidence stays in the job folder on the local tracker. Keep
+  fails. The push skips the project's git hooks (`--no-verify`): the
+  evidence commit holds only media and is never checked out, so a pre-push
+  hook that validates the pushed commit can't run on it. Evidence stays in the job folder on the local tracker. Keep
   `factory/proof` out of the repository's required status checks.
   To remove evidence for jobs whose last upload is older than a given number
   of days, run `factory/bin/job evidence-prune <days>`. This rewrites the

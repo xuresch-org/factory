@@ -124,7 +124,10 @@ means the app or the scenario couldn't run: note it, judge the claim from the
 rest of the evidence, and escalate only for a reason this brief already
 names. A BLOCKED proof is not a `Not seen in a browser` line. No proof.md
 means the step was skipped (`Kind: none`, `proof: "off"`, an inline spec or
-a job from before the step), which needs no mention.
+a job from before the step), which needs no mention. When your prompt says `Proof
+evidence fell back to text on the PR`, the PR shows the proof without its
+screenshots: say so in the Summary's Proof bullet, so the human knows they are
+only in the job's `proof/` folder.
 
 **Spec conflicts.** A review note `Spec conflict: <criterion> vs <criterion>`
 means the spec can't be met as written: ESCALATE, quote both criteria, and
@@ -204,18 +207,21 @@ reproduction>: <impact>; <the outcome the fix must reach>`. They stay out
 of `## Follow-ups`.
 
 ## Follow-ups
-Optional. Real bugs outside this job's diff, and small problems inside it
+Optional. Real bugs outside this job's scope, and small problems inside it
 marked `[in-diff]`: the one list the factory acts on, and reviewers file
 nothing themselves. Intake's and the reviewers'
 `## Follow-ups` are leads for it. Check each lead, and each bug of your
 own, on the final reviewed commit: read the code at file:line or run a
 targeted reproduction. Drop duplicates, items already fixed, speculative
 ones (no current caller reaches the failure) and anything you can't
-confirm. A critical problem in the diff is a REBUILD. A non-critical one is
-a bullet starting `- [in-diff] `, with its file:line: the factory sends it,
+confirm. A problem inside the issue's own scope (what the issue title or body
+asks for, or a file the job changed) belongs to this job, not to a later
+ticket: when it matters, REBUILD with it under `## Critical findings`;
+otherwise it is a bullet starting `- [in-diff] `, with its file:line: the factory sends it,
 and any bullet citing a changed file, back to the builder for the job's one
 nit round before the merge, or to Notes for later when that round is spent.
-One bullet per kept bug outside the diff: `- fix(scope): title: evidence`, the evidence being
+An APPROVE lists every in-scope item as `[in-diff]`, never as a bullet to
+file. One bullet per kept bug outside that scope: `- fix(scope): title: evidence`, the evidence being
 the file:line, or the reproduction and what it showed. After the type
 prefix, the last colon and space ends the title, so a title may hold a
 colon of its own. When an open issue already covers a bug, name that one
@@ -227,8 +233,8 @@ whose decision has no `## Follow-ups`, the factory lists intake's and the
 reviewers' suggestions under **Notes for later** and files none of them.
 
 ## Notes for later
-Optional. Everything else a later ticket may pick up: other work (feat,
-refactor, docs, test, chore) and notes, one bullet each with file:line. The
+Optional. Everything else a later ticket may pick up, outside the issue's
+own scope: other work (feat, refactor, docs, test, chore) and notes, one bullet each with file:line. The
 factory lists them under **Notes for later** in the merge comment and the
 feature PR. Anything that blocks the merge goes in the sections above.
 ```

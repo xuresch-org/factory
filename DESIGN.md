@@ -390,7 +390,7 @@ pauses the job after that step as `ready-for-human`. The human reviews the
 file, edits it if they want (the edit is binding and marked as theirs), and
 resumes it, sends feedback to redo the step, or rejects it. `job rewind`
 sends a running job back to intake, spec or build with feedback, keeping its
-branch and archiving the old files; `job route-set` pins the builder or a
+branch and archiving the old files, also after an APPROVE until the PR merges; `job route-set` pins the builder or a
 reviewer for one job.
 
 **Jobs can target other branches.** A `**Branch:** <name>` line in the ticket,
