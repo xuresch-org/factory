@@ -5521,6 +5521,76 @@ t_approver_in_diff_follow_ups_return_to_builder() {
   check "approval must run again" "$(field "$id" "d.get('approve_carried')")" "None"
 }
 
+t_rewind_merging_keeps_approver_follow_ups() {
+  new_gh_repo rewind-merging; gh_issue 1 Parent
+  local id d before out
+  id=$(gh_to_merging 1) || return 1
+  d="factory/jobs/$id"
+  J advance "$id" merging >/dev/null || return 1
+  printf '\n## Follow-ups\n- [in-diff] Adjust the cards.\n- fix(ui): Restore the label: seen at `y.txt:1`.\n' >> "$d/decision.md"
+  before=$(cat "$d/job.json")
+  jobpy "
+import os, subprocess
+j.COMMAND = 'merge'
+j.load('$id')
+out = subprocess.run(['factory/bin/job', 'rewind', '$id', 'build'], input='Adjust the cards.',
+                     capture_output=True, text=True, timeout=3)
+assert out.returncode != 0 and 'merge in progress since' in out.stderr, out
+assert f'(pid {os.getpid()})' in out.stderr, out
+" || return 1
+  [[ $(cat "$d/job.json") == "$before" && ! -e "$d/feedback-1.md" ]] || return 1
+  gh_pr_set 'pr["state"] = "MERGED"'
+  if out=$(printf 'Adjust the cards.\n' | J rewind "$id" build 2>&1); then return 1; fi
+  check "refuses an already merged PR" "$out" "the pull request is already merged" &&
+  [[ $(cat "$d/job.json") == "$before" && ! -e "$d/feedback-1.md" ]] || return 1
+  gh_pr_set 'pr["state"] = "OPEN"'
+  jobpy "
+import os
+job = j.load('$id')
+pid = os.getppid()
+job['ci_wait'] = dict(pid=pid, start=j.proc_start(pid), head=job['review_head'], since=j.now())
+j.save(job)
+" || return 1
+  printf 'Keep the shortened label.\n' | J rewind "$id" build >/dev/null &&
+  [[ $(field "$id" "d['stage'], d['round'], d['round_limit'], d.get('approved')") == "('build', 2, 3, None)" ]] &&
+  check "an older merge waiter keeps its marker" "$(field "$id" "'ci_wait' in d")" "True" &&
+  cmp -s "$d/decision.md" "$d/round-1/decision.md" &&
+  check "both follow-ups become build items" "$(cat "$d/round-2/nits.md")" \
+    $'approver 1: [in-diff] Adjust the cards.\n- approver 2: fix(ui): Restore the label: seen at `y.txt:1`.' &&
+  check "next includes the build items and operator feedback" "$(J next "$id")" \
+    "Push any fixes. Also address the feedback in feedback-1.md." || return 1
+  built "$id" ""
+  if out=$(J advance "$id" gate 2>&1); then return 1; fi
+  check "requires answers in build.md" "$out" "doesn't answer approver 1, approver 2"
+}
+
+t_rewind_merging_at_round_limit() {
+  new_gh_repo rewind-merge-limit; gh_issue 1 Parent; set_config max_rounds 1
+  local id out
+  id=$(gh_to_merging 1) && J advance "$id" merging >/dev/null || return 1
+  if out=$(printf 'Adjust the cards.\n' | J rewind "$id" build 2>&1); then return 1; fi
+  check "rewind uses the remaining budget" "$out" "the job has reached its round limit" &&
+  [[ $(field "$id" "d['stage'], d['round'], d['round_limit'], d['approved']['round']") == "('merging', 1, 1, 1)" ]]
+}
+
+t_rewind_while_merge_waits_for_ci() {
+  new_gh_repo rewind-merge-ci; gh_issue 1 Parent; set_config ci_wait_minutes 0.1
+  local id d
+  id=$(gh_to_merging 1) || return 1
+  d="factory/jobs/$id"
+  gh_pr_set "pr['statusCheckRollup'] = [{'name': 'lint', 'status': 'IN_PROGRESS', 'conclusion': ''}]"
+  factory/bin/job merge "$id" > ../merge.out 2>&1 & local pid=$!
+  for _ in $(seq 50); do grep -q '^.*: waiting for CI on PR #7' ../merge.out && break; sleep 0.1; done
+  check "merge is waiting for CI" "$(J next "$id")" "wait: job merge (pid $pid) waiting for CI" &&
+  printf 'Adjust the cards.\n' | J rewind "$id" build >/dev/null || return 1
+  gh_pr_set "pr['statusCheckRollup'] = [{'name': 'lint', 'status': 'COMPLETED', 'conclusion': 'SUCCESS'}]"
+  wait "$pid" &&
+  check "the earlier merge exits" "$(cat ../merge.out)" "this merge was for round 1" &&
+  [[ $(field "$id" "d['stage'], d['round'], d.get('ci_wait')") == "('build', 2, None)" &&
+     ! -e "$d/round-2/merge-ci.md" ]] &&
+  ! grep -q '^pr merge' "$GH_LOG"
+}
+
 t_approver_bugs_share_one_issue_and_dedupe() {
   new_gh_repo bundled-bugs; gh_issue 1 Parent; gh_issue 8 Existing 'Already tracked.'
   gh_issue 6 'fix(api): Reject the unknown route' 'Reproduced at `routes.py:1`. Follow-up of #1.'

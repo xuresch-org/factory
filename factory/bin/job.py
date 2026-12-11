@@ -2706,9 +2706,7 @@ def observe_transition(job, target=None, *, reading=None, review_ci=None):
             fixes = section(decision, "Critical findings") if line == "REBUILD" else None
             nits = {}
             if line == "APPROVE" and job.get("follow_up_mode") == "bundle":
-                items = [render_follow_up(title, why) for title, why in follow_ups(decision)
-                         if in_diff_follow_up(job, title, why)]
-                nits = {f"approver {n}": item for n, item in enumerate(dict.fromkeys(items), 1)}
+                nits = approver_items(job, decision)
             return facts(report=line, dirty=dirty, head=head, critical_findings=fixes, proof=record["state"], nits=nits)
         return facts(report=line, proof=record["state"])
     if stage == "merging":
@@ -3704,6 +3702,12 @@ def in_diff_follow_up(job, title, why):
     return title.casefold().startswith("[in-diff] ") or addresses_diff(job, f"{title} {why}")
 
 
+def approver_items(job, path, *, all_follow_ups=False):
+    items = (render_follow_up(title, why) for title, why in follow_ups(path)
+             if all_follow_ups or in_diff_follow_up(job, title, why))
+    return {f"approver {n}": item for n, item in enumerate(dict.fromkeys(items), 1)}
+
+
 def follow_up_context(title, body):
     """A title with minor wording differences needs a shared file to match."""
     words = tuple(word for word in follow_up_title(title).split() if word not in {"a", "an", "the", "in", "on"})
@@ -4618,8 +4622,15 @@ def cmd_resume(job, note=""):
 
 
 def cmd_rewind(job, target, text):
+    if holder := busy(job):
+        raise Refused(f"{job['id']}: {holder}; try again when it finishes")
     old = job["stage"]
-    decision = lifecycle.decide(job, target=target, intent="rewind", max_rounds=CONFIG["max_rounds"])
+    facts = None
+    if old == "merging" and target == "build":
+        merged = is_merged(job)
+        items = {} if merged else approver_items(job, job_dir(job["id"]) / "decision.md", all_follow_ups=True)
+        facts = lifecycle.Facts(merged=merged, nits=items)
+    decision = lifecycle.decide(job, facts, target=target, intent="rewind", max_rounds=CONFIG["max_rounds"])
     require(decision.action == "rewind", decision.reason)
     target = decision.stage
     if not text.strip():
@@ -4663,6 +4674,12 @@ def cmd_rewind(job, target, text):
         job.pop("slice_finish_pending", None)
         for role in ("intake", "spec"):
             (job.get("dispatch") or {}).pop(role, None)
+    if old == "merging":
+        job.pop("approve_carried", None)
+        # Older merge waiters only check the stage when they resume. Keep their
+        # marker so the new round cannot return to merging before they exit.
+        if (job.get("ci_wait") or {}).get("round") == job["round"]:
+            job.pop("ci_wait", None)
     apply_effects(job, decision)
     reopened = []
     if target == "build":
@@ -6073,13 +6090,15 @@ def merge_ci(job):
     check within the grace period); ("recoverable", why) when a check failed;
     ("escalate", why) when checks were still pending after merge_ci_wait_minutes;
     ("gone", why) when another command moved the job on during the wait."""
+    round_number = job["round"]
     head = git(job, "rev-parse", "HEAD").stdout.strip()
     minutes = CONFIG.get("merge_ci_wait_minutes")
     if minutes is None:
         minutes = CONFIG.get("ci_wait_minutes", 30)
     print(f"{job['id']}: waiting for CI on PR #{job['pr']} ({head[:7]}), up to "
           f"{minutes} min", flush=True)
-    job["ci_wait"] = {"pid": os.getpid(), "start": proc_start(os.getpid()), "since": now(), "head": head}
+    job["ci_wait"] = {"pid": os.getpid(), "start": proc_start(os.getpid()),
+                      "since": now(), "head": head, "round": round_number}
     save(job)
     grace = ci_grace(job)
     with unlocked(job):  # `job queue`, `job next` and the other jobs go on meanwhile
@@ -6088,15 +6107,19 @@ def merge_ci(job):
     if grace is not None and ci["verdict"] == "NONE":
         ci["no_ci"] = True
     total = ci["waited"]
-    while ci["verdict"] == "FAIL" and job["stage"] == "merging" and (rerun := rerun_failed(job, ci)):  # a flaky check shouldn't cost a builder round: FAIL only when it fails twice
+    while (ci["verdict"] == "FAIL" and job["stage"] == "merging" and job["round"] == round_number
+           and (rerun := rerun_failed(job, ci))):
         print(f"{job['id']}: CI failed ({', '.join(ci['failing'])}); rerunning once and waiting", flush=True)
         with unlocked(job):
             ci = wait_for_ci(job, head, rerun, wait_minutes=minutes, wait_for_failed_runs=True)
         total += ci["waited"]
     ci["waited"] = total
-    job.pop("ci_wait", None)
-    if job["stage"] != "merging":  # moved on while we waited: a human merged the PR, say
+    if (job.get("ci_wait") or {}).get("pid") == os.getpid():
+        job.pop("ci_wait")
         save(job)
+    if job["round"] != round_number:
+        return ("gone", f"{job['id']} moved to round {job['round']}; this merge was for round {round_number}")
+    if job["stage"] != "merging":
         return ("gone", f"{job['id']} is {job['stage']} now; nothing more to merge")
     record_ci(job, head, ci)
     where = f"round-{job['round']}/merge-ci.md"
@@ -7539,6 +7562,8 @@ def build_message(job):
     elif active_nits(job):
         msg = (f"Address the items in round-{n}/nits.md. In build.md under `## Nits`, answer each as "
                "`- <item>: fixed: <reason>` or `- <item>: disagree: <reason>`. Push any fixes.")
+        if before.get("stage") == "merging" and feedback:
+            msg += f" Also address the feedback in {feedback[-1].name}."
     elif (rd / "merge-back.md").exists():
         msg = f"Read round-{n}/merge-back.md and base-sync.md, fix it, and update build.md."
     elif (before.get("stage") == "approve"
@@ -8062,7 +8087,7 @@ def main(argv):
         elif cmd == "resume" and len(args) == 1:
             cmd_resume(resolve(args[0]), optional_stdin())
         elif cmd == "rewind" and len(args) == 2:
-            cmd_rewind(resolve(args[0]), args[1], sys.stdin.read())
+            cmd_rewind(load(resolve_id(args[0], lock_others=False), wait=False), args[1], sys.stdin.read())
         elif cmd == "route-set" and len(args) >= 2:
             cmd_route_set(resolve(args[0]), args[1:])
         elif cmd == "finish" and len([a for a in args if a not in {"--pr", "--accept-open-scope"}]) == 1:
