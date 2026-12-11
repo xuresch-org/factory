@@ -100,12 +100,10 @@ def _rewind(job, target, max_rounds, facts):
         if facts.merged:
             return Decision("refuse", "the pull request is already merged" if job.get("pr")
                             else "the branch is already merged")
-        if not rounds_left(job):
-            return Decision("refuse", "the job has reached its round limit")
     elif job["stage"] not in REWINDABLE:
         return Decision("refuse", f'{job["id"]} is in {job["stage"]}; '
                         f'only {", ".join(sorted(REWINDABLE))} jobs can be rewound')
-    allowance = job["round_limit"] if from_merge else max(job["round_limit"], job["round"] + max_rounds)
+    allowance = max(job["round_limit"], job["round"] + (1 if from_merge else max_rounds))
     effects = (Effect("reset_after_feedback", (allowance,)),)
     if target == "build":
         effects += (Effect("next_round"), Effect("sync_with_base"))

@@ -5530,13 +5530,15 @@ t_rewind_merging_keeps_approver_follow_ups() {
   printf '\n## Follow-ups\n- [in-diff] Adjust the cards.\n- fix(ui): Restore the label: seen at `y.txt:1`.\n' >> "$d/decision.md"
   before=$(cat "$d/job.json")
   jobpy "
-import os, subprocess
+import os, subprocess, time
 j.COMMAND = 'merge'
 j.load('$id')
+start = time.monotonic()
 out = subprocess.run(['factory/bin/job', 'rewind', '$id', 'build'], input='Adjust the cards.',
-                     capture_output=True, text=True, timeout=3)
+                     capture_output=True, text=True, timeout=5)
 assert out.returncode != 0 and 'merge in progress since' in out.stderr, out
 assert f'(pid {os.getpid()})' in out.stderr, out
+assert time.monotonic() - start >= j.LOCK_WAIT_SECONDS, out
 " || return 1
   [[ $(cat "$d/job.json") == "$before" && ! -e "$d/feedback-1.md" ]] || return 1
   gh_pr_set 'pr["state"] = "MERGED"'
@@ -5566,11 +5568,10 @@ j.save(job)
 
 t_rewind_merging_at_round_limit() {
   new_gh_repo rewind-merge-limit; gh_issue 1 Parent; set_config max_rounds 1
-  local id out
+  local id
   id=$(gh_to_merging 1) && J advance "$id" merging >/dev/null || return 1
-  if out=$(printf 'Adjust the cards.\n' | J rewind "$id" build 2>&1); then return 1; fi
-  check "rewind uses the remaining budget" "$out" "the job has reached its round limit" &&
-  [[ $(field "$id" "d['stage'], d['round'], d['round_limit'], d['approved']['round']") == "('merging', 1, 1, 1)" ]]
+  printf 'Adjust the cards.\n' | J rewind "$id" build >/dev/null &&
+  [[ $(field "$id" "d['stage'], d['round'], d['round_limit'], d.get('approved')") == "('build', 2, 2, None)" ]]
 }
 
 t_rewind_while_merge_waits_for_ci() {

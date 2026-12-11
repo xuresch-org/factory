@@ -682,14 +682,14 @@ def job_dir(job_id):
 # read-only commands (next, queue, summary, worker, tracker, dispatch without an
 # id) don't wait for it: after LOCK_WAIT_SECONDS they read the job without the
 # lock, report "merge in progress since HH:MM (pid N)", and never save it. The
-# `sync` also stops waiting at the deadline and skips its write. Other
+# `sync` and `rewind` also stop waiting at the deadline. Other
 # commands say whom they wait for, then wait.
 
 _locks = {}
 _admission_lock = None
 _busy = {}  # job id -> the lock holder, for jobs this process read without the lock
 COMMAND = "job"  # this process's command, for the lock file (main sets it)
-NO_WAIT = False  # main sets it for read-only commands and sync
+NO_WAIT = False  # main sets it for read-only commands, sync and rewind
 LOCK_WAIT_SECONDS = 2
 
 
@@ -2553,13 +2553,23 @@ def record_proof(job):
     record = proof_record(job)
     cleanup_proof_base(job)
     previous = job.get("proof") or {}
-    if not record or record == {key: previous.get(key) for key in record}:
+    if not record:
+        return
+    same = record == {key: previous.get(key) for key in record}
+    if same and not previous.get("publication_pending"):
         return
     try:
-        if record["state"] == "skipped" or publish_proof(job, proof_path(job), record):
-            job["proof"] = record
+        posted = record["state"] == "skipped" or publish_proof(job, proof_path(job), record)
     except (OSError, ValueError, Refused) as e:
         print(f"{job['id']}: couldn't post proof: {e}", file=sys.stderr)
+        posted = False
+    if not posted:
+        if not (record.get("evidence_fallback") or (same and previous.get("evidence_fallback"))):
+            return
+        record.update(evidence_fallback=True, publication_pending=True)
+    if same and record.get("evidence_fallback") and previous.get("evidence_fallback_told"):
+        record["evidence_fallback_told"] = True
+    job["proof"] = record
 
 
 def cmd_evidence_prune(value):
@@ -7187,6 +7197,25 @@ def cmd_start(job, role, extra):
     return start_worker(job, role, extra)
 
 
+def approver_notes(job):
+    notes = []
+    record = job.get("proof") or {}
+    if record.get("evidence_fallback"):
+        notes.append(proof.TEXT_FALLBACK)
+        if record.get("publication_pending"):
+            notes.append("The PR proof update is pending.")
+    if job.get("nit_round"):
+        notes.append("The job's nit round is already spent.")
+    else:
+        notes.append("The job has not spent its nit round.")
+        if not lifecycle.rounds_left(job):
+            notes.append("The job has no rounds left for a nit round.")
+    if not lifecycle.nit_round_available(job):
+        notes.append("For in-scope items, use REBUILD with `## Critical findings` when they need fixing "
+                     "before merge, or put them in `## Notes for later`.")
+    return notes
+
+
 def start_worker(job, role, extra):
     if role == "builder" and job.get("slice_finish_pending"):
         die(f"{job['id']}: finish the slice handoff first (see `job next`)")
@@ -7261,8 +7290,7 @@ def start_worker(job, role, extra):
             require(state != "running", "the prover is still running")
         record_proof(job)
         save(job)
-        if (job.get("proof") or {}).get("evidence_fallback"):
-            lines.append(proof.TEXT_FALLBACK)
+        lines.extend(approver_notes(job))
         if conflict := base_preflight(job):
             return finish_merge_failure(job, conflict)
         refresh_deviation_answers(job)
@@ -7364,6 +7392,7 @@ def cmd_send(job, role, text, *, nudged=False):
     if role == "approver":
         refresh_deviation_answers(job)
         archive_decision(job)
+        text = " ".join([*approver_notes(job), text])
     if role == "prover":
         require(job["stage"] == "approve" and proof_requirement(job)[0],
                 "this job does not need a prover")
@@ -7798,18 +7827,24 @@ def next_steps(job):
 
 
 def steps_and_comments(job):
-    """next_steps, then a `tell:` for new issue comments (checked at most every comment_check_minutes)."""
+    """Return next steps and notices for issue comments and proof evidence."""
     steps = next_steps(job)
+    fallback = False
     if not busy(job):
+        changed = False
         try:
-            if check_comments(job):
-                save(job)
+            changed = check_comments(job)
         except Refused:
             pass  # GitHub unreachable: the next `job next` asks again
+        record = job.get("proof") or {}
+        if record.get("evidence_fallback") and not record.get("evidence_fallback_told"):
+            fallback = record["evidence_fallback_told"] = True
+        if changed or fallback:
+            save(job)
     tell = comments_tell(job)
     if tell:
         steps.append(("tell", tell))
-    if (job.get("proof") or {}).get("evidence_fallback"):
+    if fallback:
         steps.append(("tell", proof.TEXT_FALLBACK))
     return steps
 
@@ -7990,7 +8025,7 @@ def main(argv):
     cmd, args = argv[0], argv[1:]
     global COMMAND, NO_WAIT
     COMMAND = cmd
-    NO_WAIT = cmd in READ_ONLY or cmd == "sync" or (cmd == "dispatch" and len(args) == 2)
+    NO_WAIT = cmd in READ_ONLY or cmd in {"sync", "rewind"} or (cmd == "dispatch" and len(args) == 2)
     try:
         if cmd == "_heavy-wait" and len(args) in (3, 4, 5):
             job_id, role, seconds, *details = args
@@ -8087,7 +8122,7 @@ def main(argv):
         elif cmd == "resume" and len(args) == 1:
             cmd_resume(resolve(args[0]), optional_stdin())
         elif cmd == "rewind" and len(args) == 2:
-            cmd_rewind(load(resolve_id(args[0], lock_others=False), wait=False), args[1], sys.stdin.read())
+            cmd_rewind(resolve(args[0], lock_others=False), args[1], sys.stdin.read())
         elif cmd == "route-set" and len(args) >= 2:
             cmd_route_set(resolve(args[0]), args[1:])
         elif cmd == "finish" and len([a for a in args if a not in {"--pr", "--accept-open-scope"}]) == 1:
