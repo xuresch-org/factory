@@ -3729,8 +3729,9 @@ def follow_up_context(title, body):
 
 
 def open_parent_follow_ups(job):
-    """Find open tracker issues that reference the parent, including existing manual tickets."""
+    """Find open follow-up candidates on the job's target branch."""
     parent = str(job["issue"])
+    branch = jbase(job)
     if GITHUB:
         issues = gh_api_list("repos/{owner}/{repo}/issues?state=open&per_page=100")
         reference = rf"(?<![\w/&#])#{re.escape(parent)}\b|/issues/{re.escape(parent)}\b"
@@ -3744,6 +3745,8 @@ def open_parent_follow_ups(job):
                 or issue.get("state", "").upper() != "OPEN"):
             continue
         body = issue.get("body") or ""
+        if (directive(body, "Branch") or BASE) != branch:
+            continue
         key = str(issue["number"])
         by_number[int(key.rsplit("/", 1)[-1])] = key
         for key in re.findall(r"<!-- factory:follow-up ([0-9a-f]{64}) -->", body):
@@ -3791,12 +3794,11 @@ def follow_up_branch_note(job):
     branch = jbase(job)
     if branch == BASE:
         return ""
-    if GITHUB:
-        run(["git", "fetch", "--prune", "--no-tags", "origin"])
+    fetched = not GITHUB or run(["git", "fetch", "--prune", "--no-tags", "origin"], check=False).returncode == 0
     ref = f"refs/remotes/origin/{branch}" if GITHUB else f"refs/heads/{branch}"
     tip = run(["git", "rev-parse", "--verify", "-q", ref], check=False).stdout.strip()
     if not tip:
-        return f"The original branch `{branch}` has been deleted."
+        return f"The original branch `{branch}` has been deleted." if fetched else ""
     # A branch still at the job's fork point may simply be waiting for its first merge.
     merged = tip != job.get("fork_point") and run(
         ["git", "merge-base", "--is-ancestor", tip, ref_of(BASE)], check=False).returncode == 0
@@ -3811,13 +3813,16 @@ def follow_up_branch_note(job):
     return ""
 
 
-def file_follow_up(job, title, body):
+def follow_up_preamble(job):
     if note := follow_up_branch_note(job):
-        body = f"{note} This follow-up targets the factory's default base branch (`{BASE}`).\n\n{body}"
+        preamble = f"{note} This follow-up targets the factory's default base branch (`{BASE}`).\n\n"
         if not GITHUB:
-            body = f"{FOLLOW_UP_DEFAULT_BRANCH}\n\n{body}"
-    else:
-        body = with_ticket_branch(body, jbase(job))
+            preamble = f"{FOLLOW_UP_DEFAULT_BRANCH}\n\n{preamble}"
+        return preamble
+    return with_ticket_branch("", jbase(job))
+
+
+def file_follow_up(job, title, body):
     if GITHUB:
         url = gh("issue", "create", "--label", LABELS["returned"],
                  *(["--label", FACTORY_LABEL] if FACTORY_LABEL else []), "--title", title,
@@ -3885,7 +3890,8 @@ def create_bundled_follow_up(job, decision):
     markers = "\n".join(f"<!-- factory:follow-up {key} -->" for key in (bundle_key, *unmatched))
     created = bool(unmatched and not bundle_ref)
     if created:
-        bundle_ref = file_follow_up(job, bundle_title, f"{markers}\n\n{origin}\n\n{checklist}")
+        preamble = follow_up_preamble(job)
+        bundle_ref = file_follow_up(job, bundle_title, f"{preamble}{markers}\n\n{origin}\n\n{checklist}")
     elif unmatched:
         TICKETS.comment(bundle_ref, f"{markers}\n\n{checklist}")
     if bundle_ref and (bundled or unmatched):
@@ -3941,6 +3947,7 @@ def create_follow_ups(job, at_merge=False):
         return []
     existing, by_context, by_number = open_parent_follow_ups(job)
     created = []
+    preamble = None
     for key, (title, why, source) in pending.items():
         contexts = follow_up_context(title, why)
         ref, explicit = matching_follow_up(key, title, why, existing, by_context, by_number)
@@ -3952,8 +3959,10 @@ def create_follow_ups(job, at_merge=False):
             refs.add(explicit)
             continue
         if not ref:
+            if preamble is None:
+                preamble = follow_up_preamble(job)
             why = why[:1].upper() + why[1:]
-            body = f"<!-- factory:follow-up {key} -->\n\n{origin}\n\n{why}".rstrip()
+            body = f"{preamble}<!-- factory:follow-up {key} -->\n\n{origin}\n\n{why}".rstrip()
             ref = file_follow_up(job, title, body)
             created.append(f"{ref}: {title}")
         for context in contexts:

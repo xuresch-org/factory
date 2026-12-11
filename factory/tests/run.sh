@@ -5628,17 +5628,21 @@ t_bundled_follow_up_keeps_feature_branch() {
 
 t_bundled_follow_up_falls_back_after_feature_merge_or_deletion() {
   local scenario id next body
-  for scenario in merged deleted; do
+  for scenario in merged deleted reused; do
     new_gh_repo "bundled-$scenario"; gh_issue 1 Parent '**Branch:** feature/p'
     id=$(J create 1) || return 1
     git switch -qc feature/p && printf p > p.txt && commit_all &&
     git push -q origin feature/p && git switch -q master || return 1
-    if [[ $scenario == merged ]]; then
+    if [[ $scenario != deleted ]]; then
       # The merged PR is necessary to detect a squash merge with the branch still on origin.
       git merge -q --squash feature/p >/dev/null && git commit -qm 'feat: squash p' &&
       git push -q origin master &&
       gh pr create --head feature/p --base master --title 'feat: add p' >/dev/null &&
       gh pr merge 7 --squash || return 1
+      if [[ $scenario == reused ]]; then
+        git switch -q feature/p && printf q > q.txt && commit_all &&
+        git push -q origin feature/p && git switch -q master || return 1
+      fi
     else
       # Delete at origin without pruning the checkout's existing remote-tracking ref.
       git --git-dir=../origin.git update-ref -d refs/heads/feature/p &&
@@ -5646,7 +5650,11 @@ t_bundled_follow_up_falls_back_after_feature_merge_or_deletion() {
     fi
     printf 'APPROVE\n\n## Follow-ups\n- fix(ui): Restore the old label: seen at `x.txt:1`.\n' > "factory/jobs/$id/decision.md"
     jobpy "j.create_follow_ups(j.load('$id'), at_merge=True)" || return 1
-    body=$(cat "$GH/issue-2.json") &&
+    body=$(cat "$GH/issue-2.json") || return 1
+    if [[ $scenario == reused ]]; then
+      check "commits after a merged PR keep the feature active" "$body" '**Branch:** feature/p' || return 1
+      continue
+    fi
     [[ $body != *'**Branch:**'* ]] &&
     check "bundle explains the $scenario branch" "$body" "$scenario" &&
     check "bundle explicitly targets the default" "$body" 'default base branch (`master`)' &&
@@ -5654,6 +5662,49 @@ t_bundled_follow_up_falls_back_after_feature_merge_or_deletion() {
     next=$(J create 2) &&
     [[ $(field "$next" "d['base']") == master ]] || return 1
   done
+}
+
+t_follow_up_dedupe_respects_branch() {
+  new_gh_repo bundled-dedupe-branch
+  gh_issue 1 Parent '**Branch:** feature/p'
+  gh_issue 2 'fix(ui): Restore the old label' 'Seen at `x.txt:1`. Follow-up of #1.'
+  gh_issue 3 'Feature issue' '**Branch:** feature/p'
+  gh_issue 4 'Older default branch bundle' 'Follow-up of #1.'
+  local id bundle_key bundle
+  id=$(J create 1) || return 1
+  git switch -q feature/p && printf p > p.txt && commit_all &&
+  git push -q origin feature/p && git switch -q master || return 1
+  bundle_key=$(jobpy "print(j.follow_up_key('1', 'factory job $id bug bundle'))") || return 1
+  gh_issue_set 4 "i['body'] += '\n<!-- factory:follow-up $bundle_key -->'"
+  job_set "$id" "d['follow_ups'] = [{'title': 'Older bundle', 'issue': '4', 'source_key': '$bundle_key'}]"
+  printf 'APPROVE\n\n## Follow-ups\n- fix(ui): Restore the old label: same failure as #2 at `x.txt:1`.\n- fix(ui): Restore the button: same failure as #3.\n' > "factory/jobs/$id/decision.md"
+  jobpy "j.create_follow_ups(j.load('$id'), at_merge=True)" || return 1
+  bundle=$(cat "$GH/issue-5.json") &&
+  check "same-branch explicit issue gets the evidence" "$(rg '^issue comment 3 ' "$GH_LOG" -A5)" 'Restore the button' &&
+  ! rg -q '^issue comment (2|4) ' "$GH_LOG" &&
+  check "different-branch explicit and context matches leave the bug in the bundle" "$bundle" 'Restore the old label' &&
+  check "replacement bundle targets the feature branch" "$bundle" '**Branch:** feature/p' &&
+  [[ $bundle != *'Restore the button'* ]]
+}
+
+t_follow_up_fetch_failure_uses_cached_ref_once() {
+  new_gh_repo follow-up-fetch-failure; gh_issue 1 Parent '**Branch:** feature/p'
+  local id
+  id=$(J create 1) || return 1
+  git switch -q feature/p && printf p > p.txt && commit_all &&
+  git push -q origin feature/p && git switch -q master &&
+  git remote set-url origin ../missing-origin.git || return 1
+  job_set "$id" "d['follow_up_mode'] = 'bugs'"
+  printf 'APPROVE\n\n## Follow-ups\n- fix(ui): Restore the old label: seen at `x.txt:1`.\n- fix(db): Repair old rows: seen at `db.py:2`.\n' > "factory/jobs/$id/decision.md"
+  jobpy "
+from unittest.mock import patch
+with patch.object(j, 'run', wraps=j.run) as run:
+    assert len(j.create_follow_ups(j.load('$id'), at_merge=True)) == 2
+    fetches = [call for call in run.call_args_list if call.args[0][:2] == ['git', 'fetch']]
+    assert len(fetches) == 1, fetches
+" &&
+  check "first legacy issue uses the cached feature ref" "$(cat "$GH/issue-2.json")" '**Branch:** feature/p' &&
+  check "second legacy issue uses the same branch" "$(cat "$GH/issue-3.json")" '**Branch:** feature/p'
 }
 
 t_local_follow_up_branch_and_default() {
