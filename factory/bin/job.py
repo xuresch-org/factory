@@ -2530,6 +2530,8 @@ def publish_proof(job, path, record):
                 links = proof.links(url.rsplit("/pull/", 1)[0], commit, prefix, files)
         except (OSError, ValueError, Refused, RuntimeError, subprocess.SubprocessError) as e:
             print(f"{job['id']}: couldn't publish proof evidence, posting text: {e}", file=sys.stderr)
+        if captions and not links:
+            record["evidence_fallback"] = True
     marker = "<!-- factory:proof -->"
     posted = True
     try:
@@ -2550,7 +2552,8 @@ def publish_proof(job, path, record):
 def record_proof(job):
     record = proof_record(job)
     cleanup_proof_base(job)
-    if not record or record == job.get("proof"):
+    previous = job.get("proof") or {}
+    if not record or record == {key: previous.get(key) for key in record}:
         return
     try:
         if record["state"] == "skipped" or publish_proof(job, proof_path(job), record):
@@ -7235,6 +7238,8 @@ def start_worker(job, role, extra):
             require(state != "running", "the prover is still running")
         record_proof(job)
         save(job)
+        if (job.get("proof") or {}).get("evidence_fallback"):
+            lines.append(proof.TEXT_FALLBACK)
         if conflict := base_preflight(job):
             return finish_merge_failure(job, conflict)
         refresh_deviation_answers(job)
@@ -7777,7 +7782,11 @@ def steps_and_comments(job):
         except Refused:
             pass  # GitHub unreachable: the next `job next` asks again
     tell = comments_tell(job)
-    return steps + ([("tell", tell)] if tell else [])
+    if tell:
+        steps.append(("tell", tell))
+    if (job.get("proof") or {}).get("evidence_fallback"):
+        steps.append(("tell", proof.TEXT_FALLBACK))
+    return steps
 
 
 def show_long_heavy_commands(job_id=None):

@@ -220,6 +220,12 @@ else:
     def next(self):
         return factory.next_approve(self.job, 1)[0]
 
+    def start_approver(self):
+        with patch.object(factory, "base_preflight", return_value=None), \
+                patch.object(factory, "job_brief", return_value=self.folder / "approver.md"), \
+                patch.object(factory, "open_default_questions", return_value=None):
+            factory.start_worker(self.job, "approver", "")
+
     @staticmethod
     def finish(job, stage, _reason):
         job["stage"] = stage
@@ -370,7 +376,22 @@ else:
         (self.repo / "staged").touch()
         self.git("add", "staged")
         staged = self.git("diff", "--cached", "--name-only")
-        factory.record_proof(self.job)
+        hooks = self.root / "hooks"
+        hooks.mkdir()
+        self.git("config", "core.hooksPath", hooks)
+        hook = hooks / "pre-push"
+        hook.write_text('#!/bin/sh\nwhile read -r local_ref sha remote_ref remote_sha; do\n'
+                        '    if [ "$sha" != "$(git rev-parse HEAD)" ]; then\n'
+                        '        echo "check out the commit being pushed" >&2\n'
+                        '        exit 1\n'
+                        '    fi\n'
+                        'done\n')
+        hook.chmod(0o755)
+        rejected = subprocess.run([self.real_git, "push", "origin", f"{self.head}:refs/heads/job"],
+                                  cwd=self.repo, capture_output=True, text=True)
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn("check out the commit being pushed", rejected.stderr)
+        self.start_approver()
         tip = self.git("rev-parse", proof.REF, cwd=self.remote)
         paths = self.git("ls-tree", "-r", "--name-only", tip, cwd=self.remote).splitlines()
         prefix = f"{self.job['id']}/{self.head[:7]}"
@@ -381,6 +402,7 @@ else:
         self.assertEqual(self.git("diff", "--cached", "--name-only"), staged)
         body = (self.root / "pr-body").read_text()
         self.assertIn("Existing PR description", body)
+        self.assertEqual(body.count("<!-- factory:proof -->"), 1)
         self.assertIn(f"**PROVEN** on `{self.head[:7]}`", body)
         self.assertIn(f"Before: differs ({self.base})", body)
         self.assertIn("| Before | After |", body)
@@ -402,10 +424,24 @@ else:
         folder = self.report("PROVEN", evidence="- `after-1-home.png` — New page")
         (folder / "after-1-home.png").write_bytes(b"image")
         (self.root / "reject-push").touch()
+        self.start_approver()
+        self.assertIn(proof.TEXT_FALLBACK, (self.root / "prompt").read_text())
+        fallback = (self.root / "pr-body").read_text()
+        self.assertEqual(fallback.count("<!-- factory:proof -->"), 1)
+        self.assertIn(f"**PROVEN** on `{self.head[:7]}`", fallback)
+        self.assertIn("`proof/after-1-home.png` (local only)", fallback)
+        self.assertNotIn("![New page]", fallback)
+        self.assertIn(f"statuses/{self.head} -f context=factory/proof -f state=success",
+                      (self.root / "statuses").read_text())
+        with patch.object(factory, "next_steps", return_value=[]), \
+                patch.object(factory, "check_comments", return_value=False), \
+                patch.object(factory, "comments_tell", return_value=None):
+            self.assertIn(("tell", proof.TEXT_FALLBACK), factory.steps_and_comments(self.job))
         factory.record_proof(self.job)
         self.job.pop("proof")
         self.config["proof_evidence"] = "off"
         factory.record_proof(self.job)
+        self.assertNotIn("evidence_fallback", self.job["proof"])
         body = (self.root / "pr-body").read_text()
         self.assertEqual(body.count("<!-- factory:proof -->"), 1)
         self.assertIn("`proof/after-1-home.png` (local only)", body)
