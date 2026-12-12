@@ -58,6 +58,27 @@
     return { total, wait, work: Math.max(0, total - wait) }
   }
 
+  // Measure completed gaps after an overlap or a report. Parallel gaps share wall-clock time.
+  function stageIdleMs(entry, next) {
+    const timestamp = (e) => e.t ? e.t * 1000 : Date.parse(e.at)
+    const from = timestamp(entry)
+    const to = next ? timestamp(next) : Infinity
+    const intervals = (entry.overlap_waits || [])
+      .filter((w) => Number.isFinite(w.ended) && Number.isFinite(w.resumed))
+      .map((w) => [w.ended * 1000, w.resumed * 1000])
+    if (next && Number.isFinite(entry.ready_at)) intervals.push([entry.ready_at * 1000, to])
+    const completed = intervals.filter(([start, end]) =>
+      Number.isFinite(start) && Number.isFinite(end) && from <= start && start <= end && end <= to)
+    if (!completed.length) return null
+    let idle = 0
+    let previousEnd = from
+    for (const [start, end] of completed.sort((a, b) => a[0] - b[0])) {
+      idle += Math.max(0, end - Math.max(start, previousEnd))
+      previousEnd = Math.max(end, previousEnd)
+    }
+    return idle
+  }
+
   // Verdicts must match the artifact kind and come from the first line.
   const DECLARATIONS = {
     review: /^VERDICT:\p{White_Space}*(PASS|CHANGES)$/u,
@@ -190,7 +211,12 @@
         return JSON.parse(await fetchText(api)).jobs.map((j) => fromHub(j, { repo }))
       },
       async detail(job) {
-        const fresh = fromHub(JSON.parse(await fetchText(`${api}/${encodeURIComponent(job.id)}`)), { repo })
+        const id = encodeURIComponent(job.id)
+        const [summary, history] = await Promise.all([
+          fetchText(`${api}/${id}`).then(JSON.parse),
+          fetchText(`jobs/${id}/job.json`).then((raw) => JSON.parse(raw).history).catch(() => undefined),
+        ])
+        const fresh = fromHub({ ...summary, history: history ?? summary.history }, { repo })
         const files = (fresh.files || []).filter((f) => String(f).endsWith('.md'))
         return { job: fresh, files, firstLine: (f) => verdictLine(fresh, f) ?? firstLines.get(`${fresh.id}/${f}`) }
       },
@@ -198,7 +224,7 @@
     }
   }
 
-  const api = { agentSplit, timesOf, verdictOf, roundArtifactKind, roundOf, fromLocal, fromHub, localAdapter, hubAdapter, links }
+  const api = { agentSplit, timesOf, stageIdleMs, verdictOf, roundArtifactKind, roundOf, fromLocal, fromHub, localAdapter, hubAdapter, links }
   if (typeof module === 'object' && module.exports) module.exports = api
   else root.JobSummary = api
 })(typeof self !== 'undefined' ? self : this)

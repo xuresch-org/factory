@@ -245,9 +245,9 @@ Each line is `<job>: <verb>: <what>`:
 - `wait: overlaps <job> (<file>)`: this job's spec names a file another
   running job has changed, so its builder doesn't start yet (`job start
   <id> builder` refuses with the same reason). It clears by itself once that
-  job merges or leaves build..merging. When a transition prints `overlap
-  changed, run job next <peer>` or the notification says so, run `job next
-  <peer>`: it may name another blocker. Don't work around it; config.json `overlap_wait` turns it off,
+  job merges or leaves build..merging. A blocker that enters `needs-human`
+  can hold the wait for up to one hour. When the overlap notification says
+  `run job next <peer>`, run it: it may name another blocker. Don't work around it; config.json `overlap_wait` turns it off,
   and paths matching `overlap_ignore` (shared docs, say) never cause it.
   `wait: merge after <job>` is the same wait for a spec's `Merge after #N`:
   the planned order, kept until that job merges.
@@ -722,8 +722,10 @@ A job is finished for this run when it reaches `merged`, `rejected`,
 what to do), when one is merged or rejected, and when the base's CI fails after a merge
 (`job main-ci`); `job queue` says `run finished` once when nothing is left to
 start or running. A systemd user timer runs `job stalled` every five minutes
-and notifies the user of a job without a running step for `stall_minutes`;
-during `stall_quiet_hours` it holds them for one morning summary. A stall
+and reports a ready step after `ready_minutes` (3 by default) or a longer
+stall after `stall_minutes`. The Orca channel receives the notice immediately. During
+`stall_quiet_hours`, the other channels get one morning summary of
+persisting stalls and overlap timeouts. A stall
 notice means: run `factory/bin/job next <id>` and do the step it prints. Send no notifications yourself and leave `notify` as it is. If the user asks for phone push, point
 them to the Notifications section of the factory's INSTALL.md (ntfy, the URL in
 an environment variable, never in the repo).

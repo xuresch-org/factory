@@ -3588,10 +3588,19 @@ t_stall_watchdog_checks_codex_background_wait() {
   jobpy "
 import time
 job = j.load('$id')
-future = time.time() + 3600
+started = job['workers']['builder']['at']
+assert j.stall_step(job, started + 1199) is None
+future = started + 3600
 assert j.stall_step(job, future) is None
+report = j.job_dir('$id') / 'build.md'
+report.write_text('STATUS: READY\\n')
+j.os.utime(report, (started + 120, started + 120))
+assert j.step_report(job, 'builder', report, j.entered(job))[0] == 'report'
+assert j.stall_step(job, started + 299) is None
+assert j.stall_step(job, started + 300) == 'build.md is READY, the gate has not started'
+report.unlink()
 j.os.environ['FAKE_WORKER_TAIL'] = '[\"› Ask Codex to do anything\"]'
-assert j.stall_step(job, future) == 'build has no running step'
+assert j.stall_step(job, future) == 'build.md is missing, build has no running worker'
 "
 }
 
@@ -4576,22 +4585,42 @@ t_overlap_clears_when_merged() {
   check "B starts after A merged" "$(J next "$B")" "$B: start: factory/bin/job start $B builder" &&
   check "start works" "$(J start "$B" builder)" "started builder" &&
   check "start keeps the closed wait with its timestamps" \
-    "$(field "$B" "[(w['blocker'], w['path'], w['ended'] >= w['started']) for w in d['history'][-1]['overlap_waits']]")" \
+    "$(field "$B" "[(w['blocker'], w['path'], w['started'] <= w['ended'] <= w['resumed'] == d['workers']['builder']['at']) for w in d['history'][-1]['overlap_waits']]")" \
     "[('$A', 'src/a.ts', True)]" &&
   check "B starts with the file A merged" "$(cat ".worktrees/$B/src/a.ts")" "a2"
 }
 
-t_overlap_wakes_after_escalation_or_rewind() {
+t_overlap_wakes_after_queue_sees_hand_merge() {
+  local A B out inbox; overlap_setup overlap-queue || return 1
+  inbox="$PWD/../notifications"
+  notify_to "[{\"command\":\"cat >> $inbox\"}]"
+  check "records the wait" "$(J next "$B")" "wait: overlaps $A" || return 1
+  git merge --no-ff -qm "merge by hand" "factory/$A" || return 1
+  out=$(J queue) &&
+  check "queue wakes B while holding its lock" "$out" "run job next $B" &&
+  check "queue sends the wake" "$(cat "$inbox")" "run job next $B" &&
+  check "queue persists the closed wait" "$(field "$B" "'ended' in d['history'][-1]['overlap_waits'][0]")" "True" || return 1
+  jobpy "
+from unittest.mock import patch
+waiter = j.jobfiles.load_job(j.JOBS, '$B')
+j.overlap_waits(waiter)[0].pop('ended')
+j.save(waiter)
+with patch.object(j, 'take_lock', return_value=False), patch.object(j, 'notify') as notify:
+    j.refresh_overlap_waits(waiter, j.time.time(), '$A')
+    assert notify.call_count == 1
+    assert 'overlap changed, run job next $B' in notify.call_args.args[1]
+assert 'ended' not in j.overlap_waits(j.jobfiles.load_job(j.JOBS, '$B'))[0]
+"
+}
+
+t_overlap_wakes_after_pause_or_rewind() {
   local A B out inbox case
-  for case in escalation rewind pause; do
+  for case in rewind pause; do
     overlap_setup "overlap-wake-$case" || return 1
     inbox="$PWD/../notifications"
     notify_to "[{\"command\":\"cat >> $inbox\"}]"
     check "records the wait" "$(J next "$B")" "wait: overlaps $A" || return 1
-    if [[ $case == escalation ]]; then
-      printf 'STATUS: BLOCKED\n\n## Blocked\nNeeds human input.\n' > "factory/jobs/$A/build.md"
-      out=$(J advance "$A" needs-human) || return 1
-    elif [[ $case == pause ]]; then
+    if [[ $case == pause ]]; then
       ready "$A"
       set_config max_cost_usd -1
       out=$(J advance "$A" gate) || return 1
@@ -7042,7 +7071,7 @@ MD
   report="factory/jobs/$id/round-1/report.md"
   first=$(cat "$report") || return 1
   [[ $(head -1 "$report") == 'REPORT: 3 contradictions, 1 untested' ]] || return 1
-  [[ $(grep '^## ' "$report") == $'## Summary\n## Claims\n## Changed code\n## Tests for the change\n## Coverage\n## Inputs' ]] || return 1
+  [[ $(grep '^## ' "$report") == $'## Summary\n## Claims\n## Changed code\n## Tests for the change\n## Coverage\n## Stage idle time\n## Inputs' ]] || return 1
   [[ $(sed -n '/^## Summary$/,/^## Claims$/p' "$report" | grep -c '^- ') == 4 ]] || return 1
   check "changed test and file logged" "$first" 'file exists on branch, name found in file, file changed, seen in the gate log' &&
   check "unchanged test and name logged" "$first" 'file exists on branch, name found in file, file unchanged, seen in the gate log' &&
@@ -7415,10 +7444,25 @@ from pathlib import Path
 human, lookalike, factory = json.loads(Path(sys.argv[1]).read_text())["issues/comments"]
 assert human["body"] == "A human comment" and lookalike["user"]["login"] == "alice"
 assert factory["id"] == 13 and factory["user"]["login"] == "op"
-assert factory["body"] == "<!-- factory:report -->\n\n### Factory report\n\nRound 1\n\n" + Path(sys.argv[2]).read_text()
-assert "Round 1\n\nREPORT: claims not checked, 0 untested\n" in factory["body"]
+prefix = "<!-- factory:report -->\n\n### Factory report\n\nRound 1\n\n"
+assert factory["body"].startswith(prefix)
+published = factory["body"].removeprefix(prefix)
+local = Path(sys.argv[2]).read_text()
+assert published.startswith("REPORT: claims not checked, 0 untested\n")
+
+def split_idle(report):
+    evidence, idle_and_inputs = report.split("## Stage idle time\n", 1)
+    idle, inputs = idle_and_inputs.split("## Inputs\n", 1)
+    return evidence + "## Inputs\n" + inputs, idle
+
+published_evidence, published_idle = split_idle(published)
+local_evidence, local_idle = split_idle(local)
+assert published_evidence == local_evidence
+assert "- build (round 1): " in published_idle
+assert "- gate (round 1): " in local_idle
 PY
   review "$id" 1 code CHANGES; J advance "$id" build >/dev/null || return 1
+  check "local report records the closed review interval" "$(cat "factory/jobs/$id/round-1/report.md")" "- review (round 1): " || return 1
   build_commit "$id" FAIL fail && git -C "$wt" push -q || return 1
   ready "$id"
   python3 -c 'print("\n## Acceptance criteria\n1. [x] " + "é" * 66000)' >> "factory/jobs/$id/build.md"
@@ -7859,20 +7903,215 @@ def scan(when):
             lock.close()
         job._locks.clear()
 
-with patch.object(job, "notify") as notify:
+with patch.object(job, "notify_channels", return_value=[{"orca": True}, {"desktop": True}]), \
+        patch.object(job, "send_channel") as send:
     scan(night)
-    notify.assert_not_called()
+    assert send.call_count == 2
+    assert all(call.args[0] == {"orca": True} for call in send.call_args_list)
+    assert all(any(ident in call.args[2] for call in send.call_args_list) for ident in sys.argv[1:])
+    scan(night + 300)
+    assert send.call_count == 2
     scan(morning)
-    assert notify.call_count == 1
-    assert "after quiet hours" in notify.call_args.args[0]
-    assert all(ident in notify.call_args.args[1] for ident in sys.argv[1:])
+    assert send.call_count == 3
+    assert send.call_args.args[0] == {"desktop": True}
+    assert "after quiet hours" in send.call_args.args[1]
+    assert all(ident in send.call_args.args[2] for ident in sys.argv[1:])
     scan(morning + 300)
-    assert notify.call_count == 1
+    assert send.call_count == 3
 for ident in sys.argv[1:]:
     j = job.jobfiles.load_job(job.JOBS, ident)
     assert j["history"][-1]["stall_notice"]["sent"]
     assert j["stage"] == "gate"
 PY
+}
+
+t_stall_ready_reports_and_idle() {
+  new_repo stall-ready; ticket 01 One; commit_all
+  local id; id=$(J create f/01) || return 1
+  intake "$id" low none
+  factory/bin/route "$id" >/dev/null || return 1
+  jobpy "
+import os
+from unittest.mock import patch
+job = j.load('$id')
+report = j.job_dir('$id') / 'intake.md'
+ready = j.entered(job) + 60
+os.utime(report, (ready, ready))
+assert j.stall_step(job, ready + 179) is None
+assert j.stall_step(job, ready + 180) == 'intake.md is ready, job next has not run'
+with patch.dict(j.CONFIG, {'ready_minutes': 1}):
+    assert j.stall_step(job, ready + 60)
+# Exercise the real transition and verify the round report uses its saved mtime.
+decision = j.transition_decision(job, 'spec')
+with patch.object(j.time, 'time', return_value=ready + 210):
+    j.apply_transition(job, decision)
+j.save(job)
+assert job['history'][-2]['ready_at'] == ready
+round_number = job['history'][-2]['round']
+assert j.report_job.idle_times(job['history']) == [f'- intake (round {round_number}): 3.5 min']
+job['stage'] = 'review'
+job['history'][-1].update(stage='review', round=1)
+job['round'] = 1
+job['agents']['reviewers'] = {'code': {'agent': 'codex'}, 'ux': {'agent': 'claude'}}
+rd = j.round_dir(job)
+rd.mkdir(exist_ok=True)
+for lens in ('code', 'ux'):
+    f = rd / f'review-{lens}.md'
+    f.write_text('VERDICT: PASS\\n')
+    os.utime(f, (ready + 220, ready + 220))
+    if lens == 'code':
+        assert j.stall_step(job, ready + 400) is None
+        job['workers'] = {
+            'reviewer-code': {'at': ready + 215, 'dispatch': 'reported'},
+            'reviewer-ux': {'at': ready + 215, 'dispatch': 'unknown'},
+        }
+        def state(dispatch, *, codex):
+            return 'running' if dispatch == 'reported' else None
+        with patch.object(j, 'dispatch_state', side_effect=state):
+            assert j.stall_step(job, ready + 1500) == 'reviews are missing and no reviewer is running'
+        job['workers'] = {}
+assert j.stall_step(job, ready + 400) == 'every review is in, waiting to be collected'
+report = rd / 'report.md'
+report.write_text('REPORT: 0 contradictions, 0 untested\\n\\n## Inputs\\n\\n- Example.\\n')
+with patch.object(j.time, 'time', return_value=ready + 520):
+    job['history'][-1]['ready_at'] = j.ready_report(job, job['history'][-1])[0]
+    job['stage'] = 'approve'
+    j.record_transition(job, 'reviews collected')
+assert '- review (round 1): 5.0 min' in report.read_text()
+assert '## Inputs' in report.read_text()
+"
+}
+
+t_overlap_releases_after_needs_human_hour() {
+  local A B out inbox; overlap_setup overlap-human || return 1
+  inbox="$PWD/../notifications"
+  notify_to "[{\"command\":\"cat >> $inbox\"}]"
+  check "records the wait" "$(J next "$B")" "wait: overlaps $A" || return 1
+  printf 'STATUS: BLOCKED\n\n## Blocked\nNeeds human input.\n' > "factory/jobs/$A/build.md"
+  out=$(J advance "$A" needs-human) || return 1
+  [[ "$out" != *"run job next $B"* ]] || return 1
+  check "waits after escalation" "$(J next "$B")" "wait: overlaps $A" || return 1
+  jobpy "
+from unittest.mock import patch
+blocker, waiter = j.load('$A'), j.jobfiles.load_job(j.JOBS, '$B')
+deadline = j.entered(blocker) + 3600
+assert j.overlap(waiter, now_s=deadline - 1)[0] == '$A'
+assert j.overlap(waiter, now_s=deadline) is None
+with patch.dict(j.CONFIG, {'stall_quiet_hours': ''}):
+    j.cmd_stalled(deadline)
+    waiter = j.jobfiles.load_job(j.JOBS, '$B')
+    [wait] = j.overlap_waits(waiter)
+    assert wait['ended'] == deadline
+    assert wait['end_reason'] == 'needs-human timeout'
+    assert j.stall_step(waiter, deadline + 179) is None
+    reason = j.stall_step(waiter, deadline + 180)
+    assert 'the overlap wait on $A ended at ' in reason
+    assert 'released after 1 h in needs-human' in reason
+    assert reason.endswith('the builder has not started')
+from contextlib import redirect_stdout
+from io import StringIO
+out = StringIO()
+with patch.object(j.time, 'time', return_value=deadline + 180), redirect_stdout(out):
+    j.cmd_next(['$B'])
+assert 'tell: released overlap wait on $A after 1 h in needs-human' in out.getvalue()
+assert 'start: factory/bin/job start $B builder' in out.getvalue()
+out = StringIO()
+with patch.object(j.time, 'time', return_value=deadline + 181), redirect_stdout(out):
+    j.cmd_next(['$B'])
+assert 'tell: released overlap wait' not in out.getvalue()
+" || return 1
+  check "notification explains the timeout" "$(cat "$inbox")" "released overlap wait on $A after 1 h in needs-human, run job next $B"
+}
+
+t_overlap_release_quiet_summary_after_builder_starts() {
+  local A B; overlap_setup overlap-quiet || return 1
+  check "records the wait" "$(J next "$B")" "wait: overlaps $A" || return 1
+  printf 'STATUS: BLOCKED\n\n## Blocked\nNeeds human input.\n' > "factory/jobs/$A/build.md"
+  J advance "$A" needs-human >/dev/null || return 1
+  jobpy "
+from contextlib import redirect_stdout
+from datetime import datetime, timedelta
+from io import StringIO
+from unittest.mock import patch
+blocker = j.jobfiles.load_job(j.JOBS, '$A')
+tomorrow = datetime.now().date() + timedelta(days=1)
+night = datetime.combine(tomorrow, datetime.min.time()).replace(hour=23)
+deadline = night.timestamp()
+morning = (night + timedelta(hours=8)).timestamp()
+blocker['history'][-1]['t'] = deadline - 3600
+j.save(blocker)
+
+def scan(at):
+    try:
+        j.cmd_stalled(at)
+    finally:
+        for lock in j._locks.values():
+            lock.close()
+        j._locks.clear()
+
+refresh = j.refresh_overlap_waits
+def refresh_with_bad_peer(peer, at):
+    if peer['id'] == '$A':
+        raise ValueError('unreadable peer')
+    refresh(peer, at)
+
+with patch.object(j, 'notify_channels', return_value=[{'orca': True}, {'desktop': True}]), patch.object(j, 'send_channel') as send:
+    with patch.object(j, 'refresh_overlap_waits', side_effect=refresh_with_bad_peer):
+        scan(deadline)
+    assert send.call_count == 1 and send.call_args.args[0] == {'orca': True}
+    assert 'released overlap wait on $A after 1 h in needs-human' in send.call_args.args[2]
+    scan(deadline + 180)
+    assert send.call_count == 1
+    waiter = j.jobfiles.load_job(j.JOBS, '$B')
+    with patch.object(j.time, 'time', return_value=deadline + 240):
+        j.note_worker(waiter, 'builder', 'after-release', 'started')
+        assert j.overlap_waits(waiter)[0]['resumed'] == deadline + 240
+        waiter['stage'] = 'needs-human'
+        j.record_transition(waiter, 'builder encountered a separate blocker')
+    j.save(waiter)
+    scan(morning)
+    assert send.call_count == 2 and send.call_args.args[0] == {'desktop': True}
+    assert 'after quiet hours' in send.call_args.args[1]
+    assert 'released overlap wait on $A after 1 h in needs-human' in send.call_args.args[2]
+    scan(morning + 300)
+    assert send.call_count == 2
+
+# Let job next discover a release directly. It should use only its tell output.
+waiter['stage'] = 'build'
+waiter['history'].pop()
+waiter['workers'] = {}
+wait = j.overlap_waits(waiter)[0]
+for key in ('ended', 'resumed', 'end_reason'):
+    wait.pop(key)
+j.save(waiter)
+out = StringIO()
+with patch.object(j.time, 'time', return_value=morning), redirect_stdout(out), patch.object(j, 'notify') as notify:
+    j.main(['next', '$B'])
+    notify.assert_not_called()
+assert '$B: tell: released overlap wait on $A after 1 h in needs-human' in out.getvalue()
+assert 'run job next $B' not in out.getvalue()
+"
+}
+
+t_report_idle_counts_overlap_and_ready_intervals() {
+  new_repo idle-overlap; commit_all
+  jobpy "
+history = [
+    dict(stage='build', round=1, t=1000, ready_at=1480, overlap_waits=[
+        dict(blocker='older', role='builder', ended=1080),
+        dict(blocker='peer', role='builder', ended=1120, resumed=1240),
+    ]),
+    dict(stage='gate', round=1, t=1660),
+]
+assert j.report_job.idle_times(history) == [
+    '- build (round 1), overlap with peer before builder started: 2.0 min',
+    '- build (round 1): 3.0 min',
+]
+del history[0]['ready_at']
+assert j.report_job.idle_times(history) == [
+    '- build (round 1), overlap with peer before builder started: 2.0 min',
+]
+"
 }
 
 t_update_installs_stall_timer() {

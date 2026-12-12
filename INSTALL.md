@@ -220,7 +220,8 @@ stack caches per checkout is rebuilt per job unless it is shared here. See
   names, committed on that job's branch or not yet committed in its worktree.
   `job next` says `wait: overlaps <job> (<file>)` and `job start <job>
   builder` refuses; the wait clears once that job merges or leaves those
-  stages. Paths count when they are backticked or read as repo paths: files
+  stages. A blocker that enters `needs-human` can hold the wait for up to
+  one hour. Paths count when they are backticked or read as repo paths: files
   and directories that exist (not a top-level directory) or new files with a
   directory and an extension; `## Out of scope` is left out. Set it `false`
   to let jobs build on the same files at once.
@@ -534,9 +535,12 @@ long and random, or use a self-hosted server with `token_env`.
 
 On systems with a running systemd user manager, `factory/bin/update` enables
 a timer for this checkout. It runs `factory/bin/job stalled` every five minutes.
-The scan reports stalled stages after `stall_minutes` (20 by default). Set it
-to 0 to disable notices. With `stall_quiet_hours: "22-7"`, the scan holds
-notices overnight and sends one morning summary for jobs still stalled.
+The scan reports stages with a ready report or a released overlap wait after
+`ready_minutes` (3 by default). Other stalls use `stall_minutes` (20 by
+default). Set `stall_minutes` to 0 to disable stall notices. With
+`stall_quiet_hours: "22-7"`, the Orca channel still gets each notice as the scan finds it.
+The other channels get one morning summary with stalls that persist and
+overlap timeouts recorded during quiet hours.
 Set the quiet hours to an empty string to send notices at any hour.
 
 ## Project skills

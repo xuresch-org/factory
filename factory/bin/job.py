@@ -788,9 +788,14 @@ def add_heavy_wait(job, role, seconds, blocker=None, pool="heavy"):
 
 
 def record_transition(job, reason, **details):
-    job.setdefault("history", []).append({"stage": job["stage"], "round": job["round"],
-                                          "at": now(), "t": time.time(),
-                                          "reason": reason.partition("\n")[0], **details})
+    history = job.setdefault("history", [])
+    history.append({"stage": job["stage"], "round": job["round"], "at": now(), "t": time.time(),
+                    "reason": reason.partition("\n")[0], **details})
+    try:
+        if len(history) > 1 and (history[-2].get("ready_at") or history[-2].get("overlap_waits")):
+            report_job.refresh_idle_times(job_dir(job["id"]), history)
+    except Exception:
+        pass  # Timing evidence must not prevent a stage transition.
 
 
 def record_run(job, command, run_id, exit_code=None):
@@ -3126,6 +3131,14 @@ def apply_effects(job, decision):
         "record_review_verdicts": record_review_verdicts, "record_nit_notes": record_nit_notes,
         "open_nit_round": open_nit_round, "carry_review_nits": carry_review_nits, "sync_with_base": sync_with_base,
     }
+    if job.get("history"):
+        entry = job["history"][-1]
+        try:
+            ready_at, _ = ready_report(job, entry)
+        except (OSError, UnicodeError):
+            ready_at = None
+        if ready_at is not None:
+            entry["ready_at"] = ready_at
     for effect in decision.effects:
         if effect.name == "finish":
             return finish_transition(job, decision.stage, decision.reason)
@@ -4116,9 +4129,11 @@ def send_channel(ch, title, text, priority, click, tags):
                            capture_output=True, timeout=NOTIFY_TIMEOUT, env=env, cwd=REPO)
 
 
-def notify(title, text, priority="high", click=None, tags=()):
+def notify(title, text, priority="high", click=None, tags=(), *, orca_only=None):
     """Best effort: one message on every configured channel."""
     for ch in notify_channels():
+        if orca_only is not None and bool(ch.get("orca")) != orca_only:
+            continue
         try:
             if PRIORITIES[priority] < PRIORITIES.get(ch.get("min", "default" if ch.get("orca") else "low"), 1):
                 continue
@@ -6988,6 +7003,12 @@ def role_port(job, role):
 OVERLAP_STAGES = {"build", "gate", "review", "approve", "merging"}
 
 
+def overlap_deadline(blocker):
+    if blocker["stage"] == "needs-human":
+        return entered(blocker) + 3600
+    return None
+
+
 def repo_path(token, path_kind, *, directory=None, inline=False, allow_top_level_dir=False):
     """A spec token as a repo-relative path (a directory ends in /), or None.
     A file-shaped mention or an explicit directory can reserve a new path.
@@ -7167,10 +7188,11 @@ def overlap_ignored(path):
         for pattern in CONFIG.get("overlap_ignore") or [])
 
 
-def overlap(job, slice_=None):
+def overlap(job, slice_=None, *, now_s=None):
     """Return the peer, its blocking paths and this job's matched paths."""
     if not CONFIG.get("overlap_wait", True) or not Path(job["worktree"]).exists():
         return None
+    now_s = time.time() if now_s is None else now_s
     peers = [other for other in peer_jobs() if other["stage"] not in TERMINAL]
     by_issue = {str(other["issue"]): other for other in peers}
     graph = {str(other["issue"]): merge_after(other) & by_issue.keys() for other in peers}
@@ -7204,7 +7226,9 @@ def overlap(job, slice_=None):
         return None
     split_underway = slice_ and any(s["state"] != "pending" for s in job["slices"])
     for other in peers:
-        if other["id"] == job["id"] or str(other["issue"]) in after or other["stage"] not in OVERLAP_STAGES:
+        if other["id"] == job["id"] or str(other["issue"]) in after:
+            continue
+        if other["stage"] not in OVERLAP_STAGES and (overlap_deadline(other) or 0) <= now_s:
             continue
         slices = unfinished_slices(other)
         # Once the peer has no active slice, break a possible wait between
@@ -7238,26 +7262,55 @@ def overlap_waits(job):
     return history[-1].get("overlap_waits", []) if history else []
 
 
-def wake_overlap_waiters(job):
-    if not CONFIG.get("overlap_wait", True):
+def overlap_release_reason(wait):
+    return f"released overlap wait on {wait['blocker']} after 1 h in needs-human"
+
+
+def notify_overlap_release(job, reason, *, orca_only=None):
+    instruction = f"{reason}, run job next {job['id']}"
+    print(f"{job['id']}: {instruction}")
+    notify(f"Factory: overlap changed for {job['id']}", instruction, "default", link_of(job), orca_only=orca_only)
+
+
+def refresh_overlap_waits(peer, now_s, blocker=None):
+    """Close recorded waits even when the orchestrator has yet to run job next."""
+    if peer["stage"] != "build" or not any(
+            "ended" not in w and (blocker is None or blocker == w["blocker"]) for w in overlap_waits(peer)):
         return
-    for peer in peer_jobs():
-        if peer["stage"] != "build":
-            continue
-        for wait in overlap_waits(peer):
-            if "ended" in wait or wait["blocker"] != job["id"]:
+    held = peer["id"] in _locks
+    acquired = not held and peer["id"] not in _busy and take_lock(peer["id"], wait=False)
+    try:
+        job = jobfiles.load_job(JOBS, peer["id"]) if held or acquired else peer
+        if job["stage"] != "build":
+            return
+        for wait in list(overlap_waits(job)):
+            if "ended" in wait or (blocker is not None and blocker != wait["blocker"]):
                 continue
             role = wait["role"]
-            slice_ = next((s for s in unfinished_slices(peer) if role == f"builder-s{s['n']}"), None)
+            slice_ = next((s for s in unfinished_slices(job) if role == f"builder-s{s['n']}"), None)
             if role != "builder" and slice_ is None:
                 continue
-            hit = overlap(peer, slice_)
-            if hit is None or hit[0] != job["id"]:
-                instruction = f"run job next {peer['id']}"
-                print(f"{job['id']}: overlap changed, {instruction}")
-                notify(f"Factory: overlap changed for {peer['id']}", instruction,
-                       "default", link_of(peer))
-                break
+            hit = overlap(job, slice_, now_s=now_s)
+            if hit is None or hit[0] != wait["blocker"]:
+                if not (held or acquired):
+                    notify_overlap_release(job, "overlap changed",
+                                           orca_only=True if blocker is None and stall_quiet(now_s) else None)
+                    break
+                released = record_overlap_wait(job, role, hit, now_s)
+                if released:
+                    notify_overlap_release(job, overlap_release_reason(released),
+                                           orca_only=True if released.get("quiet_release") else None)
+                elif blocker is not None:
+                    notify_overlap_release(job, "overlap changed")
+    finally:
+        if acquired:
+            _locks.pop(peer["id"]).close()
+
+
+def wake_overlap_waiters(job):
+    if CONFIG.get("overlap_wait", True):
+        for peer in peer_jobs():
+            refresh_overlap_waits(peer, time.time(), job["id"])
 
 
 def close_overlap_waits(job):
@@ -7266,25 +7319,43 @@ def close_overlap_waits(job):
             wait["ended"] = time.time()
 
 
-def record_overlap_wait(job, role, hit):
+def record_overlap_wait(job, role, hit, now_s):
     active = next((wait for wait in overlap_waits(job) if wait["role"] == role and "ended" not in wait), None)
     if active and hit and hit[:2] == (active["blocker"], tuple(active.get("paths", [active["path"]]))):
-        return
+        return None
+    released = None
     if active:
-        active["ended"] = time.time()
+        active["ended"] = now_s
+        # An empty path represents a spec's explicit Merge after ordering.
+        if active["path"] and CONFIG.get("overlap_wait", True) and (not hit or hit[0] != active["blocker"]):
+            try:
+                blocker = jobfiles.load_job(JOBS, active["blocker"])
+            except FileNotFoundError:
+                blocker = None
+            deadline = overlap_deadline(blocker) if blocker else None
+            if deadline is not None and now_s >= deadline:
+                active.update(ended=max(active["started"], deadline), end_reason="needs-human timeout")
+                if stall_quiet(now_s):
+                    active["quiet_release"] = True
+                released = active
     if hit:
         job["history"][-1].setdefault("overlap_waits", []).append(
-            {"role": role, "started": time.time(), "blocker": hit[0],
+            {"role": role, "started": now_s, "blocker": hit[0],
              "path": hit[1][0] if hit[1] else "", "paths": list(hit[1])})
     if active or hit:
         save(job)
+    return released
 
 
 def overlap_wait(job, slice_=None):
-    """`overlaps <job> (<file>)`, the reason this job's builder waits, or None."""
-    hit = overlap(job, slice_)
+    """The reason this job's builder waits, or None."""
+    now_s = time.time()
+    hit = overlap(job, slice_, now_s=now_s)
     role = f"builder-s{slice_['n']}" if slice_ else "builder"
-    record_overlap_wait(job, role, hit)
+    released = record_overlap_wait(job, role, hit, now_s)
+    if released and COMMAND != "next":
+        notify_overlap_release(job, overlap_release_reason(released),
+                               orca_only=True if released.get("quiet_release") else None)
     if hit:
         blocker, paths, matched = hit
         return f"overlaps {blocker} ({', '.join(paths)}) via {', '.join(matched)}" if paths else f"merge after {blocker}"
@@ -7412,8 +7483,8 @@ def start_worker(job, role, extra):
     entry = role_entry(job, role)
     wait = overlap_wait(job) if role == "builder" and job["stage"] == "build" else None
     if wait:
-        die(f"{job['id']}: wait: {wait}; the builder starts once that job merges or leaves "
-            f"build..merging (`{JOB} next {job['id']}` says when; config.json overlap_wait turns this off)")
+        die(f"{job['id']}: wait: {wait}; the builder starts once the overlap clears "
+            f"(`{JOB} next {job['id']}` says when; config.json overlap_wait turns this off)")
     if (role == "builder" and job["stage"] == "build"
             and not changed_files(job["worktree"], jref(job))):
         sync_with_base(job)
@@ -7539,8 +7610,13 @@ def start_worker(job, role, extra):
 def note_worker(job, role, dispatch, how):
     """When <role>'s worker was last started or messaged: `job next` waits on it
     until the file it writes is newer than that."""
+    started = time.time()
     job.setdefault("workers", {})[role] = {"dispatch": dispatch, "round": job["round"],
-                                           "at": time.time(), "how": how}
+                                           "at": started, "how": how}
+    if role == "builder" or role.startswith("builder-s"):
+        wait = next((w for w in reversed(overlap_waits(job)) if w["role"] == role), None)
+        if wait and "ended" in wait and wait["ended"] <= started:
+            wait.setdefault("resumed", started)
     if role == "builder" and pre_review(job):
         job["pre_review_round"] = job["round"]  # the prompt named it: READY needs its Pre-review line
 
@@ -8030,6 +8106,12 @@ def steps_and_comments(job):
         record = job.get("proof") or {}
         if record.get("evidence_fallback") and not record.get("evidence_fallback_told"):
             fallback = record["evidence_fallback_told"] = True
+        for wait in overlap_waits(job):
+            if wait.get("end_reason") == "needs-human timeout" and not wait.get("told"):
+                wait["told"] = changed = True
+                notice = ("tell", overlap_release_reason(wait))
+                if notice not in steps:
+                    steps.append(notice)
         if changed or fallback:
             save(job)
     tell = comments_tell(job)
@@ -8085,95 +8167,199 @@ def cmd_next(args):
         print(f"no job in flight; `{JOB} queue` lists new work")
 
 
+def ready_report(job, entry, seen=None):
+    """Return readiness and optionally record any current reports, including partial reviews."""
+    stage, since = entry["stage"], entry_time(entry)
+    d, rd = job_dir(job["id"]), round_dir(job, entry.get("round"))
+    workers = job.get("workers") or {}
+
+    def fresh(path, role=None):
+        try:
+            modified = path.stat().st_mtime
+        except FileNotFoundError:
+            return None
+        if seen is not None and modified >= since:
+            seen[role] = modified
+        return modified if modified >= max(since, workers.get(role, {}).get("at", 0)) else None
+
+    reports = {
+        "intake": (d / "intake.md", "intake", "intake.md is ready, job next has not run"),
+        "spec": (d / "spec.md", "spec", "spec.md is ready, job next has not run"),
+        "build": (d / "build.md", "builder", "build.md is ready, job next has not run"),
+        "gate": (rd / "checks.md", None, "gate result waiting to be collected"),
+        "approve": (d / "decision.md", "approver", "decision waiting to be collected"),
+        "merging": (rd / "merge-checks.md", None, "merge checks are ready, job next has not run"),
+    }
+    if stage == "review":
+        lenses = [lens for lens in reviewers(job) if lens not in (job.get("skipped_reviews") or {})]
+        times = [fresh(rd / f"review-{lens}.md", f"reviewer-{lens}") for lens in lenses]
+        if all(t is not None for t in times) and (times or job.get("skipped_reviews")):
+            return max(times, default=since), "every review is in, waiting to be collected"
+        return None, None
+    if stage not in reports:
+        return None, None
+    path, role, reason = reports[stage]
+    proof_at = fresh(proof_path(job), "prover") if stage == "approve" else None
+    if modified := fresh(path, role):
+        if stage == "build" and first_line(path) == "STATUS: READY":
+            reason = "build.md is READY, the gate has not started"
+        if stage == "approve" and first_line(path) == "APPROVE":
+            reason = "approved, merge has not started"
+        return modified, reason
+    if proof_at:
+        return proof_at, "proof.md is ready, job next has not run"
+    return None, None
+
+
 def stall_step(job, now_s):
     stage = job["stage"]
     if stage not in {"intake", "spec", "build", "gate", "review", "approve", "merging"}:
         return None
-    d, rd = job_dir(job["id"]), round_dir(job)
+    rd = round_dir(job)
     if merge_waiting(job) or (stage == "gate" and jobfiles.round_gate_running(rd)):
         return None
     history = job["history"][-1]
-    touched = entered(job)
+    since = touched = entered(job)
     for command in history.get("runs", []):
         pid = command["id"].partition("-")[0]
         if "ended" not in command and pid.isdecimal() and pid_alive(int(pid), command.get("pid_start")):
             return None
         touched = max(touched, entry_time({"at": command.get("ended") or command["started"]}))
-    files = {"intake": [d / "intake.md"], "spec": [d / "spec.md"], "build": [d / "build.md"],
-             "gate": [rd / "checks.md"], "approve": [d / "decision.md", proof_path(job)],
-             "review": list(rd.glob("review-*.md")), "merging": [rd / "merge-checks.md"]}
-    has_report = False
-    for path in files[stage]:
-        if path.is_file():
-            modified = path.stat().st_mtime
-            has_report |= modified >= entered(job)
-            touched = max(touched, modified)
-    for role, worker in (job.get("workers") or {}).items():
-        if worker["at"] >= entered(job):
-            state = dispatch_state(live_dispatch(job, worker["dispatch"]), codex=is_codex_worker(job, role))
-            if state == "running" or (state is None and not has_report):
-                return None
+    seen = {}
+    try:
+        if stage == "gate" and first_line(rd / "checks.md") == "GATE: STALE CHECKS":
+            return None
+        ready_at, reason = ready_report(job, history, seen)
+    except (OSError, UnicodeError):
+        ready_at, reason = None, None
+    workers = job.get("workers") or {}
+    for role, worker in workers.items():
+        if worker["at"] >= since:
+            codex = is_codex_worker(job, role)
+            if not (codex and role in seen and seen[role] >= worker["at"]):
+                state = dispatch_state(live_dispatch(job, worker["dispatch"]), codex=codex)
+                if state == "running" or (state is None and not seen):
+                    return None
             touched = max(touched, worker["at"])
-    if now_s - touched < float(CONFIG.get("stall_minutes", 20)) * 60:
+
+    if stage == "build" and not ready_at:
+        slices = unfinished_slices(job)
+        if any("ended" not in w for w in overlap_waits(job)) or (not slices and overlap(job, now_s=now_s)):
+            return None
+        waits = [w for w in overlap_waits(job) if "ended" in w and w["ended"] >= since
+                 and w["ended"] > workers.get(w["role"], {}).get("at", 0)]
+        if waits:
+            latest = max(waits, key=lambda w: w["ended"])
+            ready_at = latest["ended"]
+            reason = overlap_stall_reason(latest)
+
+    minutes = CONFIG.get("ready_minutes", 3) if ready_at else CONFIG.get("stall_minutes", 20)
+    if now_s - max(touched, ready_at or 0) < float(minutes) * 60:
         return None
-    if stage == "build" and overlap(job):
-        return None
-    status = None
-    if stage in {"gate", "approve"}:
-        try:
-            status = first_line(files[stage][0])
-        except (OSError, UnicodeDecodeError):
-            pass
-    if stage == "gate" and status == "GATE: STALE CHECKS":
-        return None
-    if stage == "approve" and status == "ESCALATE":
-        return "decision waiting to be collected"
-    if stage == "approve" and status == "APPROVE":
-        return "approved, merge has not started"
-    if stage == "gate" and (rd / "checks.md").is_file():
-        return "gate result waiting to be collected"
-    return f"{stage} has no running step"
+    return reason or {
+        "intake": "intake.md is missing, intake has no running worker",
+        "spec": "spec.md is missing, spec has no running worker",
+        "build": "build.md is missing, build has no running worker",
+        "gate": "the gate has not written checks.md",
+        "review": "reviews are missing and no reviewer is running",
+        "approve": "decision.md is missing, approval has no running worker",
+        "merging": "the merge is waiting to run",
+    }[stage]
 
 
-def cmd_stalled(now_s=None):
-    minutes = float(CONFIG.get("stall_minutes", 20))
-    if minutes <= 0 or not JOBS.is_dir():
-        return
-    now_s = time.time() if now_s is None else now_s
+def overlap_stall_reason(wait):
+    ended = datetime.fromtimestamp(wait["ended"], timezone.utc).strftime("%Y-%m-%d %H:%M:%SZ")
+    timeout = " (released after 1 h in needs-human)" if wait.get("end_reason") == "needs-human timeout" else ""
+    return f"the overlap wait on {wait['blocker']} ended at {ended}{timeout}, the {wait['role']} has not started"
+
+
+def quiet_overlap_releases(job):
+    return [w for entry in job.get("history", []) for w in entry.get("overlap_waits", []) if w.get("quiet_release")]
+
+
+def flush_overlap_releases(job, reason):
+    """Include releases in the morning mail even if the job already moved on."""
+    lines = []
+    for wait in quiet_overlap_releases(job):
+        wait.pop("quiet_release")
+        line = f"{job['id']}: {overlap_release_reason(wait)}, run job next {job['id']}"
+        if line not in lines:
+            lines.append(line)
+        if reason == overlap_stall_reason(wait):
+            job["history"][-1]["stall_notice"] = {"reason": reason, "sent": now()}
+    if lines:
+        save(job)
+    return lines
+
+
+def stall_quiet(now_s):
     hour = time.localtime(now_s).tm_hour
     quiet = CONFIG.get("stall_quiet_hours", "22-7")
     start, end = map(int, quiet.split("-")) if quiet else (0, 0)
-    quiet_now = start <= hour < end if start <= end else hour >= start or hour < end
-    stalled, morning = [], []
-    for peer in peer_jobs():
-        previous = ((peer.get("history") or [{}])[-1].get("stall_notice") or {})
-        if previous.get("sent") or not stall_step(peer, now_s):
+    return start <= hour < end if start <= end else hour >= start or hour < end
+
+
+def stall_notified(entry, reason, quiet):
+    notice = entry.get("stall_notice") or {}
+    return notice.get("reason") == reason and (notice.get("sent") or (quiet and notice.get("orca_sent")))
+
+
+def cmd_stalled(now_s=None):
+    if not JOBS.is_dir():
+        return
+    now_s = time.time() if now_s is None else now_s
+    peers = peer_jobs()
+    if CONFIG.get("overlap_wait", True):
+        for peer in peers:
+            try:
+                refresh_overlap_waits(peer, now_s)
+            except Exception:
+                pass  # One unreadable peer must not stop the watchdog.
+        peers = peer_jobs()
+    stall_enabled = float(CONFIG.get("stall_minutes", 20)) > 0
+    quiet = stall_quiet(now_s)
+    morning = []
+    for peer in peers:
+        reason = stall_step(peer, now_s) if stall_enabled else None
+        if not (not quiet and quiet_overlap_releases(peer)) and (
+                not reason or stall_notified(peer["history"][-1], reason, quiet)):
             continue
         if not take_lock(peer["id"], wait=False):
             continue
         job = jobfiles.load_job(JOBS, peer["id"])
         history = job["history"][-1]
-        note = history.get("stall_notice") or {}
-        if history["at"] != peer["history"][-1]["at"] or note.get("sent"):
-            continue
-        reason = stall_step(job, now_s)
-        if not reason:
-            continue
-        if quiet_now:
-            if not note:
-                history["stall_notice"] = {"quiet_since": now(), "reason": reason}
-                save(job)
+        reason = stall_step(job, now_s) if stall_enabled else None
+        pending = quiet_overlap_releases(job)
+        if not quiet:
+            morning.extend(flush_overlap_releases(job, reason))
+        if (entry_time(history) != entered(peer) or not reason or stall_notified(history, reason, quiet)
+                or any(reason == overlap_stall_reason(wait) for wait in pending)):
             continue
         line = f"{job['id']}: {reason}"
-        history["stall_notice"] = {**note, "sent": now(), "reason": reason}
+        note = history.get("stall_notice") or {}
+        if note.get("reason") != reason:
+            note = {}
+        history["stall_notice"] = note
+        note["reason"] = reason
+        if quiet:
+            note.setdefault("quiet_since", now())
+            note["orca_sent"] = now()
+            save(job)
+            notify("Factory: job stalled", line, orca_only=True)
+            print(line)
+            continue
+        note["sent"] = now()
         save(job)
-        (morning if note else stalled).append(line)
+        if note.get("quiet_since"):
+            if not note.get("orca_sent"):
+                notify("Factory: job stalled", line, orca_only=True)
+            morning.append(line)
+        else:
+            notify("Factory: job stalled", line)
+            print(line)
     if morning:
-        notify("Factory: jobs still stalled after quiet hours", "\n".join(morning))
+        notify("Factory: job notices after quiet hours", "\n".join(morning), orca_only=False)
         print("\n".join(morning))
-    for line in stalled:
-        notify("Factory: job stalled", line)
-        print(line)
 
 
 def elapsed(job):

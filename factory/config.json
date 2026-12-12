@@ -13,6 +13,7 @@
   "max_parallel_builders": 3,
   "skills": [],
   "stall_minutes": 20,
+  "ready_minutes": 3,
   "stall_quiet_hours": "22-7",
   "overlap_wait": true,
   "overlap_ignore": [],
