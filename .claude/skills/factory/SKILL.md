@@ -335,12 +335,17 @@ a new one. When it returns, read `build.md`'s first line:
   `advance` refuses (nothing pushed, no PR, a dirty tree), resume the builder
   once with the refusal. If it refuses again, stop this job and tell the user.
   `advance` posts each `## Deviations from spec` item no answer covers on the
-  issue or local ticket as a numbered yes/no question and notifies the user,
-  who answers `D<n>: yes` or `D<n>: no`. An item a later build drops has its
-  question withdrawn. Gate, review and CI go
-  on while the replies are pending; the factory copies a reply such as
+  issue or local ticket as a numbered yes/no question and notifies the user
+  at high priority, who answers `D<n>: yes` or `D<n>: no`. An item a later
+  build drops has its question withdrawn. Gate, review and CI go
+  on while the replies are pending, but the job stops before the merge until
+  each one has an answer; the factory copies a reply such as
   `D1: yes` into `accepted.md` before the approver starts. A reply that only
   answers a deviation question goes to `accepted.md`, not to `job feedback`.
+  The same holds for a review's `Spec conflict: <criterion> vs <criterion>`
+  note: when the review is read, the factory posts it at once as a numbered
+  question, once per conflict across rounds and lenses, and records a reply
+  `C<n>: <answer>` in `accepted.md` for the approver.
 - `STATUS: PARTIAL`: the builder stopped with work left. Run
   `factory/bin/job continue <id>` and do exactly what it prints: usually
   `job send` the builder its continue message; after
@@ -461,7 +466,10 @@ With `ci_at: merge`, `CI: DEFERRED` means the PR stays draft through approval an
   a round of only approver items, the `rerun_every_round` lenses for the
   job's risk), and the round counts
   toward `max_rounds`. A nit it answers `disagree`, and every nit with no
-  nit round left, goes to Notes for later in the merge comment. In a merge-only round whose change
+  nit round left, goes to Notes for later in the merge comment. When it
+  answers every item `disagree` and the change is the one the reviews
+  passed, `advance` carries the reviews instead of reviewing again, as in a
+  merge-only round. In a merge-only round whose change
   was approved before, `advance` writes `decision.md` (`APPROVE`, carried from
   round k) itself and prints `approval carried`: don't start the approver
   (`job start` refuses), run `factory/bin/job merge <id>`. On GitHub, when

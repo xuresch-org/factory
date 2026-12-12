@@ -150,7 +150,8 @@ id, so nothing is dropped between rounds and nothing settled is reopened.
 A nit names a file:line in the job's diff: when every lens passes, the
 builder gets one nit round to answer them under `## Nits` (`fixed` or
 `disagree`, with a reason), and only the lenses whose nits it answered
-review again. A job gets one nit round; a disputed nit goes to the merge
+review again; when it disputes every nit and changes nothing, the reviews
+carry over and nobody reviews again. A job gets one nit round; a disputed nit goes to the merge
 notes instead of a second one. Small things get fixed in the job that made them, not filed
 for later.
 A builder that had to "address every finding" either gave in to a wrong one

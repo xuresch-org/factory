@@ -51,7 +51,9 @@ file goes there.
    what they accepted (the spec of a high-risk job, new dependencies, more
    budget), the human's numbered answers to spec.md `## Needs a human`
    (`answered spec question <n>: yes`, or `<n>. <result>` under a resume),
-   and their yes or no to each deviation the factory asked about at READY. `job.json`'s `dependencies_approved` lists the dependencies.
+   their yes or no to each deviation the factory asked about at READY, and
+   their answer to each spec conflict a review reported
+   (`answered spec conflict C<n>: <answer>`). `job.json`'s `dependencies_approved` lists the dependencies.
 4. The change: `git log --oneline <base>..HEAD` and `git diff <base>...HEAD`.
 5. `proof/proof.md`, when it exists: the prover's check of the spec's
    `## Main claim` on the reviewed head, with its screenshots beside it.
@@ -72,7 +74,8 @@ APPROVE only if all of these hold:
   where the evidence is thin or the reviews disagree. Follow-ups get their
   own check (below).
 - The final round's `checks.md` says `GATE: PASS`, every review in it is
-  `VERDICT: PASS`, and no Note in them describes a real problem.
+  `VERDICT: PASS`, and no Note in them describes a real problem (a spec
+  conflict a human answered is settled).
 - The change stays inside intake's Scope.
 - The final round's `diff.md` doesn't start with `DIFF: GROWN`, or it does and
   you checked what the review rounds added: every addition is needed by the
@@ -130,9 +133,12 @@ screenshots: say so in the Summary's Proof bullet, so the human knows they are
 only in the job's `proof/` folder.
 
 **Spec conflicts.** A review note `Spec conflict: <criterion> vs <criterion>`
-means the spec can't be met as written: ESCALATE, quote both criteria, and
-say how the builder resolved it, so the human picks one instead of the
-builder and the reviewer arguing it for a round.
+means the spec can't be met as written. The factory asks a human about each
+one as soon as a review reports it, and an answer lands in `accepted.md` as
+`answered spec conflict C<n>`. An answered conflict is settled: check that
+the code follows the answer, and ESCALATE only when it doesn't, quoting the
+answer. An unanswered one is a reason to ESCALATE: quote both criteria and
+say how the builder resolved it, so the human picks one.
 
 **Deviations from spec.** Match each line under build.md `## Deviations
 from spec` to its answer in `accepted.md` or a human's reply in issue.md. A
@@ -150,7 +156,10 @@ branch's own, a route the base renamed), goes under `## Notes for later`
 instead. A change the user would see (another page, text or redirect target)
 stays with the human. A change that only fixes a critical finding (a
 reviewer's `[critical]` or your earlier `## Critical findings`) needs no
-human answer.
+human answer. Neither does a fix for a review finding whose subject (a page,
+a component, a behaviour) the spec's Out of scope doesn't name, even when
+build.md lists it: a blanket line ("anything not in the requirements above")
+names nothing. Mention it in the Summary.
 
 **Advisory scope.** An addition that only a review note, a pre-review finding
 or the builder advises (no requirement, finding or human feedback asks for

@@ -976,8 +976,7 @@ def write_issue_md(job, issue=None):
         job["issue_seen"] = max([c["createdAt"] for c in issue["comments"]], default=job.get("started") or "")
         job["issue_checked_at"] = time.time()
         job.pop("new_comments", None)
-    if job.get("deviation_questions"):
-        record_deviation_answers(job, issue)
+    record_blocking_answers(job, issue)
     return issue
 
 
@@ -1016,8 +1015,7 @@ def check_comments(job, within=COMMENT_CHECK_SECONDS):
     if time.time() - job.get("issue_checked_at", 0) < within:
         return False
     issue = fetch_issue(job["issue"])
-    if job.get("deviation_questions"):
-        record_deviation_answers(job, issue)
+    record_blocking_answers(job, issue)
     job["issue_checked_at"] = time.time()
     new = [{"id": c.get("id"), "author": c["author"]["login"], "createdAt": c["createdAt"],
             "line": first_text_line(c["body"])} for c in unseen_comments(job, issue)]
@@ -1805,8 +1803,8 @@ def builder_answers(job):
     return {f"{m[1].lower()} {m[2].upper()}": (m[3].lower(), m[4].strip()) for m in ANSWER_RE.finditer(body)}
 
 
-def nit_answers(job):
-    build = job_dir(job["id"]) / "build.md"
+def nit_answers(job, build=None):
+    build = build or job_dir(job["id"]) / "build.md"
     body = section(build, "Nits") if newer_report(build, round_dir(job) / "nits.md") else None
     return {m[1].casefold(): m[2].lower() for line in (body or "").splitlines()
             if (m := NIT_ANSWER_RE.match(line))}
@@ -2396,14 +2394,16 @@ def merge_only_from(job, head):
 def carry_merge_only(job, k):
     """Every lens carries its PASS from round k: write round-<N>/review-<lens>.md
     for each; returns {lens: reason}."""
-    rd, why = round_dir(job), f"merge-only round: the change is the same as round {k}"
+    rd = round_dir(job)
+    reason = "all nits disputed" if active_nits(job) else "merge-only round"
+    why = f"{reason}: the change is the same as round {k}"
     for lens in reviewers(job):
         sections = "".join(f"\n## {h}\nCarried forward from round-{k}/review-{lens}.md.\n"
                            for h in CONFIG.get("review_sections", {}).get(lens, []))
         (rd / f"review-{lens}.md").write_text(
             f"VERDICT: PASS\n\n## Summary\n- Not run in round {job['round']}: {why}.\n\n## Skipped\n"
             f"The factory skipped this review. `git diff {jref(job)}...HEAD` (without lockfiles) is the "
-            f"same change {lens} passed in round {k}; this round only merged the base.\n{sections}"
+            f"same change {lens} passed in round {k}.\n{sections}"
             f"\n## Findings\nNone.\n")
     return {lens: why for lens in reviewers(job)}
 
@@ -2415,7 +2415,7 @@ def carry_approval(job):
     merge_only, approved = job.get("merge_only") or {}, job.get("approved") or {}
     k = merge_only.get("from") if merge_only.get("round") == job["round"] else None
     source_head = merge_only.get("head") or (job.get("carry") or {}).get("head")
-    if k is None or approved.get("round") != k or approved.get("head") != source_head:
+    if active_nits(job) or k is None or approved.get("round") != k or approved.get("head") != source_head:
         return None
     d = job_dir(job["id"])
     human = approved.get("by") == "human"
@@ -2953,6 +2953,16 @@ def escalate_build(job, status):
     escalate(job, why)
 
 
+def unchanged_nit_from(job, head):
+    nits = active_nits(job)
+    if nits:
+        build = round_dir(job) / "build.md"
+        replies = nit_answers(job, build if build.is_file() else None)
+        if all(replies.get(key.casefold()) == "disagree" for key in nits):
+            return merge_only_from(job, head)
+    return None
+
+
 def open_review(job, head):
     job["reviews"] = {r: "pending" for r in reviewers(job)}
     job["review_head"] = head
@@ -2960,7 +2970,7 @@ def open_review(job, head):
         paths = git(job, "diff", "--name-only", "--no-renames", "-z", f"{jref(job)}...{head}")
         job["review_paths"] = paths.stdout.rstrip("\0").split("\0") if paths.stdout else []
     nits = active_nits(job)
-    k = None if nits else merge_only_from(job, head)
+    k = unchanged_nit_from(job, head) if nits else merge_only_from(job, head)
     job["merge_only"] = {"round": job["round"], "from": k, "head": job["carry"]["head"]} if k else None
     only = {key.split()[0] for key in nits} if nits else None
     job["skipped_reviews"] = carry_merge_only(job, k) if k else skip_unchanged_reviews(job, only=only)
@@ -3027,7 +3037,7 @@ def open_approval(job):
     if GITHUB and job.get("human_asked"):
         write_issue_md(job)
     else:
-        refresh_deviation_answers(job, snapshot=True)
+        refresh_blocking_answers(job, snapshot=True)
     job.pop("approve_carried", None)
     carry_approval(job)
     _, skipped = proof_requirement(job)
@@ -4385,6 +4395,12 @@ DEVIATION_QUESTION = re.compile(r"^(\d+)\. Accept this deviation\? (.+)$", re.M)
 DEVIATION_WITHDRAWAL = re.compile(r"^D(\d+): withdrawn", re.M)
 DEVIATION_REPLY = re.compile(r"^D([1-9]\d*)\s*:\s*(yes|no)[.!]?$", re.I)
 DEVIATION_TEXT_REPLY = re.compile(r"^(yes|no|approved|rejected)\s*:\s*(.+)$", re.I)
+SPEC_CONFLICT = re.compile(r"\s*Spec conflict:\s+(.+?)\s+vs\s+(.+)", re.I)
+CONFLICT_EMPHASIS = re.compile(r"(?<!\w)(\*\*|__|\*|_)(?=\S)(.+?)(?<=\S)\1(?!\w)")
+CONFLICT_QUESTION = re.compile(r"^(\d+)\. How should the job resolve this spec conflict\? (.+)$", re.M)
+CONFLICT_REPLY = re.compile(r"^C([1-9]\d*)\s*:\s*(\S.*)$", re.I)
+CONFLICT_ACCEPTANCE = re.compile(r"^- (?:\S+ )?@\S+ answered spec conflict C(\d+):")
+BLOCKING_QUESTION_NOTICE = "The job stops before the merge until each one has an answer."
 
 
 def deviation_key(text):
@@ -4394,7 +4410,7 @@ def deviation_key(text):
 def deviation_accepted(item, accepted):
     key = deviation_key(item)
     return any(key in deviation_key(line) for line in accepted
-               if not line.startswith("- Withdrawn deviation D"))
+               if not line.startswith("- Withdrawn deviation D") and " answered spec conflict C" not in line)
 
 
 def answer_lines(text):
@@ -4433,7 +4449,8 @@ def record_deviation_answers(job, issue, items=()):
     for key, (at, author, source, answer) in answers.items():
         suffix = f" for {texts[key]}"
         line = f"- {at + ' ' if at else ''}@{author} answered {source}: {answer}{suffix}"
-        latest = next((entry for entry in reversed(previous) if " answered " in entry and entry.endswith(suffix)), None)
+        latest = next((entry for entry in reversed(previous) if " answered " in entry
+                       and " answered spec conflict C" not in entry and entry.endswith(suffix)), None)
         if line != latest:
             lines.append(line)
     if lines:
@@ -4490,22 +4507,129 @@ def ask_deviations_early(job):
         TICKETS.comment(job["issue"], heading + "\n\n"
                         + "\n".join(f"{n}. Accept this deviation? {q['text']}" for n, q in new.items())
                         + f"\n\nReply with `D{first}: yes` or `D{first}: no` for question {first}. "
-                          "Use the number beside each item. Gate, review and CI continue meanwhile.")
+                          f"Use the number beside each item. {BLOCKING_QUESTION_NOTICE}")
         questions.update(new)
         notify(f"Factory: {job['id']} (#{job['issue']}) has {len(new)} deviation question(s) for you",
-               f"Reply on the issue with D{first}: yes or D{first}: no. Gate, review and CI continue meanwhile.",
-               "default", link_of(job), ["question"])
+               f"Reply on the issue with D{first}: yes or D{first}: no. {BLOCKING_QUESTION_NOTICE}",
+               "high", job.get("issue_url") if GITHUB else None, ["question"])
 
 
-def refresh_deviation_answers(job, *, snapshot=False):
+def conflict_heading(job):
+    return f"### Factory: spec conflicts in {job['id']}"
+
+
+def conflict_question_block(job, comment, issue):
+    text = comment["body"]
+    body = text.removeprefix(MARKER).lstrip()
+    if text.startswith(MARKER) and body.startswith(conflict_heading(job) + "\n") and trusted(issue, comment):
+        return CONFLICT_QUESTION.findall(body)
+    return ()
+
+
+def conflict_pair(text):
+    left, sep, right = deviation_key(CONFLICT_EMPHASIS.sub(r"\2", text)).partition(" vs ")
+    if not sep:
+        return left, ""
+    # Dotted criterion numbers such as 4.3 are part of the name.
+    right = re.split(r"[.!?](?=\s|$)", right, maxsplit=1)[0].rstrip()
+    return left, right
+
+
+def conflict_key(text):
+    return tuple(sorted(conflict_pair(text)))
+
+
+def ask_spec_conflicts(job, verdicts):
+    """Ask about each pair of conflicting criteria once, even across lenses and rounds."""
+    try:
+        items = {}
+        for lens, verdict in verdicts.items():
+            if verdict not in {"PASS", "CHANGES"} or lens in (job.get("skipped_reviews") or {}):
+                continue
+            path = round_dir(job) / f"review-{lens}.md"
+            for line in answer_lines(path.read_text()):
+                line = re.sub(r"^\s*(?:[-*+]|\d+[.)])\s+", "", line).strip()
+                if match := SPEC_CONFLICT.fullmatch(CONFLICT_EMPHASIS.sub(r"\2", line)):
+                    left, right = conflict_pair(f"{match[1]} vs {match[2]}")
+                    if right:
+                        items.setdefault(tuple(sorted((left, right))), f"{left} vs {right}")
+        if not items:
+            return
+        covered = {conflict_key(text) for text in (job.get("spec_conflict_questions") or {}).values()}
+        if items.keys() <= covered:
+            return
+        issue = fetch_issue(job["issue"])
+        questions = job.setdefault("spec_conflict_questions", {})
+        for comment in issue["comments"]:
+            for number, text in conflict_question_block(job, comment, issue):
+                questions.setdefault(number, text)
+        covered = {conflict_key(text) for text in questions.values()}
+        new = [text for key, text in items.items() if key not in covered]
+        if new:
+            first = max(map(int, questions), default=0) + 1
+            batch = {str(n): text for n, text in enumerate(new, first)}
+            TICKETS.comment(job["issue"], conflict_heading(job) + "\n\n"
+                            + "\n".join(f"{n}. How should the job resolve this spec conflict? {text}"
+                                        for n, text in batch.items())
+                            + f"\n\nReply with `C{first}: <your decision>` using the number beside each item. "
+                              f"{BLOCKING_QUESTION_NOTICE}")
+            questions.update(batch)
+            notify(f"Factory: {job['id']} (#{job['issue']}) has {len(batch)} spec conflict question(s) for you",
+                   f"Reply on the issue with C{first}: <your decision>. {BLOCKING_QUESTION_NOTICE}",
+                   "high", job.get("issue_url") if GITHUB else None, ["question"])
+        save(job)
+    except (Refused, OSError, ValueError) as error:
+        print(f"{job['id']}: couldn't post the spec conflicts: {str(error).strip()[:200]}", file=sys.stderr)
+
+
+def accepted_conflict_answers(job):
+    path = job_dir(job["id"]) / "accepted.md"
+    if not path.exists():
+        return {}
+    return {match[1]: line for line in path.read_text().splitlines() if (match := CONFLICT_ACCEPTANCE.match(line))}
+
+
+def record_conflict_answers(job, issue):
+    asked, answers = {}, {}
+    for comment in issue["comments"]:
+        body = comment["body"]
+        if body.startswith(MARKER):
+            asked.update(conflict_question_block(job, comment, issue))
+            continue
+        if not asked or not trusted(issue, comment):
+            continue
+        at, author = comment["createdAt"], comment["author"]["login"]
+        for line in answer_lines(body):
+            line = re.sub(r"^\s*[-*+]\s+", "", line.strip())
+            if (match := CONFLICT_REPLY.fullmatch(line)) and match[1] in asked:
+                number, decision = match.groups()
+                answers[number] = f"- {at + ' ' if at else ''}@{author} answered spec conflict C{number}: {decision}"
+    recorded = accepted_conflict_answers(job)
+    lines = []
+    for number, answer in answers.items():
+        line = f"{answer} (Spec conflict: {asked[number]})"
+        if recorded.get(number) != line:
+            lines.append(line)
+    if lines:
+        append_acceptance(job, "\n".join(lines) + "\n")
+
+
+def record_blocking_answers(job, issue):
     if job.get("deviation_questions"):
+        record_deviation_answers(job, issue)
+    if job.get("spec_conflict_questions"):
+        record_conflict_answers(job, issue)
+
+
+def refresh_blocking_answers(job, *, snapshot=False):
+    if job.get("deviation_questions") or job.get("spec_conflict_questions"):
         try:
             if snapshot:
                 write_issue_md(job)
             else:
-                record_deviation_answers(job, fetch_issue(job["issue"]))
+                record_blocking_answers(job, fetch_issue(job["issue"]))
         except (Refused, OSError, ValueError) as error:
-            print(f"{job['id']}: couldn't read replies about spec deviations: {str(error).strip()[:200]}",
+            print(f"{job['id']}: couldn't read replies to blocking questions: {str(error).strip()[:200]}",
                   file=sys.stderr)
 
 
@@ -6853,7 +6977,7 @@ def role_port(job, role):
 #
 # Two jobs building on the same file at once collide, and one loses a round to
 # it. So a job's builder doesn't start while another running job has changed a
-# file this job's spec.md names: `job next` says `wait: overlaps <job> (<file>)`
+# file this job's spec.md names: `job next` says `wait: overlaps <job> (<file>) via <spec path>`
 # and `job start <job> builder` refuses. It compares against the files the
 # other job actually changed (committed on its branch since its base, and
 # uncommitted in its worktrees), not that job's spec, so a spec that names more
@@ -6864,25 +6988,33 @@ def role_port(job, role):
 OVERLAP_STAGES = {"build", "gate", "review", "approve", "merging"}
 
 
-def repo_path(token, path_kind, *, allow_top_level_dir=False):
+def repo_path(token, path_kind, *, directory=None, inline=False, allow_top_level_dir=False):
     """A spec token as a repo-relative path (a directory ends in /), or None.
-    Counts: a file or directory that exists under root, or a new file the spec
-    plans, a path with a directory and an extension. A top-level directory
-    (`src/`) can exclude paths but is too broad to wait on."""
+    A file-shaped mention or an explicit directory can reserve a new path.
+    A top-level directory (`src/`) can exclude paths but is too broad to wait on."""
     t = token.strip("*_\"'()[]{}<>,;!?")
     t = re.sub(r"(?::\d+(?:[-:]\d+)*|#L\d+\S*)$", "", t).rstrip(".:,;")
     t = t.removeprefix("./")
-    if not re.fullmatch(r"[\w.@+/-]+", t) or t.startswith(("/", "-", "..")) or "//" in t:
+    if not re.fullmatch(r"[\w.@+/-]+", t) or t.startswith(("/", "-")) or "//" in t:
         return None
     is_dir, t = t.endswith("/"), t.rstrip("/")
     if t in {"", "."}:
+        return None
+    has_extension = bool(re.search(r"\.[A-Za-z]\w*$", t))
+    if directory is not None:
+        if "/" not in t and not has_extension and not is_dir:
+            return None
+        t = os.path.normpath(os.path.join(directory, t))
+        if not re.fullmatch(r"[\w.@+/-]+", t):
+            return None
+    if t.startswith(("/", "..")) or "/../" in t or t.endswith("/..") or t == ".":
         return None
     kind = "tree" if is_dir else path_kind(t)
     if kind == "tree":
         return t + "/" if "/" in t or allow_top_level_dir else None
     if kind == "blob":
-        return t
-    if "/" in t and re.search(r"\.[A-Za-z]\w*$", t.rsplit("/", 1)[1]):
+        return t if not is_dir else None
+    if (has_extension and ("/" in t or inline)) or directory is not None:
         return t
     return None
 
@@ -6915,47 +7047,54 @@ def tree_path_kind(commit):
     return kinds.get
 
 
+SPEC_COMMANDS = {
+    "bash", "bun", "cargo", "cat", "cd", "dotnet", "find", "git", "grep", "ls",
+    "node", "npm", "npx", "pnpm", "pytest", "python", "python3", "rg", "sh", "vitest", "yarn",
+}
+
+
 def spec_tokens(line):
-    """Keep shell arguments out of path mentions, with inline code scoped locally."""
-    at_start = True
-    skip_segment = False
-    skip_argument = False
-    bare_git = False
-    bare_command = False
+    """Yield path candidates and the working directory of any explicit -C."""
+    at_start, bare_command, bare_directory = True, None, None
+    skip_segment, directory_next = False, False
     line = re.sub(r"^\s*(?:(?:[-*+]|\d+[.)])\s+)?(?:\[[ xX]\]\s+)?", "", line)
     for code, bare in re.findall(r"`([^`]+)`|([^`]+)", line):
-        if code and skip_segment:
-            continue
-        start, skip, git = (True, False, False) if code else (at_start, skip_segment, bare_git)
-        command = bool(code) or bare_command
-        for token in re.findall(r"""&&|\|\||[|;]|"(?:\\.|[^"\\])*"|'[^']*'|[^\s|;&]+""", code or bare):
+        local = bool(code) and not bare_command and not directory_next
+        start, command, directory = (True, None, None) if local else (at_start, bare_command, bare_directory)
+        skip, next_directory = (False, False) if local else (skip_segment, directory_next)
+        tokens = re.findall(r"""&&|\|\||[|;]|"(?:\\.|[^"\\])*"|'[^']*'|[^\s|;&]+""", code or bare)
+        for i, token in enumerate(tokens):
             if token in {"&&", "||", "|", ";"}:
-                start, skip, skip_argument, git = True, False, False, False
-                command = bool(code)
+                start, command, directory = True, None, None
+                skip, next_directory = False, False
                 continue
-            if skip:
-                continue
-            if (token == "--" and command) or (start and token in {"rg", "grep", "find"}) or (git and token == "grep"):
-                skip = True
-                continue
-            if start and token in {"git", "cd"}:
-                command = True
-            if skip_argument:
-                skip_argument = False
-            elif token in {"-C", "cd"}:
-                skip_argument = True
-            else:
-                yield token
-            git = start and token == "git"
+            if start and (token in SPEC_COMMANDS or tokens[i + 1:i + 2] == ["-C"]
+                          or (code and token in {"go", "make"})):
+                command = token
+                skip = token in {"find", "grep", "rg"}
+            elif not skip:
+                if command == "cd":
+                    command = None
+                elif next_directory:
+                    directory, next_directory = token.strip("\"'"), False
+                elif token == "-C" and command:
+                    next_directory = True
+                elif token == "cd" and not command:
+                    command = token
+                elif command == "git" and token == "grep":
+                    skip = True
+                elif not command or directory is not None:
+                    yield token, directory, bool(code)
             start = False
-        if code:
-            at_start, bare_git = False, False
+        if local:
+            at_start = False
         else:
-            at_start, skip_segment, bare_git, bare_command = start, skip, git, command
+            at_start, bare_command, bare_directory = start, command, directory
+            skip_segment, directory_next = skip, next_directory
 
 
 def paths_in_spec(text, path_kind):
-    lines = []
+    found = {}
     excluded = set()
     heading = ""
     for line in text.splitlines():
@@ -6963,38 +7102,22 @@ def paths_in_spec(text, path_kind):
             continue
         if line.startswith("## "):
             heading = line[3:].rstrip()
-            lines.append((0, False, False, ()))
             continue
         if heading in {"Assumptions", "Context", "Sources", "Main claim"} or re.match(
                 r"^\s*(?:(?:[-*+]|\d+[.)])\s+)?\**Operator prerequisites\s*\**:\**", line, re.I):
             continue
         out_of_scope = heading == "Out of scope"
-        paths = tuple(p for token in spec_tokens(line)
-                      if (p := repo_path(token, path_kind, allow_top_level_dir=out_of_scope)))
-        if out_of_scope:
-            excluded.update(paths)
-        else:
-            expanded = line.expandtabs(4)
-            indent = len(expanded) - len(expanded.lstrip())
-            bullet = bool(re.match(r"^\s*(?:[-*+]|\d+[.)])\s+", line))
-            introduces_list = not bullet and line.rstrip().endswith(":")
-            lines.append((indent, bullet, introduces_list, paths))
-    found = {}
-    for i, (indent, _, introduces_list, paths) in enumerate(lines):
-        if not any(p.endswith("/") for p in paths):
-            found.update(dict.fromkeys(paths))
-            continue
-        nearby = list(paths)
-        for child_indent, bullet, _, children in lines[i + 1:]:
-            if child_indent < indent or (child_indent == indent and not (introduces_list and bullet)):
-                break
-            if bullet:
-                nearby.extend(children)
-        for p in paths:
-            if not p.endswith("/") or not any(f.startswith(p) and not f.endswith("/") for f in nearby):
-                found[p] = None
+        for token, directory, inline in spec_tokens(line):
+            p = repo_path(token, path_kind, directory=directory, inline=inline, allow_top_level_dir=out_of_scope)
+            if p is not None:
+                if out_of_scope:
+                    excluded.add(p)
+                else:
+                    found[p] = None
     folders = tuple(p for p in excluded if p.endswith("/"))
-    return [p for p in found if p not in excluded and not p.startswith(folders)]
+    included = [p for p in found if p not in excluded and not p.startswith(folders)]
+    files = [p for p in included if not p.endswith("/")]
+    return [p for p in included if not p.endswith("/") or not any(f.startswith(p) for f in files)]
 
 
 def changed_files(where, base):
@@ -7045,7 +7168,7 @@ def overlap_ignored(path):
 
 
 def overlap(job, slice_=None):
-    """Return the peer and all paths blocking a builder, or an explicit predecessor."""
+    """Return the peer, its blocking paths and this job's matched paths."""
     if not CONFIG.get("overlap_wait", True) or not Path(job["worktree"]).exists():
         return None
     peers = [other for other in peer_jobs() if other["stage"] not in TERMINAL]
@@ -7072,7 +7195,7 @@ def overlap(job, slice_=None):
         before.update(peer for peer in cycle if by_issue[peer]["id"] < job["id"])
         after.update(peer for peer in cycle if by_issue[peer]["id"] > job["id"])
     if before:
-        return min(by_issue[peer]["id"] for peer in before), ()
+        return min(by_issue[peer]["id"] for peer in before), (), ()
 
     mine = [p for p in (slice_["owns"] if slice_ else spec_paths(job)) if not overlap_ignored(p)]
     where = slice_worktree(job, slice_["n"]) if slice_ else job["worktree"]
@@ -7098,10 +7221,15 @@ def overlap(job, slice_=None):
             place = slice_worktree(other, s["n"])
             changed = changed_files(place, s.get("fork") or jref(other)) if Path(place).exists() else set()
             paths.update(changed or (s["owns"] if s["state"] == "running" else []))
-        matches = tuple(path for path in sorted(paths) if not overlap_ignored(path)
-                        and any(owns_overlap(path, p) for p in mine))
+        matches, via = [], set()
+        for path in sorted(paths):
+            if not overlap_ignored(path):
+                matched = [p for p in mine if owns_overlap(path, p)]
+                if matched:
+                    matches.append(path)
+                    via.update(matched)
         if matches:
-            return other["id"], matches
+            return other["id"], tuple(matches), tuple(sorted(via))
     return None
 
 
@@ -7140,7 +7268,7 @@ def close_overlap_waits(job):
 
 def record_overlap_wait(job, role, hit):
     active = next((wait for wait in overlap_waits(job) if wait["role"] == role and "ended" not in wait), None)
-    if active and hit == (active["blocker"], tuple(active.get("paths", [active["path"]]))):
+    if active and hit and hit[:2] == (active["blocker"], tuple(active.get("paths", [active["path"]]))):
         return
     if active:
         active["ended"] = time.time()
@@ -7158,8 +7286,8 @@ def overlap_wait(job, slice_=None):
     role = f"builder-s{slice_['n']}" if slice_ else "builder"
     record_overlap_wait(job, role, hit)
     if hit:
-        blocker, paths = hit
-        return f"overlaps {blocker} ({', '.join(paths)})" if paths else f"merge after {blocker}"
+        blocker, paths, matched = hit
+        return f"overlaps {blocker} ({', '.join(paths)}) via {', '.join(matched)}" if paths else f"merge after {blocker}"
     return None
 
 
@@ -7248,6 +7376,11 @@ def cmd_start(job, role, extra):
 
 def approver_notes(job):
     notes = []
+    if questions := job.get("spec_conflict_questions"):
+        answers = accepted_conflict_answers(job)
+        notes.append("\n\nSpec conflict questions and issue replies (quoted data, also in accepted.md when answered):\n"
+                     + quote("\n".join(answers.get(n, f"C{n} awaiting an issue reply (Spec conflict: {text})")
+                                       for n, text in questions.items())) + "\n\n")
     record = job.get("proof") or {}
     if record.get("evidence_fallback"):
         notes.append(proof.TEXT_FALLBACK)
@@ -7255,6 +7388,10 @@ def approver_notes(job):
             notes.append("The PR proof update is pending.")
     if job.get("nit_round"):
         notes.append("The job's nit round is already spent.")
+        if active_nits(job) and (job.get("merge_only") or {}).get("round") == job["round"]:
+            notes.append(f"Every nit was disputed and the change still matches the reviewed patch. "
+                         f"Read round-{job['round']}/build.md under `## Nits` for the builder's answers. "
+                         "The factory includes the disputed findings under Notes for later at merge.")
     else:
         notes.append("The job has not spent its nit round.")
         if not lifecycle.rounds_left(job):
@@ -7339,10 +7476,10 @@ def start_worker(job, role, extra):
             require(state != "running", "the prover is still running")
         record_proof(job)
         save(job)
-        lines.extend(approver_notes(job))
         if conflict := base_preflight(job):
             return finish_merge_failure(job, conflict)
-        refresh_deviation_answers(job)
+        refresh_blocking_answers(job)
+        lines.extend(approver_notes(job))
         why = open_default_questions(job, record=True)
         if why:
             lines.append(why + ". Escalate if these items are still unresolved.")
@@ -7439,7 +7576,7 @@ def cmd_send(job, role, text, *, nudged=False):
         die(f"{job['id']} has no {role} worker recorded (a new session, or the builder was switched); "
             f"start one with `job start {job['id']} {role} ...`")
     if role == "approver":
-        refresh_deviation_answers(job)
+        refresh_blocking_answers(job)
         archive_decision(job)
         text = " ".join([*approver_notes(job), text])
     if role == "prover":
@@ -7642,6 +7779,7 @@ def build_message(job):
                "`- <item>: fixed: <reason>` or `- <item>: disagree: <reason>`. Push any fixes.")
         if before.get("stage") == "merging" and feedback:
             msg += f" Also address the feedback in {feedback[-1].name}."
+        msg += " If you change no file and every answer is disagree, report READY without running checks.sh."
     elif (rd / "merge-back.md").exists():
         msg = f"Read round-{n}/merge-back.md and base-sync.md, fix it, and update build.md."
     elif (before.get("stage") == "approve"
@@ -7776,7 +7914,7 @@ def next_review(job, since):
         return [("wait", f"job advance (pid {w['pid']}) waiting for the CI rerun on PR #{job['pr']} "
                          f"since {clock(entry_time({'at': w['since']}))}")]
     skipped = job.get("skipped_reviews") or {}
-    start, waits = [], []
+    start, waits, ready = [], [], []
     for lens in reviewers(job):
         if lens in skipped:
             continue
@@ -7787,13 +7925,17 @@ def next_review(job, since):
             waits.append(waiting(f"reviewer-{lens}", w))
         elif state == "silent":
             out.append(nudge(job, f"reviewer-{lens}", f"round-{job['round']}/review-{lens}.md"))
+        else:
+            ready.append(lens)
+    reading = read_reviews(job) if ready or not (start or waits or out) else None
+    if ready:
+        ask_spec_conflicts(job, {lens: reading[0][lens] for lens in ready})
     if start:
         out.insert(0, ("start", f"{' '.join(start)} (`{JOB} start {i} <role>` for each, in one message)"))
     if waits:
         out.append(("wait", ", ".join(waits)))
     if out:
         return out
-    reading = read_reviews(job)
     for lens, problem in reading[1].items():
         out.append(("send", f"{JOB} send {i} reviewer-{lens} "
                     + shlex.quote(f"review-{lens}.md does not count: {problem}. Fix it and report again.")))
@@ -8110,6 +8252,8 @@ def main(argv):
         elif cmd == "advance" and len(args) == 2:
             job = sync(resolve(args[0]))
             old = job["stage"]
+            if old == "review":
+                ask_spec_conflicts(job, job["reviews"])
             if args[1] == "approve":
                 decision = transition_decision(job, "approve")
                 require(decision.action == "advance", decision.reason)
@@ -8129,7 +8273,8 @@ def main(argv):
             save(sync(job))
             print(f"{job['id']}: {job['stage']} (round {job['round']})")
             if args[1] == "review" and job.get("merge_only"):
-                print(f"{job['id']}: merge-only round: the change is the same as round {job['merge_only']['from']}, "
+                reason = "all nits disputed" if active_nits(job) else "merge-only round"
+                print(f"{job['id']}: {reason}: the change is the same as round {job['merge_only']['from']}, "
                       f"every review carries its PASS; don't start reviewers: `job advance {job['id']} approve`")
             elif args[1] == "review":
                 skipped = job.get("skipped_reviews") or {}

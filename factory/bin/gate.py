@@ -185,7 +185,7 @@ def run_checks(job, base_ref=None, mode="full", *, worktree=None):
         env["FACTORY_BASE_REF"] = base_ref
     role = "builder" if mode == "full" else "gate"
     result = heavy.run(REPO, CONFIG, ["bash", str(CHECKS)], cwd=worktree or job["worktree"],
-                       env=env, job=job["id"], role=role, prefix="gate", capture=True)
+                       env=env, job=job["id"], role=role, prefix="gate", capture=True, round_number=job["round"])
     if mode == "merge" and wait_fd is not None:
         with os.fdopen(int(wait_fd), "w") as wait:
             json.dump([result.waited, heavy.wait_blocker(result.blocked_by, job["id"])], wait)
@@ -255,15 +255,16 @@ def checks_hash():
     return hashlib.sha1(CHECKS.read_bytes()).hexdigest()
 
 
-def reusable(checks_md, commit):
-    """True when the round's checks.md declares PASS for this very commit with this very
-    checks.sh, and checks.sh runs the same at merge as in a round (it never reads FACTORY_GATE)."""
+def reusable(checks_md, commit, *, base_commit=None):
+    """Reuse a round PASS with the same head and script. Within a round, the base must
+    also match. At merge, the script must run the same checks as in a round."""
     got = jobfiles.checks(checks_md)
-    if got["verdict"] != "PASS":
+    if got["verdict"] != "PASS" or got["commit"] != commit or got["checks_sh"] != checks_hash():
         return False
-    code = [l for l in CHECKS.read_text().splitlines() if not l.lstrip().startswith("#")]
-    return (got["commit"] == commit and got["checks_sh"] == checks_hash()
-            and not any("FACTORY_GATE" in l for l in code))
+    if base_commit is not None:
+        return got["base_commit"] == base_commit
+    return not any("FACTORY_GATE" in line for line in CHECKS.read_text().splitlines()
+                   if not line.lstrip().startswith("#"))
 
 
 def coverage_snapshot(worktree, lcov):
@@ -351,15 +352,32 @@ def run_gate(job, merge):
             print(f"GATE: PASS ({job_id} round {job['round']}, reused checks.md: same commit {commit[:7]})")
             sys.exit(0)
     waited = waited_minutes(job) if not merge else None
-    if not merge:
-        report_config = CONFIG.get("report", {})
-        lcov = report_config.get("coverage_lcov") if isinstance(report_config, dict) else None
-        lcov_before = coverage_snapshot(worktree, lcov)
-    result = run_checks(job, base_ref, "merge" if merge else "round")
-    if not merge:
-        lcov_after = coverage_snapshot(worktree, lcov)
-    code, log, seconds = result.returncode, strip_ansi(result.stdout or ""), int(result.seconds)
-    other, queued = result.blocked_by, int(result.waited)
+    base_commit = git(worktree, "rev-parse", base_ref).strip() if not merge else None
+    reused_round = None
+    if not merge and not (protected or commits) and commit == (job.get("carry") or {}).get("head"):
+        if k := factory_job.unchanged_nit_from(job, commit):
+            previous = round_dir.with_name(f"round-{k}")
+            if (reusable(previous / "checks.md", commit, base_commit=base_commit)
+                    and not git(worktree, "status", "--porcelain").strip()):
+                try:
+                    log = (previous / "checks.log").read_text()
+                    reused_round = k
+                except (OSError, UnicodeError):
+                    pass
+    if reused_round:
+        code, seconds = 0, 0
+        other, queued = None, 0
+        lcov_before = lcov_after = None
+    else:
+        if not merge:
+            report_config = CONFIG.get("report", {})
+            lcov = report_config.get("coverage_lcov") if isinstance(report_config, dict) else None
+            lcov_before = coverage_snapshot(worktree, lcov)
+        result = run_checks(job, base_ref, "merge" if merge else "round")
+        if not merge:
+            lcov_after = coverage_snapshot(worktree, lcov)
+        code, log, seconds = result.returncode, strip_ansi(result.stdout or ""), int(result.seconds)
+        other, queued = result.blocked_by, int(result.waited)
     verdict = "PASS" if code == 0 and not protected and not commits else "FAIL"
     name = "merge-checks" if merge else "checks"
     (round_dir / f"{name}.log").write_text(log)
@@ -371,7 +389,8 @@ def run_gate(job, merge):
     lines = TAIL if verdict == "FAIL" else PASS_TAIL
     tail = "\n".join(log.rstrip().splitlines()[-lines:])
     summary = [
-        f"checks.sh {'passed' if code == 0 else f'failed with exit {code}'} in {seconds}s",
+        f"Reused round {reused_round}'s checks.sh PASS for the same commit and base"
+        if reused_round else f"checks.sh {'passed' if code == 0 else f'failed with exit {code}'} in {seconds}s",
         f"Protected paths: {'changed: ' + ', '.join(protected) if protected else 'none changed'}",
         f"Commit {commit[:7]}" + (", synced with the latest main before merging" if merge else ""),
     ]
@@ -385,19 +404,22 @@ def run_gate(job, merge):
         holder = (f"another gate ({other['job']})" if other.get("role") == "gate" and other.get("job")
                   else f"a heavy command ({heavy.describe(other)})")
         summary.append(f"Waited {queued}s for {holder} before checks.sh ran; not counted in its {seconds}s")
-    if waited is not None and waited >= WAIT_NOTE_MINUTES:
+    if not reused_round and waited is not None and waited >= WAIT_NOTE_MINUTES:
         summary.append(f"The gate ran {waited} min after the job entered `gate`: that time went to "
                        f"waiting for the orchestrator, not to checks.sh ({seconds}s)")
+    metadata = f"BASE_COMMIT: {base_commit}\n" if not merge else ""
+    outcome = f"reused round {reused_round}'s checks.sh" if reused_round else f"checks.sh exit {code} in {seconds}s"
+    evidence = outcome.capitalize() if reused_round else f"Exit {code} in {seconds}s"
     (round_dir / f"{name}.md").write_text(
-        f"GATE: {verdict}\nCOMMIT: {commit}\nCHECKS_SH: {checks_hash()}\n\n"
+        f"GATE: {verdict}\nCOMMIT: {commit}\nCHECKS_SH: {checks_hash()}\n" + metadata + "\n"
         "## Summary\n" + "\n".join(f"- {s}" for s in summary) + "\n\n"
         "## Protected paths\n"
         + ("\n".join(f"- {p}" for p in protected) if protected else "None changed.") + "\n\n"
         + (f"## Commit format\n{commits}\n" if commits else "")
         + (failures_section(log) if code != 0 else "")
-        + f"## checks.sh\nExit {code} in {seconds}s. Last {lines} lines of {name}.log:\n\n```\n{tail}\n```\n"
+        + f"## checks.sh\n{evidence}. Last {lines} lines of {name}.log:\n\n```\n{tail}\n```\n"
     )
-    print(f"GATE: {verdict} ({job_id} round {job['round']}, checks.sh exit {code} in {seconds}s"
+    print(f"GATE: {verdict} ({job_id} round {job['round']}, {outcome}"
           + (f", after waiting {queued}s for {heavy.gate_holder(other)}" if other is not None else "")
           + (f", protected paths changed: {', '.join(protected)}" if protected else "")
           + (", commit format" if commits else "") + ")")

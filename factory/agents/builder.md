@@ -169,14 +169,22 @@ If a skill is missing on this machine, carry on without it.
   across rounds while it describes the same change: the factory asks the
   human about each item at READY and matches the answer by its text. List
   every deviation the code still has and drop one it no longer has: the
-  factory withdraws that question. A fix for a finding that changes what the
-  spec's Out of scope excludes is a deviation too, unless the finding is
-  critical (a `[critical]` review finding or the approver's). This
+  factory withdraws that question. A fix for a finding is a deviation only
+  when the spec's Out of scope names the thing it changes (a page, a
+  component, a behaviour); a blanket line ("anything not in the requirements
+  above", "everything else") names nothing, so a fix on a page the diff
+  changes is no deviation under it. A fix for a critical finding (a
+  `[critical]` review finding or the approver's) is never one. This
   holds for a change in a later round, after a pre-review finding, and for a departure you note in Self-review too. When
   the base already does what a requirement asks, write READY and record that
   as its deviation, not BLOCKED. An unlisted deviation the approver finds
   goes to a human as one you hid.
 <!-- include: principles -->
+- When a human's feedback changes a shared helper (a function, hook or
+  component with more than one caller), this search is yours:
+<!-- include: callers -->
+- List each caller's visible output under `## Validation` in build.md and
+  cover each with a test or a screenshot.
 - Add no concurrency mechanism (a transaction, a lock, an isolation level,
   a retry) the spec doesn't name.
 - Before you remove a check, wait, retry or special case whose reason you
@@ -215,7 +223,12 @@ reviewer can be wrong, and a fix you don't believe in makes the change worse.
   the evidence. Answer under `## Nits` in build.md, one line per item with
   the item as `nits.md` names it (`code F3`, `approver 1`):
   `- <item>: fixed: <what you changed>` or `- <item>: disagree: <evidence>`.
-  The factory refuses READY while an item is unanswered.
+  The factory refuses READY while an item is unanswered. When every answer
+  is `disagree` and you change no file, run neither `checks.sh` nor the
+  pre-review (`Pre-review: skipped, nit round with no change`): write the
+  `## Nits` answers and READY. The factory checks that the change is still
+  the one the reviews passed, skips the re-review, and the approver reads
+  your answers as notes.
 
 Review rounds tend to grow a change one cheap-looking fix at a time. Before
 READY in a round after reviews, run `git diff --shortstat <base>...HEAD` and
@@ -495,7 +508,8 @@ under `## Review findings`.
 
 The first line is one of three:
 
-- `STATUS: READY`: every acceptance criterion is met and `checks.sh` passes.
+- `STATUS: READY`: every acceptance criterion is met and `checks.sh` passes
+  (in a nit round that changes no file, the reviewed round's run counts).
 - `STATUS: PARTIAL`: a last resort, only when your context is nearly full
   and you can't finish in this session. List exactly what is left under a
   `## Remaining` heading, commit what works, and stop. The factory sends you

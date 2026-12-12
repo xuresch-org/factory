@@ -194,7 +194,7 @@ def verdict(kind, path):
 
 
 def checks(path):
-    """Read the Verdict, COMMIT and CHECKS_SH from the same checks.md contents.
+    """Read the verdict and metadata from the same checks.md contents.
     Metadata comes from the header block and is None when unavailable."""
     v, h = INVALID, {}
     try:
@@ -205,4 +205,5 @@ def checks(path):
         v = PENDING
     except (OSError, UnicodeDecodeError):
         pass
-    return {"verdict": v, "commit": h.get("COMMIT"), "checks_sh": h.get("CHECKS_SH")}
+    return {"verdict": v, "commit": h.get("COMMIT"), "checks_sh": h.get("CHECKS_SH"),
+            "base_commit": h.get("BASE_COMMIT")}
