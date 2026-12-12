@@ -4657,6 +4657,12 @@ spec = """# Spec
 ## Acceptance criteria
 11. `git grep -n "for now we just show pending" -- apps/web/src` prints nothing.
 - `rg --glob package.json example packages/api`
+- `git diff ignored/diff.ts`
+- `pnpm exec vitest run ignored/test.ts`
+- `pnpm -C apps/web exec vitest run src/tests/new.test.ts && touch src/after.ts`
+- pnpm -C `apps/admin` exec vitest run `src/tests/x`
+- check-tests -C apps/admin ./src/tests/smoke.ts
+- Run cd `packages/api` to inspect its setup, then edit `src/after-cd.ts`.
 - `find ignored/root -name foo && touch src/created.ts`
 - **Operator prerequisites:** Edit `outside/example.ts` by hand.
 grep "a | b" ignored/here.ts
@@ -4672,6 +4678,9 @@ rg word `ignored/backticked.ts`
 - Update the login form -- `apps/web/src/login.tsx`.
 Files in `other/forms/`:
 - Create `other/forms/form.tsx`
+- Own `packages/upcoming/`
+- `README.md` (new)
+- make `src/upcoming.ts` the default entry point
 git diff -- `ignored/pathspec.ts`
 ## Assumptions
 - `assumed/other.ts`
@@ -4680,22 +4689,39 @@ dirs = {"apps/web/src", "packages/api", "ignored/root", "same/line", "keep/dir"}
 files = {"apps/web/src/real.ts", "same/line/real.ts", "keep/dir/file.ts", "src/usage.ts",
          "apps/web/src/login.tsx", "ignored/as-well.ts"}
 assert j.paths_in_spec(spec, lambda p: "tree" if p in dirs else "blob" if p in files else None) == [
-    "src/created.ts", "apps/web/src/real.ts", "same/line/real.ts",
-    "keep/dir/file.ts", "src/usage.ts", "apps/web/src/login.tsx", "other/forms/form.tsx"]
+    "apps/web/src/tests/new.test.ts", "src/after.ts", "apps/admin/src/tests/x", "apps/admin/src/tests/smoke.ts",
+    "src/after-cd.ts", "src/created.ts",
+    "apps/web/src/real.ts", "same/line/real.ts", "keep/dir/file.ts", "src/usage.ts",
+    "apps/web/src/login.tsx", "other/forms/form.tsx", "packages/upcoming/", "README.md", "src/upcoming.ts"]
 '
+}
+
+t_overlap_waits_for_upcoming_files_in_spec_prose() {
+  new_repo overlap-upcoming-files; ticket 01 Peer; ticket 02 Next; commit_all
+  local A B wording path=src/upcoming.ts
+  A=$(to_build 01 low none) && B=$(to_build 02 low none) || return 1
+  printf '# Spec\n\nAdd a new component `%s`.\n' "$path" > "factory/jobs/$A/spec.md"
+  J start "$A" builder >/dev/null || return 1
+  export FAKE_WORKER=running
+  for wording in 'Add a new component `%s`' 'Adds `%s`' '`%s` (new)' 'Create the migration `%s`'; do
+    printf "# Spec\n\n$wording\n" "$path" > "factory/jobs/$B/spec.md"
+    check "a running builder reserves an upcoming file: $wording" "$(J next "$B")" \
+      "$B: wait: overlaps $A ($path) via $path" || return 1
+  done
 }
 
 t_overlap_job_174_inline_scope() {
   new_repo overlap-174; ticket 01 Peer; ticket 02 Dashboard
   local web=apps/web/src
-  mkdir -p "$web"/components/{sessions,dashboard,shared} "$web/tests" "$web/features/dashboard/components"
+  mkdir -p "$web"/components/{sessions,dashboard,shared} "$web/tests" "$web/features/dashboard/components" src/tests
   touch "$web/components/sessions/SessionListCard.tsx" "$web/components/dashboard/WaitlistSection.tsx" \
     "$web/components/shared/SessionCard.tsx" "$web/tests/dashboard-waitlist-card.test.tsx" \
-    "$web/features/dashboard/components/DashboardUpcomingSessionsCard.test.tsx"
+    "$web/features/dashboard/components/DashboardUpcomingSessionsCard.test.tsx" src/tests/time-zone-formatter-smoke.test.tsx
   commit_all
   local A B
   A=$(to_build 01 low none) && B=$(J create f/02) || return 1
-  build_commit "$A" "$web/components/shared/SessionCard.tsx" changed || return 1
+  build_commit "$A" "$web/components/shared/SessionCard.tsx" changed &&
+  build_commit "$A" src/tests/time-zone-formatter-smoke.test.tsx changed || return 1
   intake "$B" low ui
   sed -i '/^## Scope/,$d' "factory/jobs/$B/intake.md"
   # Excerpts from job 174's intake report.
@@ -4720,6 +4746,8 @@ assert j.spec_paths(j.load(os.environ["JOB_ID"])) == [
     "apps/web/src/components/sessions/SessionListCard.tsx",
     "apps/web/src/components/dashboard/WaitlistSection.tsx",
     "apps/web/src/tests/dashboard-waitlist-card.test.tsx",
+    "apps/web/src/features/dashboard/components/DashboardUpcomingSessionsCard.test.tsx",
+    "apps/web/src/tests/time-zone-formatter-smoke.test.tsx",
 ]
 ' &&
   check "an unrelated app file does not cause a wait" "$(J next "$B")" "$B: start:"
@@ -5215,10 +5243,10 @@ t_spec_conflicts_are_asked_once_and_answers_reach_approval() {
   printf 'VERDICT: PASS\n\n- Spec conflict: %s\n' "$conflict" > "$report"
   J next "$id" >/dev/null && ! grep -Fq 'How should the job resolve' "$issue" || return 1
   review "$id" 1 code CHANGES
-  printf '\n## Notes\n- Spec conflict: %s\n' "$conflict" >> "$report"
+  printf '\n## Notes\n- **Spec conflict:** %s. The intake asks for the original behaviour.\n' "$conflict" >> "$report"
   J next "$id" >/dev/null &&
   check "a valid review asks the numbered question immediately" "$(cat "$issue")" \
-    "1. How should the job resolve this spec conflict? $conflict" &&
+    "1. How should the job resolve this spec conflict? $conflict"$'\n' &&
   check "conflict notification is high priority" "$(head -n1 "$inbox")" high &&
   check "conflict notification explains the merge stop" "$(cat "$inbox")" \
     'The job stops before the merge until each one has an answer.' &&
@@ -5227,7 +5255,9 @@ t_spec_conflicts_are_asked_once_and_answers_reach_approval() {
   [[ $(field "$id" "d['round']") == 2 ]] &&
   to_review "$id" || return 1
   review "$id" 2 code PASS
-  printf '\n## Notes\n- Spec conflict: Requirement 4.3 vs Intake Scope 4\n' >> "$jd/round-2/review-code.md"
+  job_set "$id" "d['spec_conflict_questions']['1'] += '. Older question stored the explanation.'" || return 1
+  printf '\n## Notes\n- **Spec conflict:** Requirement 4.3 vs Intake Scope 4. The requirement asks for something else.\n' \
+    >> "$jd/round-2/review-code.md"
   J next "$id" >/dev/null &&
   [[ $(grep -cF 'How should the job resolve' "$issue") == 1 ]] &&
   [[ $(grep -cF 'spec conflict question(s)' "$inbox") == 1 ]] &&

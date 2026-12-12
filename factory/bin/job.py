@@ -4395,7 +4395,8 @@ DEVIATION_QUESTION = re.compile(r"^(\d+)\. Accept this deviation\? (.+)$", re.M)
 DEVIATION_WITHDRAWAL = re.compile(r"^D(\d+): withdrawn", re.M)
 DEVIATION_REPLY = re.compile(r"^D([1-9]\d*)\s*:\s*(yes|no)[.!]?$", re.I)
 DEVIATION_TEXT_REPLY = re.compile(r"^(yes|no|approved|rejected)\s*:\s*(.+)$", re.I)
-SPEC_CONFLICT = re.compile(r"Spec conflict:\s+(.+?)\s+vs\s+(.+)")
+SPEC_CONFLICT = re.compile(r"\s*Spec conflict:\s+(.+?)\s+vs\s+(.+)", re.I)
+CONFLICT_EMPHASIS = re.compile(r"(?<!\w)(\*\*|__|\*|_)(?=\S)(.+?)(?<=\S)\1(?!\w)")
 CONFLICT_QUESTION = re.compile(r"^(\d+)\. How should the job resolve this spec conflict\? (.+)$", re.M)
 CONFLICT_REPLY = re.compile(r"^C([1-9]\d*)\s*:\s*(\S.*)$", re.I)
 CONFLICT_ACCEPTANCE = re.compile(r"^- (?:\S+ )?@\S+ answered spec conflict C(\d+):")
@@ -4525,8 +4526,17 @@ def conflict_question_block(job, comment, issue):
     return ()
 
 
+def conflict_pair(text):
+    left, sep, right = deviation_key(CONFLICT_EMPHASIS.sub(r"\2", text)).partition(" vs ")
+    if not sep:
+        return left, ""
+    # Dotted criterion numbers such as 4.3 are part of the name.
+    right = re.split(r"[.!?](?=\s|$)", right, maxsplit=1)[0].rstrip()
+    return left, right
+
+
 def conflict_key(text):
-    return tuple(sorted(deviation_key(text).split(" vs ", 1)))
+    return tuple(sorted(conflict_pair(text)))
 
 
 def ask_spec_conflicts(job, verdicts):
@@ -4539,9 +4549,10 @@ def ask_spec_conflicts(job, verdicts):
             path = round_dir(job) / f"review-{lens}.md"
             for line in answer_lines(path.read_text()):
                 line = re.sub(r"^\s*(?:[-*+]|\d+[.)])\s+", "", line).strip()
-                if match := SPEC_CONFLICT.fullmatch(line):
-                    text = f"{match[1]} vs {match[2]}"
-                    items.setdefault(conflict_key(text), text)
+                if match := SPEC_CONFLICT.fullmatch(CONFLICT_EMPHASIS.sub(r"\2", line)):
+                    left, right = conflict_pair(f"{match[1]} vs {match[2]}")
+                    if right:
+                        items.setdefault(tuple(sorted((left, right))), f"{left} vs {right}")
         if not items:
             return
         covered = {conflict_key(text) for text in (job.get("spec_conflict_questions") or {}).values()}
@@ -6977,24 +6988,33 @@ def role_port(job, role):
 OVERLAP_STAGES = {"build", "gate", "review", "approve", "merging"}
 
 
-def repo_path(token, path_kind, *, allow_new=False, allow_top_level_dir=False):
+def repo_path(token, path_kind, *, directory=None, inline=False, allow_top_level_dir=False):
     """A spec token as a repo-relative path (a directory ends in /), or None.
-    Reservations must exist under the root unless the spec names a new file.
+    A file-shaped mention or an explicit directory can reserve a new path.
     A top-level directory (`src/`) can exclude paths but is too broad to wait on."""
     t = token.strip("*_\"'()[]{}<>,;!?")
     t = re.sub(r"(?::\d+(?:[-:]\d+)*|#L\d+\S*)$", "", t).rstrip(".:,;")
     t = t.removeprefix("./")
-    if not re.fullmatch(r"[\w.@+/-]+", t) or t.startswith(("/", "-", "..")) or "//" in t:
+    if not re.fullmatch(r"[\w.@+/-]+", t) or t.startswith(("/", "-")) or "//" in t:
         return None
     is_dir, t = t.endswith("/"), t.rstrip("/")
     if t in {"", "."}:
         return None
-    kind = "tree" if is_dir and allow_top_level_dir else path_kind(t)
+    has_extension = bool(re.search(r"\.[A-Za-z]\w*$", t))
+    if directory is not None:
+        if "/" not in t and not has_extension and not is_dir:
+            return None
+        t = os.path.normpath(os.path.join(directory, t))
+        if not re.fullmatch(r"[\w.@+/-]+", t):
+            return None
+    if t.startswith(("/", "..")) or "/../" in t or t.endswith("/..") or t == ".":
+        return None
+    kind = "tree" if is_dir else path_kind(t)
     if kind == "tree":
         return t + "/" if "/" in t or allow_top_level_dir else None
     if kind == "blob":
         return t if not is_dir else None
-    if allow_new and not is_dir and ("/" in t or re.search(r"\.[A-Za-z]\w*$", t)):
+    if (has_extension and ("/" in t or inline)) or directory is not None:
         return t
     return None
 
@@ -7027,43 +7047,50 @@ def tree_path_kind(commit):
     return kinds.get
 
 
+SPEC_COMMANDS = {
+    "bash", "bun", "cargo", "cat", "cd", "dotnet", "find", "git", "grep", "ls",
+    "node", "npm", "npx", "pnpm", "pytest", "python", "python3", "rg", "sh", "vitest", "yarn",
+}
+
+
 def spec_tokens(line):
-    """Keep shell arguments out of path mentions, with inline code scoped locally."""
-    at_start = True
-    skip_segment = False
-    skip_argument = False
-    bare_git = False
-    bare_command = False
+    """Yield path candidates and the working directory of any explicit -C."""
+    at_start, bare_command, bare_directory = True, None, None
+    skip_segment, directory_next = False, False
     line = re.sub(r"^\s*(?:(?:[-*+]|\d+[.)])\s+)?(?:\[[ xX]\]\s+)?", "", line)
     for code, bare in re.findall(r"`([^`]+)`|([^`]+)", line):
-        if code and skip_segment:
-            continue
-        start, skip, git = (True, False, False) if code else (at_start, skip_segment, bare_git)
-        command = bool(code) or bare_command
-        for token in re.findall(r"""&&|\|\||[|;]|"(?:\\.|[^"\\])*"|'[^']*'|[^\s|;&]+""", code or bare):
+        local = bool(code) and not bare_command and not directory_next
+        start, command, directory = (True, None, None) if local else (at_start, bare_command, bare_directory)
+        skip, next_directory = (False, False) if local else (skip_segment, directory_next)
+        tokens = re.findall(r"""&&|\|\||[|;]|"(?:\\.|[^"\\])*"|'[^']*'|[^\s|;&]+""", code or bare)
+        for i, token in enumerate(tokens):
             if token in {"&&", "||", "|", ";"}:
-                start, skip, skip_argument, git = True, False, False, False
-                command = bool(code)
+                start, command, directory = True, None, None
+                skip, next_directory = False, False
                 continue
-            if skip:
-                continue
-            if (token == "--" and command) or (start and token in {"rg", "grep", "find"}) or (git and token == "grep"):
-                skip = True
-                continue
-            if start and token in {"git", "cd"}:
-                command = True
-            if skip_argument:
-                skip_argument = False
-            elif token in {"-C", "cd"}:
-                skip_argument = True
-            else:
-                yield token
-            git = start and token == "git"
+            if start and (token in SPEC_COMMANDS or tokens[i + 1:i + 2] == ["-C"]
+                          or (code and token in {"go", "make"})):
+                command = token
+                skip = token in {"find", "grep", "rg"}
+            elif not skip:
+                if command == "cd":
+                    command = None
+                elif next_directory:
+                    directory, next_directory = token.strip("\"'"), False
+                elif token == "-C" and command:
+                    next_directory = True
+                elif token == "cd" and not command:
+                    command = token
+                elif command == "git" and token == "grep":
+                    skip = True
+                elif not command or directory is not None:
+                    yield token, directory, bool(code)
             start = False
-        if code:
-            at_start, bare_git = False, False
+        if local:
+            at_start = False
         else:
-            at_start, skip_segment, bare_git, bare_command = start, skip, git, command
+            at_start, bare_command, bare_directory = start, command, directory
+            skip_segment, directory_next = skip, next_directory
 
 
 def paths_in_spec(text, path_kind):
@@ -7080,18 +7107,13 @@ def paths_in_spec(text, path_kind):
                 r"^\s*(?:(?:[-*+]|\d+[.)])\s+)?\**Operator prerequisites\s*\**:\**", line, re.I):
             continue
         out_of_scope = heading == "Out of scope"
-        prefix = ""
-        for token in spec_tokens(line):
-            creates = re.search(r"\b(?:(?:add|create|creates|touch)(?: (?:a|an|the|new|file|test))*"
-                                r"|new(?: (?:file|test))?):?$", prefix, re.I)
-            p = repo_path(token, path_kind, allow_new=bool(creates) or out_of_scope,
-                          allow_top_level_dir=out_of_scope)
+        for token, directory, inline in spec_tokens(line):
+            p = repo_path(token, path_kind, directory=directory, inline=inline, allow_top_level_dir=out_of_scope)
             if p is not None:
                 if out_of_scope:
                     excluded.add(p)
                 else:
                     found[p] = None
-            prefix = f"{prefix} {token.strip('*_')}"
     folders = tuple(p for p in excluded if p.endswith("/"))
     included = [p for p in found if p not in excluded and not p.startswith(folders)]
     files = [p for p in included if not p.endswith("/")]
