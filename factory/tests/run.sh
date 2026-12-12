@@ -6203,6 +6203,52 @@ t_builder_checks_use_job_base() {
     "$wt-s1:unset" "$wt-s1:unset" "$wt-s1:unset") "$BASE_LOG"
 }
 
+t_checks_runs_record_gate_and_heavy_inputs() {
+  new_repo checks-run-records; ticket 01 One
+  # A mode-aware checks.sh forces an actual merge run on the same head.
+  printf '\nprintf "%%s\\n" "${FACTORY_GATE:-manual}"\n' >> factory/checks.sh
+  commit_all
+  local id root="$PWD" wt head base hook input
+  id=$(to_build 01 low none) && build_commit "$id" y.txt change || return 1
+  wt="$PWD/.worktrees/$id"
+  head=$(git -C "$wt" rev-parse HEAD)
+  base=$(git rev-parse HEAD)
+  unset FACTORY_JOB FACTORY_ROLE FACTORY_BASE_REF FACTORY_GATE FACTORY_HEAVY_SLOT
+  (cd "$wt" && "$root/factory/bin/heavy" true &&
+    "$root/factory/bin/heavy" bash "$root/factory/checks.sh" &&
+    FACTORY_JOB="$id" FACTORY_ROLE=builder "$root/factory/bin/heavy" bash factory/checks.sh &&
+    touch FAIL &&
+    (FACTORY_HEAVY_SLOT=nested FACTORY_JOB="$id" FACTORY_ROLE=builder FACTORY_GATE=full FACTORY_BASE_REF="$head" \
+      "$root/factory/bin/heavy" bash -- "$root/factory/checks.sh"; [[ $? == 1 ]]) &&
+    rm FAIL) || return 1
+  hook="$PWD/../transcript.jsonl"
+  input="$PWD/../hook.json"
+  printf '{"message":{"content":"Job: %s."}}\n' "$id" > "$hook"
+  printf '{"agent_transcript_path":"%s"}\n' "$hook" > "$input"
+  factory/bin/gate --hook < "$input" &&
+  ready "$id" && J advance "$id" gate >/dev/null &&
+  factory/bin/gate "$id" >/dev/null &&
+  factory/bin/gate "$id" --merge >/dev/null || return 1
+  python3 - "$id" "$head" "$base" <<'PYTHON'
+import hashlib
+import json
+import sys
+from pathlib import Path
+
+ident, head, base = sys.argv[1:]
+records = Path(f"factory/jobs/{ident}/round-1/checks-runs.jsonl")
+runs = [json.loads(line) for line in records.read_text().splitlines()]
+sha = hashlib.sha1(Path("factory/checks.sh").read_bytes()).hexdigest()
+assert [(r["runner"], r["role"], r["base"], r["mode"], r["exit_code"]) for r in runs] == [
+    ("heavy", None, None, None, 0), ("heavy", "builder", base, None, 0),
+    ("heavy", "builder", head, "full", 1), ("gate", "builder", base, "full", 0),
+    ("gate", "gate", base, "round", 0), ("gate", "gate", base, "merge", 0),
+], runs
+assert all(r["commit"] == head and r["checks_sh"] == sha and r["duration_s"] > 0 for r in runs), runs
+assert [r["started_at"] for r in runs] == sorted(r["started_at"] for r in runs), runs
+PYTHON
+}
+
 t_readers_share_jobfiles() {  # job, gate (and --hook), route and report read job.json through jobfiles.py
   new_repo shared; ticket 01 One; commit_all
   mv factory/bin/jobfiles.py factory/bin/_jobfiles_real.py

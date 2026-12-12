@@ -5,8 +5,10 @@ Run a command in a shared slot for this repository and machine.
 """
 
 import fcntl
+import hashlib
 import json
 import os
+import re
 import shlex
 import signal
 import socket
@@ -152,10 +154,77 @@ def communicate(child, stopped):
             os.killpg(child.pid, signal.SIGKILL)
 
 
-def run(repo, config, cmd, *, cwd=None, env=None, job=None, role=None, prefix="heavy", capture=False, pool="heavy"):
+def checks_script(cmd, cwd):
+    """Recognize the direct checks.sh entry points, including bash -- <script>."""
+    args = cmd
+    if Path(cmd[0]).name in {"bash", "sh"}:
+        args = cmd[1:]
+        if args and args[0] == "--":
+            args = args[1:]
+    if not args or args[0].startswith("-"):
+        return None
+    script = Path(cwd, args[0])
+    return script if script.parts[-2:] == ("factory", "checks.sh") else None
+
+
+def git_value(cwd, env, *args):
+    result = subprocess.run(["git", *args], cwd=cwd, env=env, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, text=True, errors="replace")
+    return result.stdout.strip() if result.returncode == 0 else None
+
+
+def checks_log(repo, cwd, env, job, round_number):
+    jobs = repo / "factory" / "jobs"
+    # Older prompts and manual invocations may omit FACTORY_JOB. Associate a
+    # standard job or slice branch with its round without changing its command's env.
+    if not job:
+        branch = git_value(cwd, env, "symbolic-ref", "--short", "HEAD") or ""
+        if branch.startswith("factory/"):
+            job = branch.removeprefix("factory/")
+            if Path(job).name == job and not jobfiles.job_path(jobs, job).is_file():
+                job = re.sub(r"-s\d+$", "", job)
+    if job and job != ".." and Path(job).name == job:
+        if round_number is None:
+            with suppress(OSError, ValueError):
+                round_number = jobfiles.load_job(jobs, job).get("round")
+        if isinstance(round_number, int):
+            return jobs / job / f"round-{round_number}" / "checks-runs.jsonl"
+    return jobs / "_checks-runs.jsonl"
+
+
+def checks_identity(script, cwd, env):
+    base = env.get("FACTORY_BASE_REF")
+    return {
+        "commit": git_value(cwd, env, "rev-parse", "--verify", "HEAD^{commit}"),
+        "base": git_value(cwd, env, "rev-parse", "--verify", "--end-of-options", base + "^{commit}") if base else None,
+        "checks_sh": hashlib.sha1(script.read_bytes()).hexdigest(),
+        "mode": env.get("FACTORY_GATE"),
+    }
+
+
+def record_checks(path, identity, started_at, result, role, runner):
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as log:
+            fcntl.flock(log, fcntl.LOCK_EX)
+            log.write(json.dumps(dict(identity, started_at=started_at, duration_s=result.seconds,
+                                      exit_code=result.returncode, role=role, runner=runner)) + "\n")
+    except OSError as exc:
+        print(f"heavy: could not record checks.sh run: {exc}", file=sys.stderr)
+
+
+def run(repo, config, cmd, *, cwd=None, env=None, job=None, role=None, prefix="heavy", capture=False, pool="heavy",
+        round_number=None):
     cwd = str(cwd or Path.cwd())
     env = os.environ.copy() if env is None else env
     info = {"job": job, "role": role, "command": shlex.join(cmd).replace("\n", r"\n"), "cwd": cwd}
+    script = checks_script(cmd, cwd)
+    log, identity = None, None
+    if script:
+        try:
+            log = checks_log(repo, cwd, env, job, round_number)
+        except OSError as exc:
+            print(f"heavy: could not locate the checks.sh log: {exc}", file=sys.stderr)
     interrupted = None
 
     def on_signal(signum, _frame):
@@ -170,12 +239,23 @@ def run(repo, config, cmd, *, cwd=None, env=None, job=None, role=None, prefix="h
         with slot(repo, config, info, stopped, pool=pool, prefix=prefix, env=env) as (child_env, waited, blocker):
             if interrupted:
                 return Result(128 + interrupted, waited=waited, blocked_by=blocker)
+            if log:
+                try:
+                    identity = checks_identity(script, cwd, child_env)
+                except OSError as exc:
+                    print(f"heavy: could not identify checks.sh run: {exc}", file=sys.stderr)
+            if interrupted:
+                return Result(128 + interrupted, waited=waited, blocked_by=blocker)
+            started_at = time.time()
             started = time.monotonic()
             output = {"stdout": subprocess.PIPE, "stderr": subprocess.STDOUT, "text": True} if capture else {}
             with subprocess.Popen(cmd, cwd=cwd, env=child_env, start_new_session=True, **output) as child:
                 stdout = communicate(child, stopped)
             code = 128 + interrupted if interrupted else child.returncode
-            return Result(code if code >= 0 else 128 - code, stdout, time.monotonic() - started, waited, blocker)
+            result = Result(code if code >= 0 else 128 - code, stdout, time.monotonic() - started, waited, blocker)
+        if identity:
+            record_checks(log, identity, started_at, result, role, "gate" if prefix == "gate" else "heavy")
+        return result
     except Stopped:
         return Result(128 + interrupted)
     finally:
@@ -218,17 +298,19 @@ def main(argv):
         job, role = env.get("FACTORY_JOB"), env.get("FACTORY_ROLE")
         nested = SLOT_ENVS[pool] in env
         needs_base = job and "FACTORY_BASE_REF" not in env
-        if nested and not needs_base:
+        cwd = Path.cwd()
+        script = checks_script(argv, cwd)
+        if nested and not needs_base and not script:
             os.execvpe(argv[0], argv, env)
         # Browser scripts can take heavy slots. Forbid the reverse order.
-        if pool == "browser" and SLOT_ENVS["heavy"] in os.environ:
+        if pool == "browser" and not nested and SLOT_ENVS["heavy"] in os.environ:
             raise ValueError("start the browser session before taking a heavy slot")
-        cwd = Path.cwd()
         try:
             repo = main_checkout(cwd)
         except subprocess.CalledProcessError:
-            if not nested:
-                raise
+            if nested:
+                os.execvpe(argv[0], argv, env)
+            raise
         else:
             if needs_base:
                 # Job state is optional for running heavy commands.
@@ -237,9 +319,9 @@ def main(argv):
                     _, base_ref = jobfiles.builder_check_context(state, role=role, cwd=cwd)
                     if base_ref:
                         env["FACTORY_BASE_REF"] = base_ref
-        if nested:
+        if nested and not script:
             os.execvpe(argv[0], argv, env)
-        config = json.loads((repo / "factory" / "config.json").read_text())
+        config = {} if nested else json.loads((repo / "factory" / "config.json").read_text())
         result = run(repo, config, argv, env=env, job=job, role=role, pool=pool, prefix=pool)
     except subprocess.CalledProcessError as exc:
         print(f"heavy: cannot find the factory's Git checkout: {exc.stderr}", file=sys.stderr)

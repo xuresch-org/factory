@@ -185,7 +185,7 @@ def run_checks(job, base_ref=None, mode="full", *, worktree=None):
         env["FACTORY_BASE_REF"] = base_ref
     role = "builder" if mode == "full" else "gate"
     result = heavy.run(REPO, CONFIG, ["bash", str(CHECKS)], cwd=worktree or job["worktree"],
-                       env=env, job=job["id"], role=role, prefix="gate", capture=True)
+                       env=env, job=job["id"], role=role, prefix="gate", capture=True, round_number=job["round"])
     if mode == "merge" and wait_fd is not None:
         with os.fdopen(int(wait_fd), "w") as wait:
             json.dump([result.waited, heavy.wait_blocker(result.blocked_by, job["id"])], wait)
