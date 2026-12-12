@@ -724,7 +724,8 @@ what to do), when one is merged or rejected, and when the base's CI fails after 
 start or running. A systemd user timer runs `job stalled` every five minutes
 and reports a ready step after `ready_minutes` (3 by default) or a longer
 stall after `stall_minutes`. The Orca channel receives the notice immediately. During
-`stall_quiet_hours`, the other channels get one morning summary. A stall
+`stall_quiet_hours`, the other channels get one morning summary of
+persisting stalls and overlap timeouts. A stall
 notice means: run `factory/bin/job next <id>` and do the step it prints. Send no notifications yourself and leave `notify` as it is. If the user asks for phone push, point
 them to the Notifications section of the factory's INSTALL.md (ntfy, the URL in
 an environment variable, never in the repo).

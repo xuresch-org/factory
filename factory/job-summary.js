@@ -58,17 +58,25 @@
     return { total, wait, work: Math.max(0, total - wait) }
   }
 
-  // Idle starts when a stage's report is ready, or its last overlap wait ends.
+  // Measure completed gaps after an overlap or a report. Parallel gaps share wall-clock time.
   function stageIdleMs(entry, next) {
-    if (!next) return null
     const timestamp = (e) => e.t ? e.t * 1000 : Date.parse(e.at)
-    const closed = (entry.overlap_waits || []).map((w) => w.ended).filter(Number.isFinite)
-    const ready = entry.ready_at ?? (closed.length ? Math.max(...closed) : null)
-    if (!Number.isFinite(ready)) return null
     const from = timestamp(entry)
-    const to = timestamp(next)
-    const readyMs = ready * 1000
-    return from <= readyMs && readyMs <= to ? to - readyMs : null
+    const to = next ? timestamp(next) : Infinity
+    const intervals = (entry.overlap_waits || [])
+      .filter((w) => Number.isFinite(w.ended) && Number.isFinite(w.resumed))
+      .map((w) => [w.ended * 1000, w.resumed * 1000])
+    if (next && Number.isFinite(entry.ready_at)) intervals.push([entry.ready_at * 1000, to])
+    const completed = intervals.filter(([start, end]) =>
+      Number.isFinite(start) && Number.isFinite(end) && from <= start && start <= end && end <= to)
+    if (!completed.length) return null
+    let idle = 0
+    let previousEnd = from
+    for (const [start, end] of completed.sort((a, b) => a[0] - b[0])) {
+      idle += Math.max(0, end - Math.max(start, previousEnd))
+      previousEnd = Math.max(end, previousEnd)
+    }
+    return idle
   }
 
   // Verdicts must match the artifact kind and come from the first line.

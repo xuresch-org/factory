@@ -539,7 +539,8 @@ The scan reports stages with a ready report or a released overlap wait after
 `ready_minutes` (3 by default). Other stalls use `stall_minutes` (20 by
 default). Set `stall_minutes` to 0 to disable stall notices. With
 `stall_quiet_hours: "22-7"`, the Orca channel still gets each notice as the scan finds it.
-The other channels get one morning summary for jobs still stalled.
+The other channels get one morning summary with stalls that persist and
+overlap timeouts recorded during quiet hours.
 Set the quiet hours to an empty string to send notices at any hour.
 
 ## Project skills

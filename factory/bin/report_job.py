@@ -414,17 +414,25 @@ def line_ranges(lines):
 
 
 def idle_times(history):
-    """Idle intervals with a known start and a following stage transition."""
+    """List time waiting for a builder after overlap and for the next stage after a report."""
     rows = []
-    for entry, following in zip(history, history[1:]):
-        ready = entry.get("ready_at") or max(
-            (w["ended"] for w in entry.get("overlap_waits", []) if "ended" in w), default=None)
-        if ready is None:
+    for i, entry in enumerate(history):
+        following = history[i + 1] if i + 1 < len(history) else None
+        ready = entry.get("ready_at")
+        waits = [w for w in entry.get("overlap_waits", []) if "ended" in w and "resumed" in w]
+        if ready is None and not waits:
             continue
         start = entry.get("t") or datetime.fromisoformat(entry["at"].replace("Z", "+00:00")).timestamp()
-        end = following.get("t") or datetime.fromisoformat(following["at"].replace("Z", "+00:00")).timestamp()
-        if start <= ready <= end:
-            rows.append(f"- {entry['stage']} (round {entry.get('round', '–')}): {(end - ready) / 60:.1f} min")
+        end = float("inf") if following is None else (
+            following.get("t") or datetime.fromisoformat(following["at"].replace("Z", "+00:00")).timestamp())
+        stage = f"{entry['stage']} (round {entry.get('round', '–')})"
+        for wait in waits:
+            ended, resumed = wait["ended"], wait["resumed"]
+            if start <= ended <= resumed <= end:
+                rows.append(f"- {stage}, overlap with {wait['blocker']} before {wait['role']} started: "
+                            f"{(resumed - ended) / 60:.1f} min")
+        if following is not None and ready is not None and start <= ready <= end:
+            rows.append(f"- {stage}: {(end - ready) / 60:.1f} min")
     return rows or ["No completed idle intervals recorded."]
 
 

@@ -416,12 +416,12 @@ test('local drawer: a missing document keeps the unavailable state', async () =>
   assert.match(d.el('d-doc').innerHTML, /<p class="note">jobs\/030-x\/spec.md: HTTP 404<\/p>/)
 })
 
-test('stage idle uses the report timestamp or closed overlap wait until the next entry', () => {
-  const stage = { t: 100, overlap_waits: [{ ended: 140 }, { ended: 150 }] }
-  assert.equal(J.stageIdleMs(stage, { t: 180 }), 30000)
-  assert.equal(J.stageIdleMs({ ...stage, ready_at: 170 }, { t: 180 }), 10000)
-  assert.equal(J.stageIdleMs({ ...stage, ready_at: 180 }, { t: 180 }), 0)
-  assert.equal(J.stageIdleMs({ ...stage, ready_at: 190 }, { t: 180 }), null)
-  assert.equal(J.stageIdleMs({ t: 100 }, { t: 180 }), null)
-  assert.equal(J.stageIdleMs(stage), null)
+test('stage idle adds closed overlap and ready intervals without counting builder work', () => {
+  const stage = { t: 100, overlap_waits: [{ ended: 140 }, { ended: 150, resumed: 160 }] }
+  assert.equal(J.stageIdleMs(stage, { t: 200 }), 10000)
+  assert.equal(J.stageIdleMs({ ...stage, ready_at: 170 }, { t: 200 }), 40000)
+  assert.equal(J.stageIdleMs({ ...stage, ready_at: 190 }, { t: 180 }), 10000)
+  assert.equal(J.stageIdleMs({ t: 100, ready_at: 180 }, { t: 180 }), 0)
+  assert.equal(J.stageIdleMs({ t: 100, overlap_waits: [{ ended: 150 }] }, { t: 180 }), null)
+  assert.equal(J.stageIdleMs(stage), 10000)
 })
