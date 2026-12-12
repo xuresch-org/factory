@@ -466,7 +466,10 @@ With `ci_at: merge`, `CI: DEFERRED` means the PR stays draft through approval an
   a round of only approver items, the `rerun_every_round` lenses for the
   job's risk), and the round counts
   toward `max_rounds`. A nit it answers `disagree`, and every nit with no
-  nit round left, goes to Notes for later in the merge comment. In a merge-only round whose change
+  nit round left, goes to Notes for later in the merge comment. When it
+  answers every item `disagree` and the change is the one the reviews
+  passed, `advance` carries the reviews instead of reviewing again, as in a
+  merge-only round. In a merge-only round whose change
   was approved before, `advance` writes `decision.md` (`APPROVE`, carried from
   round k) itself and prints `approval carried`: don't start the approver
   (`job start` refuses), run `factory/bin/job merge <id>`. On GitHub, when

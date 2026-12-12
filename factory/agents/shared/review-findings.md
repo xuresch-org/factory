@@ -10,7 +10,12 @@
   in this job's diff it is about. When every lens passes, the builder gets
   one nit round per job to fix them before the merge, so write a nit only
   for what is worth fixing in this job; an observation about code the diff
-  doesn't touch goes under Notes. A nit the builder disputes there goes to
+  doesn't touch goes under Notes. A nit costs this job a round (a build, the
+  gate, a re-review), so it states a fact you checked and one fix. "If X, do
+  Y, otherwise leave it" is a question to settle first: check X, then raise
+  the nit or drop it. A simplification that by your own reading changes no
+  behaviour and no test goes under Notes, unless it removes something a
+  reader would trip over. A nit the builder disputes there goes to
   Notes for later in the merge comment; there is no second nit round.
 - The factory makes the verdict follow the severities. CHANGES needs at least
   one blocker or should, new or still open; a review with only nits is a PASS, and a PASS with a blocker or should in it is refused and sent back
