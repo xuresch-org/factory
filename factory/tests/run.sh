@@ -4671,16 +4671,70 @@ rg word `ignored/backticked.ts`
 - Update grep usage in `src/usage.ts`.
 - Update the login form -- `apps/web/src/login.tsx`.
 Files in `other/forms/`:
-- `other/forms/form.tsx`
+- Create `other/forms/form.tsx`
 git diff -- `ignored/pathspec.ts`
 ## Assumptions
 - `assumed/other.ts`
 """
 dirs = {"apps/web/src", "packages/api", "ignored/root", "same/line", "keep/dir"}
-assert j.paths_in_spec(spec, lambda p: "tree" if p in dirs else None) == [
+files = {"apps/web/src/real.ts", "same/line/real.ts", "keep/dir/file.ts", "src/usage.ts",
+         "apps/web/src/login.tsx", "ignored/as-well.ts"}
+assert j.paths_in_spec(spec, lambda p: "tree" if p in dirs else "blob" if p in files else None) == [
     "src/created.ts", "apps/web/src/real.ts", "same/line/real.ts",
-    "keep/dir/", "keep/dir/file.ts", "src/usage.ts", "apps/web/src/login.tsx", "other/forms/form.tsx"]
+    "keep/dir/file.ts", "src/usage.ts", "apps/web/src/login.tsx", "other/forms/form.tsx"]
 '
+}
+
+t_overlap_job_174_inline_scope() {
+  new_repo overlap-174; ticket 01 Peer; ticket 02 Dashboard
+  local web=apps/web/src
+  mkdir -p "$web"/components/{sessions,dashboard,shared} "$web/tests" "$web/features/dashboard/components"
+  touch "$web/components/sessions/SessionListCard.tsx" "$web/components/dashboard/WaitlistSection.tsx" \
+    "$web/components/shared/SessionCard.tsx" "$web/tests/dashboard-waitlist-card.test.tsx" \
+    "$web/features/dashboard/components/DashboardUpcomingSessionsCard.test.tsx"
+  commit_all
+  local A B
+  A=$(to_build 01 low none) && B=$(J create f/02) || return 1
+  build_commit "$A" "$web/components/shared/SessionCard.tsx" changed || return 1
+  intake "$B" low ui
+  sed -i '/^## Scope/,$d' "factory/jobs/$B/intake.md"
+  # Excerpts from job 174's intake report.
+  cat >> "factory/jobs/$B/intake.md" <<'MD'
+## Scope
+Build on `fix/post-release`. All three changes are styling in `apps/web`.
+
+1. **Session cards at 320 px (#830).** In `apps/web/src/components/sessions/SessionListCard.tsx` the card can shrink below its content.
+2. **Waitlist rows by card width (#831).** In `apps/web/src/components/dashboard/WaitlistSection.tsx` the row and its info column switch between stacked and side by side by the card's own width.
+
+## Acceptance criteria
+6. A component test renders `SessionListCard` with a long title and asserts that the title's column has `min-w-0` and the title breaks words, and `apps/web/src/tests/dashboard-waitlist-card.test.tsx` (or a new test next to it) asserts that the waitlist row uses container variants rather than `sm:flex-row`. Run: `pnpm -C apps/web exec vitest run src/tests/dashboard-waitlist-card.test.tsx src/features/dashboard/components/DashboardUpcomingSessionsCard.test.tsx --reporter=verbose` plus the new test file; all pass.
+7. Existing tests still pass: `pnpm -C apps/web exec vitest run src/tests/time-zone-formatter-smoke.test.tsx --reporter=verbose`, and `pnpm check` and `pnpm check-types` are clean.
+
+## Sources
+- apps/web/src/features/dashboard/components/DashboardUpcomingSessionsCard.test.tsx
+MD
+  factory/bin/route "$B" >/dev/null && J advance "$B" build >/dev/null || return 1
+  JOB_ID="$B" jobpy '
+import os
+assert j.spec_paths(j.load(os.environ["JOB_ID"])) == [
+    "apps/web/src/components/sessions/SessionListCard.tsx",
+    "apps/web/src/components/dashboard/WaitlistSection.tsx",
+    "apps/web/src/tests/dashboard-waitlist-card.test.tsx",
+]
+' &&
+  check "an unrelated app file does not cause a wait" "$(J next "$B")" "$B: start:"
+}
+
+t_overlap_reserves_a_folder_named_on_its_own() {
+  new_repo overlap-folder; ticket 01 Peer; ticket 02 Folder
+  mkdir -p packages/api; touch packages/api/peer.ts
+  commit_all
+  local A B
+  A=$(to_build 01 low none) && B=$(to_build 02 low none) || return 1
+  build_commit "$A" packages/api/peer.ts changed || return 1
+  printf '# Spec\n\nEdit `packages/api/`.\n\n## Out of scope\n- `packages/api/old.ts`\n' > "factory/jobs/$B/spec.md"
+  check "folder reservation and its source are visible" "$(J next "$B")" \
+    "$B: wait: overlaps $A (packages/api/peer.ts) via packages/api/"
 }
 
 t_overlap_ignores_context_and_excluded_paths() {
@@ -7366,10 +7420,10 @@ t_overlap_ignores_docs_and_honors_merge_order() {
   intake "$second" low none
   factory/bin/route "$second" >/dev/null && J advance "$second" spec >/dev/null || return 1
   local spec="factory/jobs/$second/spec.md"
-  printf '# Spec\n\nEdit `packages/api/CONTEXT.md`.\n' > "$spec"
+  printf '# Spec\n\nCreate `packages/api/CONTEXT.md`.\n' > "$spec"
   J advance "$second" build >/dev/null || return 1
   check "docs do not block" "$(J next "$second")" "start: factory/bin/job start $second builder" || return 1
-  printf '# Spec\n\nEdit `src/shared.ts` and `src/other.ts`.\n' > "$spec"
+  printf '# Spec\n\nCreate `src/shared.ts` and create `src/other.ts`.\n' > "$spec"
   check "both shared paths are shown" "$(J next "$second")" "overlaps $first (src/other.ts, src/shared.ts)" &&
   check "both shared paths are saved" "$(field "$second" "d['history'][-1]['overlap_waits'][-1]['paths']")"     "['src/other.ts', 'src/shared.ts']" || return 1
   printf '\n- #2: merge this job after #99, #98, and #2 (see #5).\n- After #7 & #8 and #9 and before #10.\n- Merge after\n  #11 and after #12.\n' >> "factory/jobs/$first/spec.md"
@@ -7381,7 +7435,7 @@ sys.path.insert(0, "factory/bin")
 import job
 data = job.load(sys.argv[1])
 assert job.merge_after(data) == {"2", "7", "8", "9", "11", "12", "98", "99"}
-assert job.overlap(data) == ("002-two", ())
+assert job.overlap(data) == ("002-two", (), ())
 PY
   )
 }

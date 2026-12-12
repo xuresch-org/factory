@@ -6853,7 +6853,7 @@ def role_port(job, role):
 #
 # Two jobs building on the same file at once collide, and one loses a round to
 # it. So a job's builder doesn't start while another running job has changed a
-# file this job's spec.md names: `job next` says `wait: overlaps <job> (<file>)`
+# file this job's spec.md names: `job next` says `wait: overlaps <job> (<file>) via <spec path>`
 # and `job start <job> builder` refuses. It compares against the files the
 # other job actually changed (committed on its branch since its base, and
 # uncommitted in its worktrees), not that job's spec, so a spec that names more
@@ -6864,11 +6864,10 @@ def role_port(job, role):
 OVERLAP_STAGES = {"build", "gate", "review", "approve", "merging"}
 
 
-def repo_path(token, path_kind, *, allow_top_level_dir=False):
+def repo_path(token, path_kind, *, allow_new=False, allow_top_level_dir=False):
     """A spec token as a repo-relative path (a directory ends in /), or None.
-    Counts: a file or directory that exists under root, or a new file the spec
-    plans, a path with a directory and an extension. A top-level directory
-    (`src/`) can exclude paths but is too broad to wait on."""
+    Reservations must exist under the root unless the spec names a new file.
+    A top-level directory (`src/`) can exclude paths but is too broad to wait on."""
     t = token.strip("*_\"'()[]{}<>,;!?")
     t = re.sub(r"(?::\d+(?:[-:]\d+)*|#L\d+\S*)$", "", t).rstrip(".:,;")
     t = t.removeprefix("./")
@@ -6877,12 +6876,12 @@ def repo_path(token, path_kind, *, allow_top_level_dir=False):
     is_dir, t = t.endswith("/"), t.rstrip("/")
     if t in {"", "."}:
         return None
-    kind = "tree" if is_dir else path_kind(t)
+    kind = "tree" if is_dir and allow_top_level_dir else path_kind(t)
     if kind == "tree":
         return t + "/" if "/" in t or allow_top_level_dir else None
     if kind == "blob":
-        return t
-    if "/" in t and re.search(r"\.[A-Za-z]\w*$", t.rsplit("/", 1)[1]):
+        return t if not is_dir else None
+    if allow_new and not is_dir and ("/" in t or re.search(r"\.[A-Za-z]\w*$", t)):
         return t
     return None
 
@@ -6955,7 +6954,7 @@ def spec_tokens(line):
 
 
 def paths_in_spec(text, path_kind):
-    lines = []
+    found = {}
     excluded = set()
     heading = ""
     for line in text.splitlines():
@@ -6963,38 +6962,27 @@ def paths_in_spec(text, path_kind):
             continue
         if line.startswith("## "):
             heading = line[3:].rstrip()
-            lines.append((0, False, False, ()))
             continue
         if heading in {"Assumptions", "Context", "Sources", "Main claim"} or re.match(
                 r"^\s*(?:(?:[-*+]|\d+[.)])\s+)?\**Operator prerequisites\s*\**:\**", line, re.I):
             continue
         out_of_scope = heading == "Out of scope"
-        paths = tuple(p for token in spec_tokens(line)
-                      if (p := repo_path(token, path_kind, allow_top_level_dir=out_of_scope)))
-        if out_of_scope:
-            excluded.update(paths)
-        else:
-            expanded = line.expandtabs(4)
-            indent = len(expanded) - len(expanded.lstrip())
-            bullet = bool(re.match(r"^\s*(?:[-*+]|\d+[.)])\s+", line))
-            introduces_list = not bullet and line.rstrip().endswith(":")
-            lines.append((indent, bullet, introduces_list, paths))
-    found = {}
-    for i, (indent, _, introduces_list, paths) in enumerate(lines):
-        if not any(p.endswith("/") for p in paths):
-            found.update(dict.fromkeys(paths))
-            continue
-        nearby = list(paths)
-        for child_indent, bullet, _, children in lines[i + 1:]:
-            if child_indent < indent or (child_indent == indent and not (introduces_list and bullet)):
-                break
-            if bullet:
-                nearby.extend(children)
-        for p in paths:
-            if not p.endswith("/") or not any(f.startswith(p) and not f.endswith("/") for f in nearby):
-                found[p] = None
+        prefix = ""
+        for token in spec_tokens(line):
+            creates = re.search(r"\b(?:(?:add|create|creates|touch)(?: (?:a|an|the|new|file|test))*"
+                                r"|new(?: (?:file|test))?):?$", prefix, re.I)
+            p = repo_path(token, path_kind, allow_new=bool(creates) or out_of_scope,
+                          allow_top_level_dir=out_of_scope)
+            if p is not None:
+                if out_of_scope:
+                    excluded.add(p)
+                else:
+                    found[p] = None
+            prefix = f"{prefix} {token.strip('*_')}"
     folders = tuple(p for p in excluded if p.endswith("/"))
-    return [p for p in found if p not in excluded and not p.startswith(folders)]
+    included = [p for p in found if p not in excluded and not p.startswith(folders)]
+    files = [p for p in included if not p.endswith("/")]
+    return [p for p in included if not p.endswith("/") or not any(f.startswith(p) for f in files)]
 
 
 def changed_files(where, base):
@@ -7045,7 +7033,7 @@ def overlap_ignored(path):
 
 
 def overlap(job, slice_=None):
-    """Return the peer and all paths blocking a builder, or an explicit predecessor."""
+    """Return the peer, its blocking paths and this job's matched paths."""
     if not CONFIG.get("overlap_wait", True) or not Path(job["worktree"]).exists():
         return None
     peers = [other for other in peer_jobs() if other["stage"] not in TERMINAL]
@@ -7072,7 +7060,7 @@ def overlap(job, slice_=None):
         before.update(peer for peer in cycle if by_issue[peer]["id"] < job["id"])
         after.update(peer for peer in cycle if by_issue[peer]["id"] > job["id"])
     if before:
-        return min(by_issue[peer]["id"] for peer in before), ()
+        return min(by_issue[peer]["id"] for peer in before), (), ()
 
     mine = [p for p in (slice_["owns"] if slice_ else spec_paths(job)) if not overlap_ignored(p)]
     where = slice_worktree(job, slice_["n"]) if slice_ else job["worktree"]
@@ -7098,10 +7086,15 @@ def overlap(job, slice_=None):
             place = slice_worktree(other, s["n"])
             changed = changed_files(place, s.get("fork") or jref(other)) if Path(place).exists() else set()
             paths.update(changed or (s["owns"] if s["state"] == "running" else []))
-        matches = tuple(path for path in sorted(paths) if not overlap_ignored(path)
-                        and any(owns_overlap(path, p) for p in mine))
+        matches, via = [], set()
+        for path in sorted(paths):
+            if not overlap_ignored(path):
+                matched = [p for p in mine if owns_overlap(path, p)]
+                if matched:
+                    matches.append(path)
+                    via.update(matched)
         if matches:
-            return other["id"], matches
+            return other["id"], tuple(matches), tuple(sorted(via))
     return None
 
 
@@ -7140,7 +7133,7 @@ def close_overlap_waits(job):
 
 def record_overlap_wait(job, role, hit):
     active = next((wait for wait in overlap_waits(job) if wait["role"] == role and "ended" not in wait), None)
-    if active and hit == (active["blocker"], tuple(active.get("paths", [active["path"]]))):
+    if active and hit and hit[:2] == (active["blocker"], tuple(active.get("paths", [active["path"]]))):
         return
     if active:
         active["ended"] = time.time()
@@ -7158,8 +7151,8 @@ def overlap_wait(job, slice_=None):
     role = f"builder-s{slice_['n']}" if slice_ else "builder"
     record_overlap_wait(job, role, hit)
     if hit:
-        blocker, paths = hit
-        return f"overlaps {blocker} ({', '.join(paths)})" if paths else f"merge after {blocker}"
+        blocker, paths, matched = hit
+        return f"overlaps {blocker} ({', '.join(paths)}) via {', '.join(matched)}" if paths else f"merge after {blocker}"
     return None
 
 

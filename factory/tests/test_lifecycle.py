@@ -25,7 +25,9 @@ class LifecycleTests(unittest.TestCase):
             "Steps:\n1. Enter `fixture/sample.json`.\n"
             "## Acceptance criteria\nCheck `src/result.py`.\n"
         )
-        self.assertEqual(factory.paths_in_spec(spec, lambda _: None), ["src/used.py", "src/result.py"])
+        files = {"src/used.py", "example/page.html", "fixture/sample.json", "src/result.py"}
+        self.assertEqual(factory.paths_in_spec(spec, lambda p: "blob" if p in files else None),
+                         ["src/used.py", "src/result.py"])
 
     def test_advice_and_explicit_target_share_destination_and_reason(self):
         cases = [
