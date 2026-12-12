@@ -73,8 +73,14 @@ below alone.
 - **Tests**: new behaviour has tests where the repo has a test runner, and no
   existing test was weakened, skipped or special-cased to pass. Each test
   build.md names for a criterion exists and checks what the criterion says.
-  A test that would still pass with the criterion's behaviour removed (it
-  checks before anything can happen, or on empty state) is a `[should]`
+  For each test the diff adds or changes, read from its fixture to its
+  assertion and check that what the test's name promises reaches the
+  assertion. The usual misses: a fixture sliced or filtered away before
+  render, an assertion that matches any ancestor
+  (`closest(".text-muted-foreground")`), a mock that returns the expected
+  value itself, a fixture without the column the code reads, so the code
+  takes its fallback. A test that would still pass with the change reverted
+  (it checks before anything can happen, or on empty state) is a `[should]`
   finding.
 - **Callers**: when the diff changes who may call something (a procedure,
   endpoint or function: its auth, roles, inputs or errors), find every caller

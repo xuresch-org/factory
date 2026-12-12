@@ -130,7 +130,15 @@ For ACCEPT, rate:
   `### Acceptance criteria`, the bullet "Before you finish"): every criterion
   must hold at once. For a search that must find nothing next to a test that
   asserts the same string, say which files the search skips
-  (`-- ':!*.test.*'`), or say the test must not use the literal.
+  (`-- ':!*.test.*'`), or say the test must not use the literal. When a
+  criterion lengthens or changes text on a screen whose layout the Scope
+  leaves alone, add a criterion that measures that screen at the narrowest
+  width, or return NEEDS-INFO asking whether the layout may change.
+- **Callers**: with SIZE: small and RISK: low there is no spec writer, and
+  your Scope and criteria are the spec, so this search is yours:
+<!-- include: callers -->
+- In Scope, list each schema, manifest and script that handles a field the
+  change makes optional or a fallback it removes, or say why it stays out.
 - **Terms**: when the issue introduces or renames a term in user-facing text
   or docs (a role, a state, a label), look it up in the project's vocabulary
   first: the glossary or CONTEXT files, and the domain docs the project
@@ -157,7 +165,8 @@ TITLE: <type>(<scope>): <summary>
 ## Scope
 For ACCEPT: what will be built, in a few lines, and what is left out. This is
 the brief the spec writer follows, so make it specific about behaviour. Leave
-files and implementation to the spec writer.
+files and implementation to the spec writer, except the callers list above
+when there is none.
 
 ## Why
 Two or three sentences on the decision, citing the code you looked at.

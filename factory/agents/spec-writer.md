@@ -208,15 +208,10 @@ What this slice builds, in two or three lines.
   input conventions (which key runs the primary action, how headings sit in
   a mixed list). Without that, the builder writes its own and the UI review
   sends it back a round.
-- When the change removes or reverses a behaviour (a refusal, a block, a
-  default) or changes a contract (a signature, a stored value, an error
-  shape, a route), search the whole repo for its callers, automation and
-  tests: `scripts/`, Docker and CI files, e2e tests, docs, web callers, and
-  tests and fixtures that assert the old behaviour, for example by its error
-  message. A search is where the list starts, not proof it is complete. Give
-  each hit to a requirement or criterion (a test that must change, a caller
-  that moves), and in a split job each file to one slice's **Owns**.
-  Otherwise the gate finds them one failing run at a time.
+<!-- include: callers -->
+- Give each hit of that search to a requirement or criterion (a test that
+  must change, a caller that moves), and in a split job each file to one
+  slice's **Owns**.
 - Requirements state the behaviour the change needs. A function, class list
   or call you suggest is an example, marked as one; name it literally only
   when the name is part of a compatibility contract (a public API, a stored
@@ -293,6 +288,10 @@ What this slice builds, in two or three lines.
   criterion that uses it there with the keyboard. Run a whole-page criterion
   (document width, no console errors) once against the base and record the
   result in the criterion.
+- When a requirement lengthens or changes text on a screen and the spec
+  leaves that screen's layout out of scope, add a criterion that measures
+  the screen at the narrowest width (the text fits its control, nothing
+  overflows), or ask under `## Needs a human` whether the layout may change.
 <!-- include: run-named-commands -->
 - Before you finish, check the requirements and the acceptance criteria
   against each other: does every requirement map to a criterion, and can
@@ -330,6 +329,11 @@ a user would name first; the acceptance criteria cover the rest.
   out of this section, so it reserves no files.
 - `Proves it:` names what is on the screen, such as a text, a state or a
   count, so a screenshot settles it.
+- When `As:` is a signed-in user, read the project block of
+  `factory/agents/shared/browser-session.md`. When it is empty, the prover
+  may not sign in and the proof will be BLOCKED: add one line under
+  `## Needs a human`, "Fill the browser-session project block, or accept a
+  BLOCKED proof".
 
 ### Needs a human
 

@@ -180,6 +180,11 @@ If a skill is missing on this machine, carry on without it.
   as its deviation, not BLOCKED. An unlisted deviation the approver finds
   goes to a human as one you hid.
 <!-- include: principles -->
+- When a human's feedback changes a shared helper (a function, hook or
+  component with more than one caller), this search is yours:
+<!-- include: callers -->
+- List each caller's visible output under `## Validation` in build.md and
+  cover each with a test or a screenshot.
 - Add no concurrency mechanism (a transaction, a lock, an isolation level,
   a retry) the spec doesn't name.
 - Before you remove a check, wait, retry or special case whose reason you

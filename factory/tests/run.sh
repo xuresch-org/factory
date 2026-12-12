@@ -1483,6 +1483,27 @@ assert "Flag any code the change left obsolete as a `[should]` finding." in (age
 PY
 }
 
+t_brief_rules_post_release() {
+  new_repo brief-rules || return 1
+  python3 - <<'PY'
+import sys
+from pathlib import Path
+sys.path.insert(0, "factory/bin")
+import job
+
+agents = Path("factory/agents")
+include = "<!-- include: callers -->"
+roles = {path.stem for path in agents.glob("*.md") if include in path.read_text().splitlines()}
+assert roles == {"spec-writer", "intake", "builder"}, roles
+spec, code = (" ".join(job.render_brief(role, Path("target") / f"{role}.md").read_text().split())
+              for role in ("spec-writer", "reviewer-code"))
+assert "search the whole repo for its callers" in spec
+assert "add a criterion that measures the screen at the narrowest width" in spec
+assert "Fill the browser-session project block, or accept a BLOCKED proof" in spec
+assert "read from its fixture to its assertion" in code
+PY
+}
+
 t_worktree_root_outside_repo() {
   new_repo wtroot; ticket 01 One; commit_all
   local root="$TMP_ROOT/wtroot/outside"
