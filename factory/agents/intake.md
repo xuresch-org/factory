@@ -182,7 +182,10 @@ For NEEDS-INFO only: numbered questions for the author, each with its default.
 
 ## Sources
 Optional, for ACCEPT: files the builder reads for context but doesn't edit,
-one per line. Name the files the job edits in Scope or the criteria.
+one per line. Name the files the job edits in Scope or the criteria. With no
+spec writer, each path there reserves it for this job: a folder counts only
+when no file under it is named, so name the folder alone when the job owns
+all of it, and a new file by its full path, after `add`, `create` or `new`.
 
 ## Protected files
 For PROTECTED only: one bullet per file the change needs, as a repo path

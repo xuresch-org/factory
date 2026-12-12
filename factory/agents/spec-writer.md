@@ -79,9 +79,11 @@ Context, Sources and Assumptions, and on a line that starts `Operator
 prerequisites:`, are read-only; every path elsewhere reserves it as one the
 job edits: the factory holds the builder back while another job changes it.
 Name a path there only when the job edits it, as its full repo-relative path.
-The factory reads paths line by line: it skips a command's search arguments
-(after `grep`, `rg`, `find` or `--`) and narrows a folder to the files
-named on its line or in its child bullets. `Merge after #N` (or `Merge after
+The factory skips a command's search arguments (after `grep`, `rg`, `find`
+or `--`). It drops a folder from the reservation when the spec names any
+file under it anywhere outside Out of scope, so a job that owns a whole
+folder names the folder and no single file under it. A new file stays
+reserved: name it by its full path, after `add`, `create` or `new`. `Merge after #N` (or `Merge after
 #N and #M`) anywhere in the spec holds this builder until those issues' jobs
 have merged.
 
