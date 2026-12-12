@@ -160,6 +160,7 @@ test('hub: duplicate keys from two machines stay apart, repo labels follow the v
 })
 
 test('hub: the detail operation fetches the job and reads its documents from the tree', async () => {
+  const history = [{ stage: 'intake', t: 100, ready_at: 120 }, { stage: 'spec', t: 300 }]
   const doc = { ...FIXTURES[0].doc, rounds: [{ round: 1, gate: 'PASS', reviews: { code: 'CHANGES' } }] }
   const job = hubJob(doc, { id: 'm1~' + doc.id })
   const log = []
@@ -167,11 +168,13 @@ test('hub: the detail operation fetches the job and reads its documents from the
     '/api/repos/o/r/jobs': JSON.stringify({ jobs: [job] }),
     ['/api/repos/o/r/jobs/' + encodeURIComponent(job.id)]: JSON.stringify({ ...job, files: ['spec.md', 'round-1/checks.md', 'round-1/review-code.md', 'job.json'] }),
     ['jobs/' + job.id + '/spec.md']: '# Spec\n',
+    ['jobs/' + job.id + '/job.json']: JSON.stringify({ ...doc, history }),
   }, log) })
   const [s] = await src.list()
   const d = await src.detail(s)
   assert.deepEqual(d.files, ['spec.md', 'round-1/checks.md', 'round-1/review-code.md'])
   assert.equal(d.firstLine('round-1/checks.md'), 'GATE: PASS')
+  assert.equal(J.stageIdleMs(...d.job.history), 180000)
   assert.equal(d.firstLine('round-1/review-code.md'), 'VERDICT: CHANGES')
   sameSplit(d.job.split, FIXTURES[0].expect)
   assert.equal(await src.read(d.job, 'spec.md'), '# Spec\n')
@@ -411,4 +414,14 @@ test('local drawer: a missing document keeps the unavailable state', async () =>
   delete files['jobs/030-x/spec.md']
   await d.run('openDrawer("030-x")')
   assert.match(d.el('d-doc').innerHTML, /<p class="note">jobs\/030-x\/spec.md: HTTP 404<\/p>/)
+})
+
+test('stage idle uses the report timestamp or closed overlap wait until the next entry', () => {
+  const stage = { t: 100, overlap_waits: [{ ended: 140 }, { ended: 150 }] }
+  assert.equal(J.stageIdleMs(stage, { t: 180 }), 30000)
+  assert.equal(J.stageIdleMs({ ...stage, ready_at: 170 }, { t: 180 }), 10000)
+  assert.equal(J.stageIdleMs({ ...stage, ready_at: 180 }, { t: 180 }), 0)
+  assert.equal(J.stageIdleMs({ ...stage, ready_at: 190 }, { t: 180 }), null)
+  assert.equal(J.stageIdleMs({ t: 100 }, { t: 180 }), null)
+  assert.equal(J.stageIdleMs(stage), null)
 })

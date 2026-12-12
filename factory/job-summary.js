@@ -58,6 +58,19 @@
     return { total, wait, work: Math.max(0, total - wait) }
   }
 
+  // Idle starts when a stage's report is ready, or its last overlap wait ends.
+  function stageIdleMs(entry, next) {
+    if (!next) return null
+    const timestamp = (e) => e.t ? e.t * 1000 : Date.parse(e.at)
+    const closed = (entry.overlap_waits || []).map((w) => w.ended).filter(Number.isFinite)
+    const ready = entry.ready_at ?? (closed.length ? Math.max(...closed) : null)
+    if (!Number.isFinite(ready)) return null
+    const from = timestamp(entry)
+    const to = timestamp(next)
+    const readyMs = ready * 1000
+    return from <= readyMs && readyMs <= to ? to - readyMs : null
+  }
+
   // Verdicts must match the artifact kind and come from the first line.
   const DECLARATIONS = {
     review: /^VERDICT:\p{White_Space}*(PASS|CHANGES)$/u,
@@ -190,7 +203,12 @@
         return JSON.parse(await fetchText(api)).jobs.map((j) => fromHub(j, { repo }))
       },
       async detail(job) {
-        const fresh = fromHub(JSON.parse(await fetchText(`${api}/${encodeURIComponent(job.id)}`)), { repo })
+        const id = encodeURIComponent(job.id)
+        const [summary, history] = await Promise.all([
+          fetchText(`${api}/${id}`).then(JSON.parse),
+          fetchText(`jobs/${id}/job.json`).then((raw) => JSON.parse(raw).history).catch(() => undefined),
+        ])
+        const fresh = fromHub({ ...summary, history: history ?? summary.history }, { repo })
         const files = (fresh.files || []).filter((f) => String(f).endsWith('.md'))
         return { job: fresh, files, firstLine: (f) => verdictLine(fresh, f) ?? firstLines.get(`${fresh.id}/${f}`) }
       },
@@ -198,7 +216,7 @@
     }
   }
 
-  const api = { agentSplit, timesOf, verdictOf, roundArtifactKind, roundOf, fromLocal, fromHub, localAdapter, hubAdapter, links }
+  const api = { agentSplit, timesOf, stageIdleMs, verdictOf, roundArtifactKind, roundOf, fromLocal, fromHub, localAdapter, hubAdapter, links }
   if (typeof module === 'object' && module.exports) module.exports = api
   else root.JobSummary = api
 })(typeof self !== 'undefined' ? self : this)

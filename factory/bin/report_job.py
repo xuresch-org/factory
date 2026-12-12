@@ -5,8 +5,11 @@ import re
 import shutil
 import stat
 import subprocess
+from datetime import datetime
 from pathlib import Path
 from time import monotonic
+
+import jobfiles
 
 
 SOURCE_SUFFIXES = set(".bash .c .cc .cjs .clj .cpp .cs .css .dart .ex .exs .go .h .hpp .html "
@@ -410,6 +413,45 @@ def line_ranges(lines):
     return ", ".join(str(lo) if lo == hi else f"{lo}-{hi}" for lo, hi in spans) or "none"
 
 
+def idle_times(history):
+    """Idle intervals with a known start and a following stage transition."""
+    rows = []
+    for entry, following in zip(history, history[1:]):
+        ready = entry.get("ready_at") or max(
+            (w["ended"] for w in entry.get("overlap_waits", []) if "ended" in w), default=None)
+        if ready is None:
+            continue
+        start = entry.get("t") or datetime.fromisoformat(entry["at"].replace("Z", "+00:00")).timestamp()
+        end = following.get("t") or datetime.fromisoformat(following["at"].replace("Z", "+00:00")).timestamp()
+        if start <= ready <= end:
+            rows.append(f"- {entry['stage']} (round {entry.get('round', '–')}): {(end - ready) / 60:.1f} min")
+    return rows or ["No completed idle intervals recorded."]
+
+
+IDLE_HEADING = "Stage idle time"
+
+
+def refresh_idle_times(job_dir, history):
+    """Add completed intervals to the latest report as the job advances past its gate."""
+    for n in range(history[-1]["round"], 0, -1):
+        path = job_dir / f"round-{n}" / "report.md"
+        try:
+            old = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            continue
+        lines = "\n".join(idle_times(history))
+        section = f"## {IDLE_HEADING}\n\n{lines}\n"
+        pattern = rf"^## {IDLE_HEADING}\n[\s\S]*?(?=^## |\Z)"
+        report, replaced = re.subn(pattern, lambda _: section + "\n", old, count=1, flags=re.M)
+        if not replaced:
+            report = old.rstrip() + "\n\n" + section
+        if report != old:
+            tmp = path.with_suffix(".idle.tmp")
+            tmp.write_text(report, encoding="utf-8")
+            tmp.replace(path)
+        return
+
+
 def write(worktree, base_ref, round_dir, verdict, lcov_before, lcov_after):
     inputs = []
     revision = f"{base_ref}...HEAD"
@@ -498,10 +540,15 @@ def write(worktree, base_ref, round_dir, verdict, lcov_before, lcov_after):
     summary = [f"- Round gate: {verdict}.", claims_summary,
                f"- {source_count} changed source files identified, {untested} with no test link found.",
                f"- Changed-line coverage: {'LCOV records available' if coverage is not None else 'unavailable'}."]
+    try:
+        history = jobfiles.read_job(round_dir.parent / "job.json").get("history") or []
+    except INPUT_ERRORS:
+        history = []
     parts = [("Summary", summary), ("Claims", claims_lines or ["No claims to list."]),
              ("Changed code", sources or ["No changed source files listed."]),
              ("Tests for the change", tests or ["No changed source files to link to tests."]),
              ("Coverage", covered or ["No changed-line coverage to list."]),
+             (IDLE_HEADING, idle_times(history)),
              ("Inputs", [f"- {item}" for item in inputs] or ["All inputs available."])]
     report = f"REPORT: {claims_status}, {untested} untested\n\n"
     report += "\n\n".join(f"## {title}\n\n" + "\n".join(body) for title, body in parts) + "\n"

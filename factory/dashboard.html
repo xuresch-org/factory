@@ -467,7 +467,7 @@
   .wf-sum i.other, .wf-b.other { background: var(--other); }
   .wf-tot { font: 12px/1.6 var(--mono); color: var(--muted); margin: 0 0 12px; }
   .wf-tot b { color: var(--text); font-weight: 600; }
-  .wf-row { display: grid; grid-template-columns: 116px minmax(0, 1fr) 54px; gap: 10px; align-items: center; min-height: 22px; font: 12px var(--mono); }
+  .wf-row { display: grid; grid-template-columns: 116px minmax(0, 1fr) 54px 60px; gap: 10px; align-items: center; min-height: 22px; font: 12px var(--mono); }
   .wf-row.rnd { border-top: 1px solid var(--line); margin-top: 4px; padding-top: 4px; }
   .wf-row:first-child { margin-top: 0; border-top: 0; padding-top: 0; }
   .wf-l { color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -476,7 +476,7 @@
   .wf-t { position: relative; height: 14px; background: linear-gradient(var(--line), var(--line)) 0 50% / 100% 1px no-repeat; }
   .wf-b { position: absolute; top: 0; bottom: 0; min-width: 3px; border-radius: 3px; }
   .wf-d { text-align: right; color: var(--muted); white-space: nowrap; }
-  .wf-axis { display: grid; grid-template-columns: 116px minmax(0, 1fr) 54px; gap: 10px; font: 11px var(--mono); color: var(--subtle); margin-top: 4px; }
+  .wf-axis { display: grid; grid-template-columns: 116px minmax(0, 1fr) 54px 60px; gap: 10px; font: 11px var(--mono); color: var(--subtle); margin-top: 4px; }
   .wf-axis > div { display: flex; justify-content: space-between; }
   .cost-head { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; margin: 0 0 6px; }
   .cost-head b { font: 600 24px var(--mono); }
@@ -516,7 +516,7 @@
     .b-sec.calm-box { margin-bottom: 14px; }
     .rb { grid-template-columns: 88px minmax(0, 1fr) auto; }
     .rb .rv { min-width: 0; }
-    .wf-row, .wf-axis { grid-template-columns: 84px minmax(0, 1fr) 46px; gap: 8px; }
+    .wf-row, .wf-axis { grid-template-columns: 84px minmax(0, 1fr) 46px 48px; gap: 8px; }
     .costs-view { padding: 16px 16px 32px; }
     .grid2 { grid-template-columns: 1fr; }
     footer { margin: 0 16px; padding-bottom: 24px; }
@@ -924,6 +924,8 @@ function timelineTable(job) {
   const end = job.ended ? Date.parse(job.ended) : Date.now()
   const total = Math.max(1, end - t0)
   const by = { claude: 0, codex: 0, other: 0, wait: 0 }
+  const idle = h.map((entry, i) => JobSummary.stageIdleMs(entry, h[i + 1]))
+  const idleTotal = idle.reduce((total, ms) => total + (ms ?? 0), 0)
   let lastRound = null
   const rows = h.map((e, i) => {
     const from = Date.parse(e.at)
@@ -939,7 +941,8 @@ function timelineTable(job) {
     return `<div class="wf-row ${newRound ? 'rnd' : ''}" data-tip="${esc(tip)}">
       <span class="wf-l ${waiting ? 'waitl' : ''}">${esc(e.stage)}${e.round ? `<span class="r">R${e.round}</span>` : ''}</span>
       <span class="wf-t"><i class="wf-b ${kind}" style="left:${(100 * (from - t0)) / total}%;width:${Math.max(0, (100 * (to - from)) / total)}%"></i></span>
-      <span class="wf-d">${dur(to - from)}</span></div>`
+      <span class="wf-d">${dur(to - from)}</span>
+      <span class="wf-d">${idle[i] === null ? '–' : idle[i] === 0 ? '0m' : esc(dur(idle[i]))}</span></div>`
   }).join('')
   const work = by.claude + by.codex + by.other
   const seg = (k) => (by[k] > 0 ? `<i class="${k}" style="flex:${by[k]} 1 0"></i>` : '')
@@ -947,8 +950,9 @@ function timelineTable(job) {
   return `${summary}<div class="wf">
     <div class="wf-sum" role="img" aria-label="${esc(`Agents working ${mins(work)}, waiting on you ${mins(by.wait)}, total ${mins(total)}`)}">${['claude', 'codex', 'other', 'wait'].map(seg).join('')}</div>
     <div class="legend">${part('claude', 'claude')}${part('codex', 'codex')}${part('other', 'checks and merge')}${part('wait', 'waiting on you (paused, needs-human, needs-info)')}</div>
+    <div class="wf-row"><span></span><span></span><span>Elapsed</span><span>Idle</span></div>
     ${rows}
-    <div class="wf-axis"><span></span><div><span>start</span><span>${mins(total / 2)}</span><span>${mins(total)}</span></div><span></span></div></div>`
+    <div class="wf-axis"><span></span><div><span>start</span><span>${mins(total / 2)}</span><span>${mins(total)}</span></div><span></span><span class="wf-d">${idle.some((ms) => ms !== null) ? esc(idleTotal ? dur(idleTotal) : '0m') : '–'}</span></div></div>`
 }
 
 // One row per role, agent and model, from job.cost_breakdown (factory/bin/job sync).
