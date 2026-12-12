@@ -113,7 +113,8 @@ F3 [blocker|should|nit] <path:line> <the problem and the fix you want>
   all be met (a search must find nothing, a test must assert the same
   string), the builder isn't at fault: write it under Notes as `Spec
   conflict: <criterion> vs <criterion>`, not as a finding, and judge the
-  rest of the change. The approver takes the conflict to a human.
+  rest of the change. The factory asks a human about it at once, so put the
+  note on a line of its own and keep its wording in later rounds.
 <!-- include: review-small-fixes -->
 - `## Standards` and `## Spec` are required: the factory refuses the review
   without them.

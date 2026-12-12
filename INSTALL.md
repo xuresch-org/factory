@@ -500,7 +500,9 @@ one message each time a job starts waiting (`paused`, including budget and
 new-dependency pauses, `needs-human`, `needs-info`), saying which job, why,
 and what to do (`Do: merge PR #235, or give feedback with /factory`). Merged and
 rejected jobs get a low-priority message, and `job queue` sends `run finished`
-once when nothing is left to start or running. `config.json` `notify` lists the
+once when nothing is left to start or running. Deviation and spec-conflict
+questions go out at high priority while the job builds: it stops before the
+merge until each one has an answer. `config.json` `notify` lists the
 channels; each one is best effort with a 5 s timeout, and a failing one never
 fails a job command:
 

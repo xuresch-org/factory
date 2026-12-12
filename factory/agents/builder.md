@@ -169,9 +169,12 @@ If a skill is missing on this machine, carry on without it.
   across rounds while it describes the same change: the factory asks the
   human about each item at READY and matches the answer by its text. List
   every deviation the code still has and drop one it no longer has: the
-  factory withdraws that question. A fix for a finding that changes what the
-  spec's Out of scope excludes is a deviation too, unless the finding is
-  critical (a `[critical]` review finding or the approver's). This
+  factory withdraws that question. A fix for a finding is a deviation only
+  when the spec's Out of scope names the thing it changes (a page, a
+  component, a behaviour); a blanket line ("anything not in the requirements
+  above", "everything else") names nothing, so a fix on a page the diff
+  changes is no deviation under it. A fix for a critical finding (a
+  `[critical]` review finding or the approver's) is never one. This
   holds for a change in a later round, after a pre-review finding, and for a departure you note in Self-review too. When
   the base already does what a requirement asks, write READY and record that
   as its deviation, not BLOCKED. An unlisted deviation the approver finds

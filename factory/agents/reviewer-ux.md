@@ -68,8 +68,9 @@ If the branch has no user-facing change, write PASS and say so.
 <!-- include: review-findings -->
 <!-- include: review-binding-findings -->
 <!-- include: review-small-fixes -->
-- Use CHANGES only for problems a visitor would actually hit that are in scope
-  for the spec. Matters of taste go under Notes.
+- Use CHANGES only for problems a visitor would actually hit on the pages
+  the diff changes, by the defect rule above. Matters of taste go under
+  Notes.
 <!-- include: summary-guidance -->
 <!-- include: review-empty-findings -->
 <!-- include: browser-build-instructions -->
