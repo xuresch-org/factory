@@ -5537,6 +5537,57 @@ t_nits_outside_the_diff_or_round_limit_become_merge_notes() {
   check "no issue was filed" "[$(grep -c '^issue create' "$GH_LOG")]" "[0]"
 }
 
+disputed_nits_carry_reviews() {
+  local scenario="$1"
+  new_gh_repo "disputed-nits-$scenario"; gh_issue 1 Parent
+  local id d
+  id=$(gh_to_approve 1) || return 1
+  d="factory/jobs/$id"
+  rv "$id" 1 code PASS "" $'F1 [nit] y.txt:1 Rename the label.\nF2 [nit] y.txt:1 Reword the tooltip.'
+  if [[ "$scenario" == legacy ]]; then
+    sed -i '/^BASE_COMMIT:/d' "$d/round-1/checks.md" || return 1
+  fi
+  if [[ "$scenario" == synced ]]; then
+    echo base > base.txt
+    git add -- base.txt && git commit -qm "feat: update base" && git push -q origin master || return 1
+  fi
+  check "the nits start a round" "$(J advance "$id" approve)" "build (round 2)" || return 1
+  if [[ "$scenario" == synced ]]; then
+    check "base sync moves HEAD" "$(cat "$d/round-2/base-sync.md")" 'SYNC: MERGED' &&
+    git -C ".worktrees/$id" push -q || return 1
+  fi
+  built "$id" ""
+  printf '\n## Nits\n- code F1: disagree: The label matches the spec.\n- code F2: disagree: The tooltip matches the label.\n' >> "$d/build.md"
+  regate "$id" || return 1
+  if [[ "$scenario" == unchanged ]]; then
+    [[ $(grep -c '^round$' "$GATES_LOG") == 1 ]] || return 1
+    check "same commit reuses the checks" "$(cat "$d/round-2/checks.md")" "Reused round 1's checks.sh PASS" || return 1
+  else
+    [[ $(grep -c '^round$' "$GATES_LOG") == 2 ]] || return 1
+  fi
+  check "the previous PASS is carried" "$(cat "$d/round-2/review-code.md")"     'all nits disputed: the change is the same as round 1' &&
+  check "next skips dispatch" "$(J next "$id")" "advance: factory/bin/job advance $id approve" &&
+  check "direct reviewer start is refused" "$(J start "$id" reviewer-code 2>&1)" "reviewer-code is skipped" &&
+  J advance "$id" approve >/dev/null && J start "$id" approver >/dev/null &&
+  check "the approver gets the answers reference" "$(cat "$SPECS")" 'Read round-2/build.md under `## Nits`' &&
+  [[ $(grep -c 'worker-start.*reviewer-code' "$CALLS") == 0 ]] || return 1
+  printf 'APPROVE\n\n## Why\nWorks.\n' > "$d/decision.md"
+  J merge "$id" >/dev/null &&
+  check "disputed nits appear under merge notes" "$(cat "$GH_LOG")"     $'**Notes for later**\n\n- y.txt:1 Rename the label.\n- y.txt:1 Reword the tooltip.'
+}
+
+t_disputed_nits_carry_reviews_and_reuse_unchanged_gate() {
+  disputed_nits_carry_reviews unchanged
+}
+
+t_disputed_nits_carry_reviews_after_base_sync_and_new_gate() {
+  disputed_nits_carry_reviews synced
+}
+
+t_disputed_nits_carry_reviews_with_legacy_checks() {
+  disputed_nits_carry_reviews legacy
+}
+
 t_nit_round_is_once_per_job_and_disagreement_becomes_a_note() {
   new_gh_repo single-nit-round; gh_issue 1 Parent
   local id d
@@ -5546,7 +5597,8 @@ t_nit_round_is_once_per_job_and_disagreement_becomes_a_note() {
   check "the first nit starts a round" "$(J advance "$id" approve)" "build (round 2)" || return 1
   built "$id" ""
   printf '\n## Nits\n- code F1: disagree: The label matches the spec.\n' >> "$d/build.md"
-  regate "$id" || return 1
+  build_commit "$id" y.txt updated && git -C ".worktrees/$id" push -q && regate "$id" || return 1
+  check "the changed patch still needs review" "$(J next "$id")" "start: reviewer-code" || return 1
   rv "$id" 2 code PASS "" "F2 [nit] y.txt:1 Reword the tooltip."
   check "a second review nit does not start round three" "$(J advance "$id" approve)" "approve (round 2)" || return 1
   printf 'APPROVE\n\n## Follow-ups\n- [in-diff] Simplify the shortcut.\n' > "$d/decision.md"

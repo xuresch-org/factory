@@ -1805,8 +1805,8 @@ def builder_answers(job):
     return {f"{m[1].lower()} {m[2].upper()}": (m[3].lower(), m[4].strip()) for m in ANSWER_RE.finditer(body)}
 
 
-def nit_answers(job):
-    build = job_dir(job["id"]) / "build.md"
+def nit_answers(job, build=None):
+    build = build or job_dir(job["id"]) / "build.md"
     body = section(build, "Nits") if newer_report(build, round_dir(job) / "nits.md") else None
     return {m[1].casefold(): m[2].lower() for line in (body or "").splitlines()
             if (m := NIT_ANSWER_RE.match(line))}
@@ -2396,14 +2396,16 @@ def merge_only_from(job, head):
 def carry_merge_only(job, k):
     """Every lens carries its PASS from round k: write round-<N>/review-<lens>.md
     for each; returns {lens: reason}."""
-    rd, why = round_dir(job), f"merge-only round: the change is the same as round {k}"
+    rd = round_dir(job)
+    reason = "all nits disputed" if active_nits(job) else "merge-only round"
+    why = f"{reason}: the change is the same as round {k}"
     for lens in reviewers(job):
         sections = "".join(f"\n## {h}\nCarried forward from round-{k}/review-{lens}.md.\n"
                            for h in CONFIG.get("review_sections", {}).get(lens, []))
         (rd / f"review-{lens}.md").write_text(
             f"VERDICT: PASS\n\n## Summary\n- Not run in round {job['round']}: {why}.\n\n## Skipped\n"
             f"The factory skipped this review. `git diff {jref(job)}...HEAD` (without lockfiles) is the "
-            f"same change {lens} passed in round {k}; this round only merged the base.\n{sections}"
+            f"same change {lens} passed in round {k}.\n{sections}"
             f"\n## Findings\nNone.\n")
     return {lens: why for lens in reviewers(job)}
 
@@ -2415,7 +2417,7 @@ def carry_approval(job):
     merge_only, approved = job.get("merge_only") or {}, job.get("approved") or {}
     k = merge_only.get("from") if merge_only.get("round") == job["round"] else None
     source_head = merge_only.get("head") or (job.get("carry") or {}).get("head")
-    if k is None or approved.get("round") != k or approved.get("head") != source_head:
+    if active_nits(job) or k is None or approved.get("round") != k or approved.get("head") != source_head:
         return None
     d = job_dir(job["id"])
     human = approved.get("by") == "human"
@@ -2953,6 +2955,16 @@ def escalate_build(job, status):
     escalate(job, why)
 
 
+def unchanged_nit_from(job, head):
+    nits = active_nits(job)
+    if nits:
+        build = round_dir(job) / "build.md"
+        replies = nit_answers(job, build if build.is_file() else None)
+        if all(replies.get(key.casefold()) == "disagree" for key in nits):
+            return merge_only_from(job, head)
+    return None
+
+
 def open_review(job, head):
     job["reviews"] = {r: "pending" for r in reviewers(job)}
     job["review_head"] = head
@@ -2960,7 +2972,7 @@ def open_review(job, head):
         paths = git(job, "diff", "--name-only", "--no-renames", "-z", f"{jref(job)}...{head}")
         job["review_paths"] = paths.stdout.rstrip("\0").split("\0") if paths.stdout else []
     nits = active_nits(job)
-    k = None if nits else merge_only_from(job, head)
+    k = unchanged_nit_from(job, head) if nits else merge_only_from(job, head)
     job["merge_only"] = {"round": job["round"], "from": k, "head": job["carry"]["head"]} if k else None
     only = {key.split()[0] for key in nits} if nits else None
     job["skipped_reviews"] = carry_merge_only(job, k) if k else skip_unchanged_reviews(job, only=only)
@@ -7248,6 +7260,10 @@ def approver_notes(job):
             notes.append("The PR proof update is pending.")
     if job.get("nit_round"):
         notes.append("The job's nit round is already spent.")
+        if active_nits(job) and (job.get("merge_only") or {}).get("round") == job["round"]:
+            notes.append(f"Every nit was disputed and the change still matches the reviewed patch. "
+                         f"Read round-{job['round']}/build.md under `## Nits` for the builder's answers. "
+                         "The factory includes the disputed findings under Notes for later at merge.")
     else:
         notes.append("The job has not spent its nit round.")
         if not lifecycle.rounds_left(job):
@@ -7635,6 +7651,7 @@ def build_message(job):
                "`- <item>: fixed: <reason>` or `- <item>: disagree: <reason>`. Push any fixes.")
         if before.get("stage") == "merging" and feedback:
             msg += f" Also address the feedback in {feedback[-1].name}."
+        msg += " If you change no file and every answer is disagree, report READY without running checks.sh."
     elif (rd / "merge-back.md").exists():
         msg = f"Read round-{n}/merge-back.md and base-sync.md, fix it, and update build.md."
     elif (before.get("stage") == "approve"
@@ -8122,7 +8139,8 @@ def main(argv):
             save(sync(job))
             print(f"{job['id']}: {job['stage']} (round {job['round']})")
             if args[1] == "review" and job.get("merge_only"):
-                print(f"{job['id']}: merge-only round: the change is the same as round {job['merge_only']['from']}, "
+                reason = "all nits disputed" if active_nits(job) else "merge-only round"
+                print(f"{job['id']}: {reason}: the change is the same as round {job['merge_only']['from']}, "
                       f"every review carries its PASS; don't start reviewers: `job advance {job['id']} approve`")
             elif args[1] == "review":
                 skipped = job.get("skipped_reviews") or {}
