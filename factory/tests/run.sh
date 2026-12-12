@@ -5106,19 +5106,63 @@ t_gh_spec_deviations_are_asked_early() {
 
 t_local_spec_deviations_are_asked_early() {
   new_repo local-deviations; ticket 01 One; commit_all
-  local id jd
+  local id jd inbox="$PWD/../notifications" issue=.scratch/f/issues/01-t.md
+  local wording='The job stops before the merge until each one has an answer.'
+  notify_to "[{\"command\":\"printenv FACTORY_NOTIFY_PRIORITY >> '$inbox'; cat >> '$inbox'\"}]"
+  commit_all
   id=$(to_build 01 low none) && build_commit "$id" y.txt change || return 1
   jd="factory/jobs/$id"
   ready "$id"
   printf '\n## Deviations from spec\n- R1: The flag defaults to off.\n' >> "$jd/build.md"
   J advance "$id" gate >/dev/null &&
-  check "local ticket gets the early question" "$(cat .scratch/f/issues/01-t.md)" '1. Accept this deviation?' &&
+  check "local ticket gets the early question" "$(cat "$issue")" '1. Accept this deviation?' &&
+  check "comment explains the merge stop" "$(cat "$issue")" "$wording" &&
+  check "notification explains the merge stop" "$(cat "$inbox")" "$wording" &&
+  check "notification is high priority" "$(head -n1 "$inbox")" high &&
+  ! grep -Fq 'Gate, review and CI continue meanwhile' "$issue" "$inbox" &&
   [[ $(status_of 01) == ready-for-agent ]] &&
   factory/bin/gate "$id" >/dev/null && J advance "$id" review >/dev/null || return 1
   printf '\nD1: no\n' >> .scratch/f/issues/01-t.md
   review "$id" 1 code PASS
   J advance "$id" approve >/dev/null &&
   check "an explicit no stays a no in accepted.md" "$(cat "$jd/accepted.md")" 'answered D1: no for R1: The flag defaults to off.'
+}
+
+t_spec_conflicts_are_asked_once_and_answers_reach_approval() {
+  new_repo spec-conflicts; ticket 01 One; commit_all
+  local id jd report inbox="$PWD/../notifications" issue=.scratch/f/issues/01-t.md
+  local conflict='Intake Scope 4 vs Requirement 4.3'
+  notify_to "[{\"command\":\"printenv FACTORY_NOTIFY_PRIORITY >> '$inbox'; cat >> '$inbox'\"}]"
+  commit_all
+  id=$(to_build 01 low none) && build_commit "$id" y.txt change && to_review "$id" || return 1
+  jd="factory/jobs/$id"
+  report="$jd/round-1/review-code.md"
+  printf 'VERDICT: PASS\n\n- Spec conflict: %s\n' "$conflict" > "$report"
+  J next "$id" >/dev/null && ! grep -Fq 'How should the job resolve' "$issue" || return 1
+  review "$id" 1 code CHANGES
+  printf '\n## Notes\n- Spec conflict: %s\n' "$conflict" >> "$report"
+  J next "$id" >/dev/null &&
+  check "a valid review asks the numbered question immediately" "$(cat "$issue")" \
+    "1. How should the job resolve this spec conflict? $conflict" &&
+  check "conflict notification is high priority" "$(head -n1 "$inbox")" high &&
+  check "conflict notification explains the merge stop" "$(cat "$inbox")" \
+    'The job stops before the merge until each one has an answer.' &&
+  [[ $(status_of 01) == ready-for-agent ]] &&
+  J advance "$id" build >/dev/null &&
+  [[ $(field "$id" "d['round']") == 2 ]] &&
+  to_review "$id" || return 1
+  review "$id" 2 code PASS
+  printf '\n## Notes\n- Spec conflict: Requirement 4.3 vs Intake Scope 4\n' >> "$jd/round-2/review-code.md"
+  J next "$id" >/dev/null &&
+  [[ $(grep -cF 'How should the job resolve' "$issue") == 1 ]] &&
+  [[ $(grep -cF 'spec conflict question(s)' "$inbox") == 1 ]] &&
+  J advance "$id" approve >/dev/null || return 1
+  printf '\nC1: Keep as built.\n' >> "$issue"
+  J start "$id" approver >/dev/null &&
+  check "trusted issue answer is recorded" "$(cat "$jd/accepted.md")" \
+    "answered spec conflict C1: Keep as built. (Spec conflict: $conflict)" &&
+  check "approver receives the answer and matching criteria" "$(cat "$SPECS")" \
+    "answered spec conflict C1: Keep as built. (Spec conflict: $conflict)"
 }
 
 t_deviation_is_withdrawn_and_can_be_asked_again() {
