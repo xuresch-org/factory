@@ -226,6 +226,7 @@ def stream_builder(child, stopped, saved, capture):
     """Tee the child to disk and the terminal. Only EOF proves a complete log."""
     digest = hashlib.sha256()
     deadline = None
+    forward = not capture
     with child.stdout as stream:
         child.stdout = None  # communicate() still owns signal forwarding and wait
         while not stopped():
@@ -246,13 +247,21 @@ def stream_builder(child, stopped, saved, capture):
                 except OSError as exc:
                     print(f"heavy: could not save builder output: {exc}", file=sys.stderr)
                     saved = None
-            if not capture:
+            if forward:
+                view = memoryview(chunk)
                 try:
-                    view = memoryview(chunk)
-                    while view:
-                        view = view[os.write(1, view):]
+                    while view and not stopped():
+                        try:
+                            view = view[os.write(1, view):]
+                        except BlockingIOError:
+                            started = time.monotonic()
+                            select.select([], [1], [], POLL_SECONDS)
+                            if deadline is not None:
+                                deadline += time.monotonic() - started
                 except BrokenPipeError:
                     return None, True
+                except OSError:
+                    forward = False
     return None, False
 
 
@@ -266,19 +275,48 @@ def save_builder_run(identity, script, cwd, env, config, before, digest):
     identity.update(output=digest, coverage=json.dumps(after, default=str), coverage_updated=before != after)
 
 
+def builder_temp(directory):
+    """Hold the lock until publication, even after the slot is released."""
+    while True:
+        saved = tempfile.NamedTemporaryFile(dir=directory, prefix="builder-", suffix=".tmp", delete=False)
+        fcntl.flock(saved, fcntl.LOCK_EX)
+        if os.fstat(saved.fileno()).st_nlink:  # pruning may have won the race before flock
+            return saved
+        saved.close()
+
+
 def prune_builder_logs(log, directory):
     """Only the latest completed record per head, base and script can be reused."""
-    latest = {}
+    for path in directory.glob("builder-*.tmp"):
+        with suppress(FileNotFoundError, BlockingIOError):
+            with path.open("rb") as temp:
+                fcntl.flock(temp, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                path.unlink()
+
+    latest, known, uncertain = {}, set(), set()
+    incomplete = False
     log.seek(0)
     for line in log:
-        run = json.loads(line)
+        try:
+            run = json.loads(line)
+            key = run["commit"], run["base"], run["checks_sh"]
+            digest = run.get("output")
+            if (type(run["exit_code"]) is not int or type(run.get("stopped", False)) is not bool
+                    or not all(isinstance(v, str) or v is None for v in (*key, digest))):
+                raise ValueError("invalid checks identity")
+        except (ValueError, KeyError, TypeError, RecursionError):
+            incomplete = True
+            uncertain.update(re.findall("[0-9a-f]{64}", line))
+            continue
         if run.get("stopped") is True and run.get("exit_code") in (130, 143):
             continue
-        key = run["commit"], run["base"], run["checks_sh"]
-        latest[key] = run.get("output") if all(key) and run.get("stopped") is False else None
-    needed = set(latest.values())
+        known.add(digest)
+        latest[key] = digest if all(key) and run.get("stopped") is False else None
+    needed = set(latest.values()) | uncertain
     for path in directory.glob("builder-*.log"):
         digest = path.stem.removeprefix("builder-")
+        if incomplete and digest not in known:
+            continue  # An unreadable record might be its only reference.
         if re.fullmatch("[0-9a-f]{64}", digest) and digest not in needed:
             path.unlink(missing_ok=True)
 
@@ -286,7 +324,7 @@ def prune_builder_logs(log, directory):
 def record_checks(path, identity, started_at, result, role, runner, saved=None):
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("a+", encoding="utf-8") as log:
+        with path.open("a+", encoding="utf-8", errors="surrogateescape") as log:
             fcntl.flock(log, fcntl.LOCK_EX)
             if "output" in identity:
                 Path(saved.name).replace(path.parent / f"builder-{identity['output']}.log")
@@ -294,8 +332,11 @@ def record_checks(path, identity, started_at, result, role, runner, saved=None):
                                       exit_code=result.returncode, role=role, runner=runner)) + "\n")
             log.flush()
             if "stopped" in identity:
-                prune_builder_logs(log, path.parent)
-    except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+                try:
+                    prune_builder_logs(log, path.parent)
+                except OSError as exc:
+                    print(f"heavy: could not prune builder logs: {exc}", file=sys.stderr)
+    except OSError as exc:
         print(f"heavy: could not record checks.sh run: {exc}", file=sys.stderr)
 
 
@@ -335,7 +376,7 @@ def run(repo, config, cmd, *, cwd=None, env=None, job=None, role=None, prefix="h
                         identity["clean_before"] = clean_tree(cwd, child_env)
                         before = coverage_state(cwd, config)
                         log.parent.mkdir(parents=True, exist_ok=True)
-                        saved = tempfile.NamedTemporaryFile(dir=log.parent, delete=False)
+                        saved = builder_temp(log.parent)
                 except (OSError, RuntimeError) as exc:
                     print(f"heavy: could not identify checks.sh run: {exc}", file=sys.stderr)
             if interrupted:
@@ -359,7 +400,7 @@ def run(repo, config, cmd, *, cwd=None, env=None, job=None, role=None, prefix="h
                         # The builder hook only displays the tail on failure.
                         saved.seek(max(0, saved.tell() - 65536))
                         result.stdout = saved.read().decode(errors="replace")
-                    saved.close()
+                    saved.flush()
                     if code == 0 and builder_command(repo, cmd, script):
                         save_builder_run(identity, script, cwd, child_env, config, before, digest)
                 except (OSError, RuntimeError) as exc:

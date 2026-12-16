@@ -6497,6 +6497,88 @@ t_builder_pass_cannot_override_gate_failures() {
   done
 }
 
+t_heavy_builder_stalled_stdout() {
+  new_repo stalled-builder
+  set_config gate_reuse_builder true
+  printf 'head -c 262144 /dev/zero\nexit "${EXIT:-0}"\n' >> factory/checks.sh
+  commit_all
+  FACTORY_ROLE=builder FACTORY_BASE_REF=HEAD python3 - <<'PY'
+import json, os, select, subprocess, time
+from pathlib import Path
+
+cmd = ["factory/bin/heavy", "bash", "factory/checks.sh"]
+jobs = Path("factory/jobs")
+def last():
+    return json.loads((jobs / "_checks-runs.jsonl").read_text().splitlines()[-1])
+
+for stop in (False, True):
+    reader, writer = os.pipe()
+    os.set_blocking(writer, False)
+    with subprocess.Popen(cmd, stdout=writer) as heavy:
+        os.close(writer)
+        assert select.select([reader], [], [], 3)[0]
+        time.sleep(0.25)
+        assert heavy.poll() is None
+        with os.fdopen(reader, "rb") as stream:
+            if stop:
+                heavy.terminate()
+                assert heavy.wait(timeout=3) == 143 and last()["stopped"]
+            else:
+                assert stream.read() == bytes(262144)
+                assert heavy.wait(timeout=3) == 0
+                assert (jobs / f"builder-{last()['output']}.log").read_bytes() == bytes(262144)
+
+with open("/dev/full", "wb") as full:
+    for code in (0, 37):
+        result = subprocess.run(cmd, stdout=full, env=dict(os.environ, EXIT=str(code)), timeout=5)
+        assert result.returncode == last()["exit_code"] == code
+        if not code:
+            assert (jobs / f"builder-{last()['output']}.log").read_bytes() == bytes(262144)
+PY
+}
+
+t_heavy_builder_prunes_abandoned_output() {
+  new_repo abandoned-output
+  set_config gate_reuse_builder true heavy_parallel 0
+  cat >> factory/checks.sh <<'SH'
+echo "${LABEL:-pass}"
+if [[ $HOLD ]]; then read -r line; fi
+SH
+  commit_all
+  FACTORY_ROLE=builder FACTORY_BASE_REF=HEAD python3 - <<'PY'
+import json, os, select, subprocess
+from pathlib import Path
+
+cmd = ["factory/bin/heavy", "bash", "factory/checks.sh"]
+jobs = Path("factory/jobs")
+history = jobs / "_checks-runs.jsonl"
+def check(label):
+    result = subprocess.run(cmd, env=dict(os.environ, LABEL=label), capture_output=True, timeout=5)
+    assert result.returncode == 0 and not result.stderr, result
+    record = json.loads(history.read_bytes().splitlines()[-1])
+    path = jobs / f"builder-{record['output']}.log"
+    assert path.read_text().strip() == label
+    return path
+
+with subprocess.Popen(cmd, env=dict(os.environ, HOLD="1"), stdin=subprocess.PIPE, stdout=subprocess.PIPE) as heavy:
+    try:
+        assert select.select([heavy.stdout], [], [], 3)[0]
+        assert heavy.stdout.readline() == b"pass\n"
+        active, = jobs.glob("builder-*.tmp")
+        first = check("first")
+        assert active.exists()
+    finally:
+        heavy.kill()
+assert active.exists()
+uncertain = jobs / ("builder-" + "a" * 64 + ".log")
+uncertain.write_text("unknown")
+with history.open("ab") as log:
+    log.write(b'\xff\nnull\n{"output": "' + b"a" * 64 + b'"\n')
+check("second")
+assert not active.exists() and not first.exists() and uncertain.exists()
+PY
+}
+
 t_heavy_builder_live_output() {
   new_repo live-builder
   set_config gate_reuse_builder true
