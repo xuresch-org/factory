@@ -3500,6 +3500,7 @@ p = Path("factory/config.json")
 c = json.loads(p.read_text())
 c.pop("heavy_parallel", None)
 c.pop("heavy_max_minutes", None)
+c["gate_reuse_builder"] = True
 c["gate_parallel"] = 2
 p.write_text(json.dumps(c))
 PY
@@ -3508,6 +3509,7 @@ PY
   expected_age=$(config_value "c['heavy_max_minutes']" value "$FACTORY_SRC/config.json") || return 1
   out=$(factory/bin/update "$FACTORY_SRC/..") || return 1
   check "update adds the new key" "$(grep 'config.json: added' <<<"$out")" "heavy_parallel" &&
+  check "builder reuse survives update" "$(config_value "c['gate_reuse_builder']")" "True" &&
   check "the old limit survives the update" "[$(config_value "c['heavy_parallel']")]" "[2]" &&
   check "the template age threshold is installed" "[$(config_value "c['heavy_max_minutes']")]" "[$expected_age]"
 }
@@ -6387,6 +6389,106 @@ t_builder_checks_use_job_base() {
   (cd / && FACTORY_JOB="$id" FACTORY_HEAVY_SLOT=nested "$root/factory/bin/heavy" true) &&
   diff -u <(printf '%s\n' "$wt:$base" "$wt-s1:$fork" "$wt-s1:$fork" "$wt-s1:$fork" "$wt-s1:$fork" "$wt-s1:explicit" \
     "$wt-s1:unset" "$wt-s1:unset" "$wt-s1:unset") "$BASE_LOG"
+}
+
+t_heavy_builder_live_output() {
+  new_repo live-builder
+  set_config gate_reuse_builder true
+  printf 'echo ready; sleep 10\n' >> factory/checks.sh
+  commit_all
+  FACTORY_ROLE=builder python3 - <<'PY'
+import signal, subprocess, select
+for sig in (signal.SIGINT, signal.SIGTERM):
+    with subprocess.Popen(["factory/bin/heavy", "bash", "factory/checks.sh"], stdout=subprocess.PIPE) as runner:
+        assert select.select([runner.stdout], [], [], 3)[0]
+        assert runner.stdout.readline() == b"ready\n"
+        runner.send_signal(sig)
+        assert runner.wait(timeout=4) == 128 + sig
+PY
+  [[ $? == 0 ]] || return 1
+  echo 'exit 37' > factory/checks.sh
+  FACTORY_ROLE=builder factory/bin/heavy bash factory/checks.sh
+  [[ $? == 37 ]]
+}
+
+t_round_gate_reuses_builder() {
+  new_repo builder-reuse; ticket 01 One
+  set_config gate_reuse_builder true report '{"coverage_lcov":"target/lcov.info"}'
+  cat >> factory/checks.sh <<'SH'
+# FACTORY_GATE in a comment is harmless.
+echo run >> "$RUNS"
+echo 'test_x.py::test_x PASSED'
+echo diagnostic >&2
+mkdir -p target
+printf 'SF:y.py\nDA:1,1\nend_of_record\n' > target/lcov.info
+exit "${EXIT:-0}"
+SH
+  commit_all
+  local id wt dir root="$PWD"
+  export RUNS="$PWD/../starts"
+  id=$(to_build 01 low none) && build_commit "$id" y.py pass || return 1
+  wt="$PWD/.worktrees/$id"; dir="factory/jobs/$id/round-1"
+  (cd "$wt" && FACTORY_JOB="$id" FACTORY_ROLE=builder "$root/factory/bin/heavy" bash factory/checks.sh) > ../live 2>&1 &&
+    grep -q diagnostic ../live || return 1
+  ready "$id"
+  printf '\n## Acceptance criteria\n1. [x] Works. Test: `test_x.py::test_x`\n' >> "factory/jobs/$id/build.md"
+  J advance "$id" gate >/dev/null && factory/bin/gate "$id" >/dev/null &&
+    [[ $(cat "$RUNS") == run ]] &&
+    grep -q 'Reused builder' "$dir/checks.md" &&
+    cmp ../live "$dir/checks.log" &&
+    grep -q '1/1 changed lines covered' "$dir/report.md" &&
+    grep -q 'seen in the gate log' "$dir/report.md" &&
+    factory/bin/gate "$id" --merge >/dev/null && [[ $(cat "$RUNS") == run ]] || return 1
+  python3 - "$dir" "$wt" <<'PY'
+import json, sys
+from pathlib import Path
+sys.path.insert(0, "factory/bin")
+import gate
+
+directory, tree = map(Path, sys.argv[1:])
+path = directory / "checks-runs.jsonl"
+run = json.loads(path.read_text())
+def reuse(*records):
+    path.write_text("".join(json.dumps(r) + "\n" for r in records))
+    return gate.builder_pass(directory, tree, run["commit"], run["base"])
+
+assert reuse(run)
+for key in ("commit", "base", "checks_sh", "role", "clean_before", "clean_after", "exit_code",
+            "started_at", "duration_s", "output"):
+    assert not reuse({k:v for k,v in run.items() if k != key}), key
+for key, value in dict(commit="slice", base="old", checks_sh="changed", role="reviewer",
+                       clean_before=False, clean_after=False, exit_code=1, output="missing").items():
+    assert not reuse(dict(run, **{key:value})), key
+failed = dict(run, exit_code=1)
+assert not reuse(run, failed)
+assert not reuse(run, dict(failed, role="gate"))
+assert reuse(failed, run, dict(run, exit_code=130), dict(run, exit_code=143))
+assert reuse(run, dict(failed, commit="slice"))
+for name in ("untracked", "x.txt"):
+    file = tree / name
+    old = file.read_bytes() if file.exists() else None
+    file.write_text("dirty")
+    assert not reuse(run)
+    file.unlink() if old is None else file.write_bytes(old)
+script = gate.CHECKS.read_bytes()
+gate.CHECKS.write_bytes(script + b'echo "$FACTORY_GATE"\n')
+assert not reuse(dict(run, checks_sh=gate.checks_hash()))
+gate.CHECKS.write_bytes(script)
+assert reuse(run)
+output = directory / f"builder-{run['output']}.log"
+saved = output.read_bytes()
+output.unlink()
+assert not reuse(run)
+output.write_bytes(b"partial")
+assert not reuse(run)
+output.write_bytes(saved)
+path.write_text(path.read_text() + "{")
+assert not gate.builder_pass(directory, tree, run["commit"], run["base"])
+assert reuse(run)
+PY
+  [[ $? == 0 ]] || return 1
+  set_config gate_reuse_builder false
+  factory/bin/gate "$id" >/dev/null && [[ $(wc -l < "$RUNS") == 2 ]]
 }
 
 t_checks_runs_record_gate_and_heavy_inputs() {

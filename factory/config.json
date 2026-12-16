@@ -329,6 +329,7 @@
   "worktree_setup": "",
   "worktree_teardown": "",
   "heavy_parallel": 1,
+  "gate_reuse_builder": false,
   "browser_parallel": 2,
   "proof": "auto",
   "proof_skip": [],

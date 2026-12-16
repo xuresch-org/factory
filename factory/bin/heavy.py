@@ -14,12 +14,14 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from pathlib import Path
 
 import jobfiles
+import report_job
 
 SLOT_ENVS = {"heavy": "FACTORY_HEAVY_SLOT", "browser": "FACTORY_BROWSER_SLOT"}
 POLL_SECONDS = 0.1
@@ -202,6 +204,55 @@ def checks_identity(script, cwd, env):
     }
 
 
+def clean_tree(cwd, env):
+    return git_value(cwd, env, "status", "--porcelain", "--untracked-files=normal",
+                     "--ignore-submodules=none") == ""
+
+
+def coverage_state(cwd, config):
+    report = config.get("report")
+    lcov = report.get("coverage_lcov") if isinstance(report, dict) else None
+    return report_job.coverage_snapshot(cwd, lcov)
+
+
+@contextmanager
+def live_output(completed):
+    """Drain both streams while communicate handles signals and the process group."""
+    reader, writer = os.pipe()
+
+    def forward():
+        buffer = bytearray()
+        with os.fdopen(reader, "rb", buffering=0) as stream:
+            while chunk := stream.read(65536):
+                buffer.extend(chunk)
+                with suppress(OSError):
+                    sys.stdout.buffer.write(chunk)
+                    sys.stdout.buffer.flush()
+        completed.append(buffer)
+
+    thread = threading.Thread(target=forward, daemon=True)
+    thread.start()
+    try:
+        yield {"stdout": writer, "stderr": subprocess.STDOUT}
+    finally:
+        os.close(writer)
+        # A detached descendant may still hold the pipe. Never reuse partial output.
+        thread.join(timeout=STOP_GRACE_SECONDS)
+
+
+def save_builder_run(log, identity, script, cwd, env, config, before, output):
+    identity["clean_after"] = clean_tree(cwd, env)
+    if not identity["clean_before"] or not identity["clean_after"]:
+        return
+    if any(identity[k] != v for k, v in checks_identity(script, cwd, env).items()):
+        return
+    after = coverage_state(cwd, config)
+    digest = hashlib.sha256(output).hexdigest()
+    log.parent.mkdir(parents=True, exist_ok=True)
+    (log.parent / f"builder-{digest}.log").write_bytes(output)
+    identity.update(output=digest, coverage=json.dumps(after, default=str), coverage_updated=before != after)
+
+
 def record_checks(path, identity, started_at, result, role, runner):
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -239,9 +290,15 @@ def run(repo, config, cmd, *, cwd=None, env=None, job=None, role=None, prefix="h
         with slot(repo, config, info, stopped, pool=pool, prefix=prefix, env=env) as (child_env, waited, blocker):
             if interrupted:
                 return Result(128 + interrupted, waited=waited, blocked_by=blocker)
+            keep = False
             if log:
                 try:
                     identity = checks_identity(script, cwd, child_env)
+                    if (role == "builder" and config.get("gate_reuse_builder") is True
+                            and git_value(cwd, child_env, "rev-parse", "--show-prefix") == ""):
+                        identity["clean_before"] = clean_tree(cwd, child_env)
+                        before = coverage_state(cwd, config)
+                        keep = True
                 except OSError as exc:
                     print(f"heavy: could not identify checks.sh run: {exc}", file=sys.stderr)
             if interrupted:
@@ -249,12 +306,20 @@ def run(repo, config, cmd, *, cwd=None, env=None, job=None, role=None, prefix="h
             started_at = time.time()
             started = time.monotonic()
             output = {"stdout": subprocess.PIPE, "stderr": subprocess.STDOUT, "text": True} if capture else {}
-            with subprocess.Popen(cmd, cwd=cwd, env=child_env, start_new_session=True, **output) as child:
-                stdout = communicate(child, stopped)
+            completed = []
+            with live_output(completed) if keep and not capture else nullcontext(output) as streams:
+                with subprocess.Popen(cmd, cwd=cwd, env=child_env, start_new_session=True, **streams) as child:
+                    stdout = communicate(child, stopped)
             code = 128 + interrupted if interrupted else child.returncode
             result = Result(code if code >= 0 else 128 - code, stdout, time.monotonic() - started, waited, blocker)
-        if identity:
-            record_checks(log, identity, started_at, result, role, "gate" if prefix == "gate" else "heavy")
+            if keep and code == 0 and (capture or completed):
+                try:
+                    save_builder_run(log, identity, script, cwd, child_env, config, before,
+                                     stdout.encode() if capture else completed[0])
+                except OSError as exc:
+                    print(f"heavy: could not save builder output: {exc}", file=sys.stderr)
+            if identity:
+                record_checks(log, identity, started_at, result, role, "gate" if prefix == "gate" else "heavy")
         return result
     except Stopped:
         return Result(128 + interrupted)
@@ -321,7 +386,7 @@ def main(argv):
                         env["FACTORY_BASE_REF"] = base_ref
         if nested and not script:
             os.execvpe(argv[0], argv, env)
-        config = {} if nested else json.loads((repo / "factory" / "config.json").read_text())
+        config = json.loads((repo / "factory" / "config.json").read_text())
         result = run(repo, config, argv, env=env, job=job, role=role, pool=pool, prefix=pool)
     except subprocess.CalledProcessError as exc:
         print(f"heavy: cannot find the factory's Git checkout: {exc.stderr}", file=sys.stderr)
