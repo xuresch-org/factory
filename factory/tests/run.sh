@@ -5666,6 +5666,19 @@ disputed_nits_carry_reviews() {
   regate "$id" || return 1
   if [[ "$scenario" == unchanged ]]; then
     [[ $(grep -c '^round$' "$GATES_LOG") == 1 ]] || return 1
+    python3 - "$GH/pr-comments.json" "$d/round-2/report.md" <<'PY' || return 1
+import json, sys
+from pathlib import Path
+
+local = Path(sys.argv[2]).read_text()
+assert "Round gate: PASS." in local and "LCOV: previous round reused." in local
+comment, = json.loads(Path(sys.argv[1]).read_text())["issues/comments"]
+prefix = "<!-- factory:report -->\n\n### Factory report\n\nRound 2\n\n"
+assert comment["body"].startswith(prefix)
+published = comment["body"].removeprefix(prefix)
+assert published.split("## Stage idle time")[0] == local.split("## Stage idle time")[0]
+assert published.split("## Inputs")[1] == local.split("## Inputs")[1]
+PY
     check "same commit reuses the checks" "$(cat "$d/round-2/checks.md")" "Reused round 1's checks.sh PASS" || return 1
   else
     [[ $(grep -c '^round$' "$GATES_LOG") == 2 ]] || return 1
@@ -6391,6 +6404,99 @@ t_builder_checks_use_job_base() {
     "$wt-s1:unset" "$wt-s1:unset" "$wt-s1:unset") "$BASE_LOG"
 }
 
+t_heavy_builder_reuse_inputs() {
+  new_repo builder-inputs; ticket 01 One
+  set_config gate_reuse_builder true
+  cat > factory/checks.sh <<'SH'
+#!/bin/bash
+echo "${LABEL:-pass}"
+case "$ACTION" in
+  clean) rm dirty ;;
+  dirty) touch dirty ;;
+  commit) git commit -qm 'fix: move head' --allow-empty ;;
+  script) echo '# changed' >> "$0" ;;
+  background) sleep 10 & ;;
+esac
+exit "${EXIT:-0}"
+SH
+  chmod +x factory/checks.sh
+  commit_all
+  local id; id=$(to_build 01 low none) || return 1
+  python3 - "$id" <<'PY'
+import json, os, subprocess, sys
+from pathlib import Path
+
+job = sys.argv[1]
+root = Path.cwd()
+tree = root / ".worktrees" / job
+directory = root / "factory/jobs" / job / "round-1"
+script = str(root / "factory/checks.sh")
+runner = str(root / "factory/bin/heavy")
+config = root / "factory/config.json"
+
+def run(*args, cwd=tree, code=0, **env):
+    command = [runner, *(args or ("bash", script))]
+    settings = dict(os.environ, FACTORY_JOB=job, FACTORY_ROLE="builder")
+    settings.update(env)
+    result = subprocess.run(command, cwd=cwd, env=settings, timeout=5)
+    assert result.returncode == code, (command, result.returncode)
+    return json.loads((directory / "checks-runs.jsonl").read_text().splitlines()[-1])
+
+def logs():
+    return sorted(p.read_text() for p in directory.glob("builder-*.log"))
+
+assert "output" not in run("bash", script, "--only", "unit")
+assert "output" not in run("sh", script)
+assert "output" not in run(script, "unit")
+assert "output" not in run("bash", "factory/checks.sh")
+assert "output" not in run(cwd=tree / "factory")
+assert "output" not in run(FACTORY_ROLE="reviewer")
+(tree / "dirty").touch()
+before = run(ACTION="clean")
+assert not before["clean_before"] and before["clean_after"] and "output" not in before
+after = run(ACTION="dirty")
+assert after["clean_before"] and not after["clean_after"] and "output" not in after
+(tree / "dirty").unlink()
+assert "output" not in run(ACTION="commit")
+assert "output" not in run(ACTION="script")
+assert "output" not in run(ACTION="background")
+assert not logs()
+assert run("bash", "--", script)["output"] and logs() == ["pass\n"]
+assert run(script, LABEL="second")["output"] and logs() == ["second\n"]
+assert not run(EXIT="143", code=143).get("stopped") and not logs()
+config.write_text("{")
+assert "output" not in run(FACTORY_HEAVY_SLOT="nested")
+config.write_text('{"heavy_parallel": "invalid"}')
+assert "output" not in run(FACTORY_HEAVY_SLOT="nested")
+config.write_text('{"gate_reuse_builder": false}')
+disabled = run()
+assert not set(disabled).intersection({"output", "clean_before", "clean_after", "coverage", "stopped"})
+assert not logs()
+PY
+}
+
+t_builder_pass_cannot_override_gate_failures() {
+  new_repo builder-invalid; ticket 01 One; ticket 02 Two
+  set_config gate_reuse_builder true
+  commit_all
+  local id n wt dir root="$PWD" reason
+  for n in 01 02; do
+    id=$(to_build "$n" low none) || return 1
+    wt="$PWD/.worktrees/$id"; dir="factory/jobs/$id/round-1"
+    if [[ $n == 01 ]]; then
+      build_commit "$id" factory/config.json '{}' || return 1
+      reason='Protected paths: changed'
+    else
+      git -C "$wt" commit -qm 'Bad subject' --allow-empty || return 1
+      reason='Commit format:'
+    fi
+    (cd "$wt" && FACTORY_JOB="$id" FACTORY_ROLE=builder "$root/factory/bin/heavy" bash "$root/factory/checks.sh") &&
+      grep -q '"output":' "$dir/checks-runs.jsonl" && ready "$id" && J advance "$id" gate >/dev/null || return 1
+    factory/bin/gate "$id" >/dev/null
+    [[ $? == 1 ]] && grep -q '^GATE: FAIL' "$dir/checks.md" && grep -q "$reason" "$dir/checks.md" || return 1
+  done
+}
+
 t_heavy_builder_live_output() {
   new_repo live-builder
   set_config gate_reuse_builder true
@@ -6406,6 +6512,10 @@ for sig in (signal.SIGINT, signal.SIGTERM):
         assert runner.wait(timeout=4) == 128 + sig
 PY
   [[ $? == 0 ]] || return 1
+  [[ $(grep -c '"stopped": true' factory/jobs/_checks-runs.jsonl) == 2 ]] || return 1
+  printf 'echo first; sleep 0.1; yes more\n' > factory/checks.sh
+  FACTORY_ROLE=builder timeout 5 factory/bin/heavy bash factory/checks.sh 2>../err | head -1
+  [[ ${PIPESTATUS[0]} == 141 && ! -s ../err ]] || return 1
   echo 'exit 37' > factory/checks.sh
   FACTORY_ROLE=builder factory/bin/heavy bash factory/checks.sh
   [[ $? == 37 ]]
@@ -6428,7 +6538,7 @@ SH
   export RUNS="$PWD/../starts"
   id=$(to_build 01 low none) && build_commit "$id" y.py pass || return 1
   wt="$PWD/.worktrees/$id"; dir="factory/jobs/$id/round-1"
-  (cd "$wt" && FACTORY_JOB="$id" FACTORY_ROLE=builder "$root/factory/bin/heavy" bash factory/checks.sh) > ../live 2>&1 &&
+  (cd "$wt" && FACTORY_JOB="$id" FACTORY_ROLE=builder "$root/factory/bin/heavy" bash "$root/factory/checks.sh") > ../live 2>&1 &&
     grep -q diagnostic ../live || return 1
   ready "$id"
   printf '\n## Acceptance criteria\n1. [x] Works. Test: `test_x.py::test_x`\n' >> "factory/jobs/$id/build.md"
@@ -6454,7 +6564,7 @@ def reuse(*records):
 
 assert reuse(run)
 for key in ("commit", "base", "checks_sh", "role", "clean_before", "clean_after", "exit_code",
-            "started_at", "duration_s", "output"):
+            "started_at", "duration_s", "output", "stopped"):
     assert not reuse({k:v for k,v in run.items() if k != key}), key
 for key, value in dict(commit="slice", base="old", checks_sh="changed", role="reviewer",
                        clean_before=False, clean_after=False, exit_code=1, output="missing").items():
@@ -6462,7 +6572,9 @@ for key, value in dict(commit="slice", base="old", checks_sh="changed", role="re
 failed = dict(run, exit_code=1)
 assert not reuse(run, failed)
 assert not reuse(run, dict(failed, role="gate"))
-assert reuse(failed, run, dict(run, exit_code=130), dict(run, exit_code=143))
+for code in (130, 143):
+    assert not reuse(run, dict(run, exit_code=code))
+    assert reuse(failed, run, dict(run, exit_code=code, stopped=True))
 assert reuse(run, dict(failed, commit="slice"))
 for name in ("untracked", "x.txt"):
     file = tree / name

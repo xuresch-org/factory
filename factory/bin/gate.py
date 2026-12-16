@@ -28,6 +28,12 @@ checks.log and checks.md have ANSI color codes removed. checks.md lists the
 lines that look like failures under `## Failures`, with the first one's
 context, above the log's tail.
 
+With gate_reuse_builder enabled, the round gate can reuse this round's last
+matching completed builder PASS on a clean tree. The main checkout's script,
+commit and base must match, the script must ignore FACTORY_GATE, and the saved
+output and coverage metadata must still be available. All other gate checks
+still apply.
+
 The merge gate reuses the round gate's PASS instead of running checks.sh again
 when nothing it would judge changed: the merge commit is the commit checks.md
 passed (the base sync brought nothing), checks.sh is byte for byte the one that
@@ -289,8 +295,10 @@ def builder_pass(directory, worktree, commit, base):
             code = run["exit_code"]
             if type(code) is not int:
                 return None
-            if code in (130, 143):
+            if run.get("stopped") is True and code in (130, 143):
                 continue
+            if run.get("stopped") is not False:
+                return None
             if code or run["role"] != "builder" or run["clean_before"] is not True or run["clean_after"] is not True:
                 return None
             for number in (run["started_at"], run["duration_s"]):
