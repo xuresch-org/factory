@@ -269,8 +269,11 @@ From the worktree run
 with `FACTORY_JOB` and `FACTORY_ROLE` set as your prompt shows: heavy then
 gives it, and any wrapper script you run under heavy, the job's base (in a slice, the slice's fork point), as the gate
 does. An explicit `FACTORY_BASE_REF` overrides that base; leave it unset.
-It must pass: the gate runs exactly this after you finish, and reviewers only
-start once it passes.
+Commit first, so the tree is clean, and give heavy this command itself rather
+than a script that calls it. Only such a run is recorded, and where the repo
+allows it the gate takes the recorded pass of your final commit; otherwise it
+runs exactly this after you finish. It must pass: reviewers only start once
+the gate does.
 
 Then verify every acceptance criterion and record the evidence in build.md: the
 command you ran and its result, or what the page showed. When a criterion or

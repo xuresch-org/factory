@@ -28,6 +28,12 @@ checks.log and checks.md have ANSI color codes removed. checks.md lists the
 lines that look like failures under `## Failures`, with the first one's
 context, above the log's tail.
 
+With gate_reuse_builder enabled, the round gate can reuse this round's last
+matching completed builder PASS on a clean tree. The main checkout's script,
+commit and base must match, the script must ignore FACTORY_GATE, and the saved
+output and coverage metadata must still be available. All other gate checks
+still apply.
+
 The merge gate reuses the round gate's PASS instead of running checks.sh again
 when nothing it would judge changed: the merge commit is the commit checks.md
 passed (the base sync brought nothing), checks.sh is byte for byte the one that
@@ -39,6 +45,7 @@ import fcntl
 import hashlib
 import fnmatch
 import json
+import math
 import os
 import re
 import subprocess
@@ -263,8 +270,57 @@ def reusable(checks_md, commit, *, base_commit=None):
         return False
     if base_commit is not None:
         return got["base_commit"] == base_commit
+    return same_checks_across_modes()
+
+
+def same_checks_across_modes():
     return not any("FACTORY_GATE" in line for line in CHECKS.read_text().splitlines()
                    if not line.lstrip().startswith("#"))
+
+
+def builder_pass(directory, worktree, commit, base):
+    """Use only the last completed run for these inputs, in log append order."""
+    try:
+        if CONFIG.get("gate_reuse_builder") is not True or not same_checks_across_modes():
+            return None
+        script = checks_hash()
+        records = (directory / "checks-runs.jsonl").read_text().splitlines()
+        for line in reversed(records):
+            run = json.loads(line)
+            identity = run["commit"], run["base"], run["checks_sh"]
+            if not all(isinstance(value, str) and value for value in identity):
+                return None
+            if identity != (commit, base, script):
+                continue
+            code = run["exit_code"]
+            if type(code) is not int:
+                return None
+            if run.get("stopped") is True and code in (130, 143):
+                continue
+            if run.get("stopped") is not False:
+                return None
+            if code or run["role"] != "builder" or run["clean_before"] is not True or run["clean_after"] is not True:
+                return None
+            for number in (run["started_at"], run["duration_s"]):
+                if type(number) not in (int, float) or not math.isfinite(number) or number < 0:
+                    return None
+            if not heavy.clean_tree(worktree, os.environ):
+                return None
+            after = heavy.coverage_state(worktree, CONFIG)
+            if run["coverage"] != json.dumps(after, default=str) or type(run["coverage_updated"]) is not bool:
+                return None
+            before = (None, None, None) if run["coverage_updated"] else after
+            digest = run["output"]
+            if not re.fullmatch("[0-9a-f]{64}", digest):
+                return None
+            output = (directory / f"builder-{digest}.log").read_bytes()
+            if hashlib.sha256(output).hexdigest() != digest:
+                return None
+            when = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(run["started_at"]))
+            note = f"Reused builder's checks.sh PASS from {when} ({run['duration_s']:.2f}s, commit {commit[:7]})"
+            return note, strip_ansi(output.decode()), before, after
+    except (OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError):
+        return None
 
 
 def coverage_snapshot(worktree, lcov):
@@ -364,10 +420,16 @@ def run_gate(job, merge):
                     reused_round = k
                 except (OSError, UnicodeError):
                     pass
+    reuse = None
     if reused_round:
+        reuse = f"Reused round {reused_round}'s checks.sh PASS for the same commit and base"
+        lcov_before = lcov_after = (None, None, "LCOV: previous round reused.")
+    elif not merge and not (protected or commits):
+        if saved := builder_pass(round_dir, worktree, commit, base_commit):
+            reuse, log, lcov_before, lcov_after = saved
+    if reuse:
         code, seconds = 0, 0
         other, queued = None, 0
-        lcov_before = lcov_after = None
     else:
         if not merge:
             report_config = CONFIG.get("report", {})
@@ -389,8 +451,7 @@ def run_gate(job, merge):
     lines = TAIL if verdict == "FAIL" else PASS_TAIL
     tail = "\n".join(log.rstrip().splitlines()[-lines:])
     summary = [
-        f"Reused round {reused_round}'s checks.sh PASS for the same commit and base"
-        if reused_round else f"checks.sh {'passed' if code == 0 else f'failed with exit {code}'} in {seconds}s",
+        reuse or f"checks.sh {'passed' if code == 0 else f'failed with exit {code}'} in {seconds}s",
         f"Protected paths: {'changed: ' + ', '.join(protected) if protected else 'none changed'}",
         f"Commit {commit[:7]}" + (", synced with the latest main before merging" if merge else ""),
     ]
@@ -404,12 +465,12 @@ def run_gate(job, merge):
         holder = (f"another gate ({other['job']})" if other.get("role") == "gate" and other.get("job")
                   else f"a heavy command ({heavy.describe(other)})")
         summary.append(f"Waited {queued}s for {holder} before checks.sh ran; not counted in its {seconds}s")
-    if not reused_round and waited is not None and waited >= WAIT_NOTE_MINUTES:
+    if not reuse and waited is not None and waited >= WAIT_NOTE_MINUTES:
         summary.append(f"The gate ran {waited} min after the job entered `gate`: that time went to "
                        f"waiting for the orchestrator, not to checks.sh ({seconds}s)")
     metadata = f"BASE_COMMIT: {base_commit}\n" if not merge else ""
-    outcome = f"reused round {reused_round}'s checks.sh" if reused_round else f"checks.sh exit {code} in {seconds}s"
-    evidence = outcome.capitalize() if reused_round else f"Exit {code} in {seconds}s"
+    outcome = reuse or f"checks.sh exit {code} in {seconds}s"
+    evidence = reuse or f"Exit {code} in {seconds}s"
     (round_dir / f"{name}.md").write_text(
         f"GATE: {verdict}\nCOMMIT: {commit}\nCHECKS_SH: {checks_hash()}\n" + metadata + "\n"
         "## Summary\n" + "\n".join(f"- {s}" for s in summary) + "\n\n"

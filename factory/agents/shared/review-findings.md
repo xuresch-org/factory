@@ -10,9 +10,12 @@
   in this job's diff it is about. When every lens passes, the builder gets
   one nit round per job to fix them before the merge, so write a nit only
   for what is worth fixing in this job; an observation about code the diff
-  doesn't touch goes under Notes. A nit costs this job a round (a build, the
-  gate, a re-review), so it states a fact you checked and one fix. "If X, do
-  Y, otherwise leave it" is a question to settle first: check X, then raise
+  doesn't touch goes under Notes. A problem on a line this diff changes is at
+  least a nit when behaviour got worse than the base (a log line lost on a
+  failed setup) or a changed doc sentence is incomplete: as a Note it reaches
+  the builder only after another session has raised it again. A nit costs
+  this job a round (a build, the gate, a re-review), so it states a fact you
+  checked and one fix. "If X, do Y, otherwise leave it" is a question to settle first: check X, then raise
   the nit or drop it. A simplification that by your own reading changes no
   behaviour and no test goes under Notes, unless it removes something a
   reader would trip over. A nit the builder disputes there goes to

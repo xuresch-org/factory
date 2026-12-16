@@ -9,17 +9,20 @@ import hashlib
 import json
 import os
 import re
+import select
 import shlex
 import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 
 import jobfiles
+import report_job
 
 SLOT_ENVS = {"heavy": "FACTORY_HEAVY_SLOT", "browser": "FACTORY_BROWSER_SLOT"}
 POLL_SECONDS = 0.1
@@ -101,9 +104,9 @@ class Stopped(Exception):
 @contextmanager
 def slot(repo, config, info, stopped, *, pool, prefix, env):
     default = 2 if pool == "browser" else config.get("gate_parallel", 1)
-    limit = int(config.get(f"{pool}_parallel", default) or 0)
     slot_env = SLOT_ENVS[pool]
-    if slot_env in env or limit <= 0:
+    limit = 0 if slot_env in env else int(config.get(f"{pool}_parallel", default) or 0)
+    if limit <= 0:
         yield env, 0, None
         return
 
@@ -202,13 +205,137 @@ def checks_identity(script, cwd, env):
     }
 
 
-def record_checks(path, identity, started_at, result, role, runner):
+def clean_tree(cwd, env):
+    return git_value(cwd, env, "status", "--porcelain", "--untracked-files=normal",
+                     "--ignore-submodules=none") == ""
+
+
+def coverage_state(cwd, config):
+    report = config.get("report")
+    lcov = report.get("coverage_lcov") if isinstance(report, dict) else None
+    return report_job.coverage_snapshot(cwd, lcov)
+
+
+def builder_command(repo, cmd, script):
+    """Only the gate's own script and invocation can stand in for its checks."""
+    direct = len(cmd) == 1 or (Path(cmd[0]).name == "bash" and cmd[1:-1] in ([], ["--"]))
+    return direct and script.resolve() == (repo / "factory" / "checks.sh").resolve()
+
+
+def stream_builder(child, stopped, saved, capture):
+    """Tee the child to disk and the terminal. Only EOF proves a complete log."""
+    digest = hashlib.sha256()
+    deadline = None
+    forward = not capture
+    with child.stdout as stream:
+        child.stdout = None  # communicate() still owns signal forwarding and wait
+        while not stopped():
+            if child.poll() is not None:
+                # A detached descendant may still hold the pipe.
+                deadline = deadline or time.monotonic() + STOP_GRACE_SECONDS
+                if time.monotonic() >= deadline:
+                    break
+            if not select.select([stream], [], [], POLL_SECONDS)[0]:
+                continue
+            chunk = os.read(stream.fileno(), 65536)
+            if not chunk:
+                return digest.hexdigest() if saved else None, False
+            if saved:
+                try:
+                    saved.write(chunk)
+                    digest.update(chunk)
+                except OSError as exc:
+                    print(f"heavy: could not save builder output: {exc}", file=sys.stderr)
+                    saved = None
+            if forward:
+                view = memoryview(chunk)
+                try:
+                    while view and not stopped():
+                        try:
+                            view = view[os.write(1, view):]
+                        except BlockingIOError:
+                            started = time.monotonic()
+                            select.select([], [1], [], POLL_SECONDS)
+                            if deadline is not None:
+                                deadline += time.monotonic() - started
+                except BrokenPipeError:
+                    return None, True
+                except OSError:
+                    forward = False
+    return None, False
+
+
+def save_builder_run(identity, script, cwd, env, config, before, digest):
+    identity["clean_after"] = clean_tree(cwd, env)
+    if not identity["clean_before"] or not identity["clean_after"] or not digest:
+        return
+    if any(identity[k] != v for k, v in checks_identity(script, cwd, env).items()):
+        return
+    after = coverage_state(cwd, config)
+    identity.update(output=digest, coverage=json.dumps(after, default=str), coverage_updated=before != after)
+
+
+def builder_temp(directory):
+    """Hold the lock until publication, even after the slot is released."""
+    while True:
+        saved = tempfile.NamedTemporaryFile(dir=directory, prefix="builder-", suffix=".tmp", delete=False)
+        fcntl.flock(saved, fcntl.LOCK_EX)
+        if os.fstat(saved.fileno()).st_nlink:  # pruning may have won the race before flock
+            return saved
+        saved.close()
+
+
+def prune_builder_logs(log, directory):
+    """Only the latest completed record per head, base and script can be reused."""
+    for path in directory.glob("builder-*.tmp"):
+        with suppress(FileNotFoundError, BlockingIOError):
+            with path.open("rb") as temp:
+                fcntl.flock(temp, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                path.unlink()
+
+    latest, known, uncertain = {}, set(), set()
+    incomplete = False
+    log.seek(0)
+    for line in log:
+        try:
+            run = json.loads(line)
+            key = run["commit"], run["base"], run["checks_sh"]
+            digest = run.get("output")
+            if (type(run["exit_code"]) is not int or type(run.get("stopped", False)) is not bool
+                    or not all(isinstance(v, str) or v is None for v in (*key, digest))):
+                raise ValueError("invalid checks identity")
+        except (ValueError, KeyError, TypeError, RecursionError):
+            incomplete = True
+            uncertain.update(re.findall("[0-9a-f]{64}", line))
+            continue
+        if run.get("stopped") is True and run.get("exit_code") in (130, 143):
+            continue
+        known.add(digest)
+        latest[key] = digest if all(key) and run.get("stopped") is False else None
+    needed = set(latest.values()) | uncertain
+    for path in directory.glob("builder-*.log"):
+        digest = path.stem.removeprefix("builder-")
+        if incomplete and digest not in known:
+            continue  # An unreadable record might be its only reference.
+        if re.fullmatch("[0-9a-f]{64}", digest) and digest not in needed:
+            path.unlink(missing_ok=True)
+
+
+def record_checks(path, identity, started_at, result, role, runner, saved=None):
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("a", encoding="utf-8") as log:
+        with path.open("a+", encoding="utf-8", errors="surrogateescape") as log:
             fcntl.flock(log, fcntl.LOCK_EX)
+            if "output" in identity:
+                Path(saved.name).replace(path.parent / f"builder-{identity['output']}.log")
             log.write(json.dumps(dict(identity, started_at=started_at, duration_s=result.seconds,
                                       exit_code=result.returncode, role=role, runner=runner)) + "\n")
+            log.flush()
+            if "stopped" in identity:
+                try:
+                    prune_builder_logs(log, path.parent)
+                except OSError as exc:
+                    print(f"heavy: could not prune builder logs: {exc}", file=sys.stderr)
     except OSError as exc:
         print(f"heavy: could not record checks.sh run: {exc}", file=sys.stderr)
 
@@ -225,6 +352,7 @@ def run(repo, config, cmd, *, cwd=None, env=None, job=None, role=None, prefix="h
             log = checks_log(repo, cwd, env, job, round_number)
         except OSError as exc:
             print(f"heavy: could not locate the checks.sh log: {exc}", file=sys.stderr)
+    saved = None
     interrupted = None
 
     def on_signal(signum, _frame):
@@ -242,23 +370,54 @@ def run(repo, config, cmd, *, cwd=None, env=None, job=None, role=None, prefix="h
             if log:
                 try:
                     identity = checks_identity(script, cwd, child_env)
-                except OSError as exc:
+                    if (config.get("gate_reuse_builder") is True and role == "builder"
+                            and builder_command(repo, cmd, script)
+                            and git_value(cwd, child_env, "rev-parse", "--show-prefix") == ""):
+                        identity["clean_before"] = clean_tree(cwd, child_env)
+                        before = coverage_state(cwd, config)
+                        log.parent.mkdir(parents=True, exist_ok=True)
+                        saved = builder_temp(log.parent)
+                except (OSError, RuntimeError) as exc:
                     print(f"heavy: could not identify checks.sh run: {exc}", file=sys.stderr)
             if interrupted:
                 return Result(128 + interrupted, waited=waited, blocked_by=blocker)
             started_at = time.time()
             started = time.monotonic()
-            output = {"stdout": subprocess.PIPE, "stderr": subprocess.STDOUT, "text": True} if capture else {}
-            with subprocess.Popen(cmd, cwd=cwd, env=child_env, start_new_session=True, **output) as child:
+            output = {"stdout": subprocess.PIPE, "stderr": subprocess.STDOUT} if capture or saved else {}
+            broken = False
+            with subprocess.Popen(cmd, cwd=cwd, env=child_env, start_new_session=True,
+                                  text=capture and not saved, **output) as child:
+                if saved:
+                    digest, broken = stream_builder(child, stopped, saved, capture)
                 stdout = communicate(child, stopped)
             code = 128 + interrupted if interrupted else child.returncode
+            if broken and code == 0:
+                code = 128 + signal.SIGPIPE
             result = Result(code if code >= 0 else 128 - code, stdout, time.monotonic() - started, waited, blocker)
+            if saved:
+                try:
+                    if capture and code:
+                        # The builder hook only displays the tail on failure.
+                        saved.seek(max(0, saved.tell() - 65536))
+                        result.stdout = saved.read().decode(errors="replace")
+                    saved.flush()
+                    if code == 0 and builder_command(repo, cmd, script):
+                        save_builder_run(identity, script, cwd, child_env, config, before, digest)
+                except (OSError, RuntimeError) as exc:
+                    print(f"heavy: could not save builder output: {exc}", file=sys.stderr)
         if identity:
-            record_checks(log, identity, started_at, result, role, "gate" if prefix == "gate" else "heavy")
+            if config.get("gate_reuse_builder") is True:
+                identity["stopped"] = bool(interrupted)
+            record_checks(log, identity, started_at, result, role, "gate" if prefix == "gate" else "heavy", saved)
         return result
     except Stopped:
         return Result(128 + interrupted)
     finally:
+        if saved:
+            with suppress(OSError):
+                saved.close()
+            with suppress(OSError):
+                Path(saved.name).unlink(missing_ok=True)
         for sig, handler in previous.items():
             signal.signal(sig, handler)
 
@@ -321,7 +480,14 @@ def main(argv):
                         env["FACTORY_BASE_REF"] = base_ref
         if nested and not script:
             os.execvpe(argv[0], argv, env)
-        config = {} if nested else json.loads((repo / "factory" / "config.json").read_text())
+        try:
+            config = json.loads((repo / "factory" / "config.json").read_text())
+            if not isinstance(config, dict):
+                raise ValueError("expected config.json to contain an object")
+        except (OSError, ValueError):
+            if not nested:
+                raise
+            config = {}
         result = run(repo, config, argv, env=env, job=job, role=role, pool=pool, prefix=pool)
     except subprocess.CalledProcessError as exc:
         print(f"heavy: cannot find the factory's Git checkout: {exc.stderr}", file=sys.stderr)

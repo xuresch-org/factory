@@ -225,6 +225,17 @@ stack caches per checkout is rebuilt per job unless it is shared here. See
   and directories that exist (not a top-level directory) or new files with a
   directory and an extension; `## Out of scope` is left out. Set it `false`
   to let jobs build on the same files at once.
+- `gate_reuse_builder` defaults to `false`. Enable it only with CI as a
+  second check. The builder controls the run record, so matching it protects
+  against mistakes but cannot detect a forged record. From the clean, committed
+  job worktree root, run `<main>/factory/bin/heavy bash <main>/factory/checks.sh`
+  with the main checkout's paths and no script arguments. Wrappers don't
+  record a run. Checks should work with stdout and stderr combined in a pipe
+  and finish their background work before exiting.
+  The round gate can reuse a builder PASS from this round
+  when the commit, base commit and script match, the tree was clean before
+  and after and is still clean, and the output is available. A later matching
+  failure blocks reuse. Scripts that read `FACTORY_GATE` always run again.
 - `heavy_parallel` sets how many gates, builds and test runs can run at
   once across this repo's worktrees on this machine. It defaults to 1, with
   `0` allowing unlimited commands. Updates carry over an existing
