@@ -7,6 +7,7 @@ Run a command in a shared slot for this repository and machine.
 import fcntl
 import hashlib
 import json
+import math
 import os
 import re
 import select
@@ -27,6 +28,7 @@ import report_job
 SLOT_ENVS = {"heavy": "FACTORY_HEAVY_SLOT", "browser": "FACTORY_BROWSER_SLOT"}
 POLL_SECONDS = 0.1
 STOP_GRACE_SECONDS = 2
+CHECKS_INPUT_ERRORS = (OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError)
 
 
 def main_checkout(cwd):
@@ -95,6 +97,9 @@ class Result:
     seconds: float = 0
     waited: float = 0
     blocked_by: dict | None = None
+    passed_commit: str | None = None
+    passed_output: str | None = None
+    refused: bool = False
 
 
 class Stopped(Exception):
@@ -170,9 +175,9 @@ def checks_script(cmd, cwd):
     return script if script.parts[-2:] == ("factory", "checks.sh") else None
 
 
-def git_value(cwd, env, *args):
+def git_value(cwd, env, *args, **spawn):
     result = subprocess.run(["git", *args], cwd=cwd, env=env, stdout=subprocess.PIPE,
-                            stderr=subprocess.DEVNULL, text=True, errors="replace")
+                            stderr=subprocess.DEVNULL, text=True, errors="replace", **spawn)
     return result.stdout.strip() if result.returncode == 0 else None
 
 
@@ -195,19 +200,23 @@ def checks_log(repo, cwd, env, job, round_number):
     return jobs / "_checks-runs.jsonl"
 
 
-def checks_identity(script, cwd, env):
+def checks_identity(script, cwd, env, **spawn):
     base = env.get("FACTORY_BASE_REF")
     return {
-        "commit": git_value(cwd, env, "rev-parse", "--verify", "HEAD^{commit}"),
-        "base": git_value(cwd, env, "rev-parse", "--verify", "--end-of-options", base + "^{commit}") if base else None,
+        "commit": git_value(cwd, env, "rev-parse", "--verify", "HEAD^{commit}", **spawn),
+        "base": git_value(cwd, env, "rev-parse", "--verify", "--end-of-options",
+                          base + "^{commit}", **spawn) if base else None,
         "checks_sh": hashlib.sha1(script.read_bytes()).hexdigest(),
         "mode": env.get("FACTORY_GATE"),
     }
 
 
-def clean_tree(cwd, env):
-    return git_value(cwd, env, "status", "--porcelain", "--untracked-files=normal",
-                     "--ignore-submodules=none") == ""
+def tree_status(cwd, env, **spawn):
+    return git_value(cwd, env, "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none", **spawn)
+
+
+def clean_tree(cwd, env, **spawn):
+    return tree_status(cwd, env, **spawn) == ""
 
 
 def coverage_state(cwd, config):
@@ -220,6 +229,130 @@ def builder_command(repo, cmd, script):
     """Only the gate's own script and invocation can stand in for its checks."""
     direct = len(cmd) == 1 or (Path(cmd[0]).name == "bash" and cmd[1:-1] in ([], ["--"]))
     return direct and script.resolve() == (repo / "factory" / "checks.sh").resolve()
+
+
+def same_checks_across_modes(script):
+    return not any("FACTORY_GATE" in line for line in script.read_text().splitlines()
+                   if not line.lstrip().startswith("#"))
+
+
+def checks_key(run):
+    if stopped_diagnostic(run):
+        return None
+    key = run["commit"], run["base"], run["checks_sh"]
+    if not all(isinstance(value, str) and value for value in key):
+        raise ValueError("missing checks identity")
+    return key
+
+
+def completed_check(run):
+    code = run["exit_code"]
+    if type(code) is not int or type(run["stopped"]) is not bool:
+        raise ValueError("invalid checks exit")
+    return not (run["stopped"] and code in (130, 143))
+
+
+def stopped_diagnostic(run):
+    return isinstance(run, dict) and run.get("diagnostic_only") is True and not completed_check(run)
+
+
+def saved_checks(directory, run):
+    """Read the complete, verified output of an eligible PASS."""
+    if (run["exit_code"] or run["stopped"] or run["passed_commit"] is not None
+            or run["clean_before"] is not True or run["clean_after"] is not True):
+        raise ValueError("not a clean full checks pass")
+    for number in (run["started_at"], run["duration_s"]):
+        if type(number) not in (int, float) or not math.isfinite(number) or number < 0:
+            raise ValueError("invalid checks timing")
+    coverage = json.loads(run["coverage"])
+    if not isinstance(coverage, list) or len(coverage) != 3 or type(run["coverage_updated"]) is not bool:
+        raise ValueError("invalid checks coverage")
+    digest = run["output"]
+    if not re.fullmatch("[0-9a-f]{64}", digest):
+        raise ValueError("invalid checks output")
+    output = (directory / f"builder-{digest}.log").read_bytes()
+    if hashlib.sha256(output).hexdigest() != digest:
+        raise ValueError("checks output does not match")
+    return output.decode()
+
+
+def markdown_diff(cwd, env, ancestor, head, **spawn):
+    """True for an ancestor with a nonempty diff confined to Markdown paths."""
+    if not re.fullmatch("[0-9a-f]{40}|[0-9a-f]{64}", ancestor):
+        raise ValueError("invalid ancestor commit")
+    ancestry = subprocess.run(["git", "merge-base", "--is-ancestor", ancestor, head], cwd=cwd, env=env,
+                              capture_output=True, **spawn)
+    if ancestry.returncode == 1:
+        return False
+    ancestry.check_returncode()
+    diff = subprocess.check_output(
+        ["git", "diff", "--raw", "-z", "--no-renames", "--no-ext-diff",
+         "--ignore-submodules=none", ancestor, head, "--"], cwd=cwd, env=env, stderr=subprocess.DEVNULL, **spawn)
+    if not diff.endswith(b"\0"):
+        return False
+    fields = diff[:-1].split(b"\0")
+    modes = {b"A": (b":000000", b"100644"), b"D": (b":100644", b"000000"), b"M": (b":100644", b"100644")}
+    if len(fields) % 2:
+        return False
+    for metadata, path in zip(fields[::2], fields[1::2]):
+        parts = metadata.split()
+        if len(parts) != 5 or tuple(parts[:2]) != modes.get(parts[4]) or not path.endswith(b".md"):
+            return False
+    return True
+
+
+def markdown_pass(log, cwd, env, identity, script, **spawn):
+    """Find a full checks PASS in this job with the same base and script."""
+    if not re.fullmatch(r"round-[1-9][0-9]*", log.parent.name):
+        return None
+    try:
+        head, base, script_hash = checks_key(identity)
+        same_modes = same_checks_across_modes(script)
+        current = int(log.parent.name.split("-")[1])
+        rounds = sorted(
+            (int(path.name.split("-")[1]), path) for path in log.parent.parent.iterdir()
+            if re.fullmatch(r"round-[1-9][0-9]*", path.name))
+        seen = set()
+        for number, directory in reversed(rounds):
+            if number > current:
+                continue
+            try:
+                records = (directory / log.name).read_text().splitlines()
+            except FileNotFoundError:
+                continue
+            for line in reversed(records):
+                run = json.loads(line)
+                key = checks_key(run)
+                if key is None:
+                    continue
+                commit, run_base, run_script = key
+                if (run_base, run_script) != (base, script_hash) or commit in seen or not completed_check(run):
+                    continue
+                if commit == head and run["exit_code"]:
+                    return None
+                if commit != head and not markdown_diff(cwd, env, commit, head, **spawn):
+                    seen.add(commit)
+                    continue
+                passed = run["passed_commit"]
+                if passed is not None:
+                    if not re.fullmatch("[0-9a-f]{40}|[0-9a-f]{64}", passed):
+                        return None
+                    seen.add(commit)
+                    continue
+                if commit == head:
+                    return None
+                mode = run["mode"]
+                if mode not in (None, "full", "round", "merge"):
+                    return None
+                if not same_modes and mode != identity["mode"]:
+                    continue
+                if not (run["role"] == "builder" or
+                        (run["role"], run["runner"], run["mode"]) == ("gate", "gate", "round")):
+                    return None
+                return commit, saved_checks(directory, run)
+    except (*CHECKS_INPUT_ERRORS, subprocess.CalledProcessError):
+        pass
+    return None
 
 
 def stream_builder(child, stopped, saved, capture):
@@ -265,11 +398,11 @@ def stream_builder(child, stopped, saved, capture):
     return None, False
 
 
-def save_builder_run(identity, script, cwd, env, config, before, digest):
-    identity["clean_after"] = clean_tree(cwd, env)
+def save_builder_run(identity, script, cwd, env, config, before, digest, **spawn):
+    identity["clean_after"] = clean_tree(cwd, env, **spawn)
     if not identity["clean_before"] or not identity["clean_after"] or not digest:
         return
-    if any(identity[k] != v for k, v in checks_identity(script, cwd, env).items()):
+    if any(identity[k] != v for k, v in checks_identity(script, cwd, env, **spawn).items()):
         return
     after = coverage_state(cwd, config)
     identity.update(output=digest, coverage=json.dumps(after, default=str), coverage_updated=before != after)
@@ -299,6 +432,8 @@ def prune_builder_logs(log, directory):
     for line in log:
         try:
             run = json.loads(line)
+            if stopped_diagnostic(run):
+                continue
             key = run["commit"], run["base"], run["checks_sh"]
             digest = run.get("output")
             if (type(run["exit_code"]) is not int or type(run.get("stopped", False)) is not bool
@@ -321,31 +456,61 @@ def prune_builder_logs(log, directory):
             path.unlink(missing_ok=True)
 
 
-def record_checks(path, identity, started_at, result, role, runner, saved=None):
+def record_checks(path, identity, started_at, result, role, runner, saved=None, interrupted=None):
+    def line():
+        return json.dumps(dict(identity, started_at=started_at, duration_s=result.seconds,
+                               exit_code=result.returncode, role=role, runner=runner)) + "\n"
+
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("a+", encoding="utf-8", errors="surrogateescape") as log:
             fcntl.flock(log, fcntl.LOCK_EX)
             if "output" in identity:
                 Path(saved.name).replace(path.parent / f"builder-{identity['output']}.log")
-            log.write(json.dumps(dict(identity, started_at=started_at, duration_s=result.seconds,
-                                      exit_code=result.returncode, role=role, runner=runner)) + "\n")
+            if interrupted:
+                interrupted()
+            offset = log.seek(0, os.SEEK_END)
+            log.write(line())
             log.flush()
             if "stopped" in identity:
                 try:
                     prune_builder_logs(log, path.parent)
                 except OSError as exc:
                     print(f"heavy: could not prune builder logs: {exc}", file=sys.stderr)
+            if interrupted and interrupted():
+                # The command has finished, but publication can still be interrupted.
+                log.truncate(offset)
+                log.write(line())
     except OSError as exc:
         print(f"heavy: could not record checks.sh run: {exc}", file=sys.stderr)
 
 
 def run(repo, config, cmd, *, cwd=None, env=None, job=None, role=None, prefix="heavy", capture=False, pool="heavy",
-        round_number=None):
+        round_number=None, allow_pass=True, allow_markdown=True):
     cwd = str(cwd or Path.cwd())
-    env = os.environ.copy() if env is None else env
+    env = os.environ.copy() if env is None else env.copy()
+    env.pop("FACTORY_PASSED_COMMIT", None)
     info = {"job": job, "role": role, "command": shlex.join(cmd).replace("\n", r"\n"), "cwd": cwd}
     script = checks_script(cmd, cwd)
+    reuse = script and config.get("gate_reuse_builder") is True
+    builder = role == "builder" or re.fullmatch(r"builder-s[1-9][0-9]*", role or "")
+
+    def refuse_dirty(**spawn):
+        status = tree_status(cwd, env, **spawn)
+        if status == "":
+            return None
+        message = "Cannot confirm a clean worktree for checks.sh."
+        if status is not None:
+            paths = status.splitlines()
+            message = "Commit or remove these changes before running checks.sh:\n" + "\n".join(paths[:50])
+            if len(paths) > 50:
+                message += f"\n... and {len(paths) - 50} more paths"
+        if not capture:
+            print(f"heavy: {message}", file=sys.stderr)
+        return Result(2, message, refused=True)
+
+    if reuse and builder and (refusal := refuse_dirty()):
+        return refusal
     log, identity = None, None
     if script:
         try:
@@ -353,73 +518,138 @@ def run(repo, config, cmd, *, cwd=None, env=None, job=None, role=None, prefix="h
         except OSError as exc:
             print(f"heavy: could not locate the checks.sh log: {exc}", file=sys.stderr)
     saved = None
-    interrupted = None
+    interrupted, sender = None, {}
+    started_at = None
+    waited, blocker = 0, None
+    recorded_interrupt = False
+    runner = "gate" if prefix == "gate" else "heavy"
+    retry = False
 
     def on_signal(signum, _frame):
         nonlocal interrupted
         interrupted = interrupted or signum
 
     def stopped():
+        nonlocal interrupted, sender
+        if mask is not None and not interrupted:
+            if event := signal.sigtimedwait(previous, 0):
+                interrupted = event.si_signo
+                if event.si_pid > 0:
+                    sender["signal_sender_pid"] = event.si_pid
+                    with suppress(OSError):
+                        cmdline = Path(f"/proc/{event.si_pid}/cmdline").read_bytes()
+                        if cmdline:
+                            sender["signal_sender_command"] = os.fsdecode(cmdline.rstrip(b"\0").replace(b"\0", b" "))
         return interrupted
 
+    def mark_interrupted():
+        nonlocal recorded_interrupt
+        if stopped() and not recorded_interrupt:
+            result.returncode = 128 + interrupted
+            identity.update(signal=signal.Signals(interrupted).name, stopped=True, **sender)
+            recorded_interrupt = True
+            return True
+        return False
+
     previous = {sig: signal.signal(sig, on_signal) for sig in (signal.SIGINT, signal.SIGTERM)}
+    # sigtimedwait provides the kernel's sender info. Restore the original
+    # mask in the child so forwarding to the child group still works.
+    mask = signal.pthread_sigmask(signal.SIG_BLOCK, previous) if script and hasattr(signal, "sigtimedwait") else None
+    spawn = {"preexec_fn": lambda: signal.pthread_sigmask(signal.SIG_SETMASK, mask)} if mask is not None else {}
     try:
         with slot(repo, config, info, stopped, pool=pool, prefix=prefix, env=env) as (child_env, waited, blocker):
-            if interrupted:
-                return Result(128 + interrupted, waited=waited, blocked_by=blocker)
+            if stopped():
+                raise Stopped
+            if reuse and builder and (refusal := refuse_dirty(**spawn)):
+                refusal.waited, refusal.blocked_by = waited, blocker
+                return refusal
+            passed, passed_output = None, None
             if log:
                 try:
-                    identity = checks_identity(script, cwd, child_env)
-                    if (config.get("gate_reuse_builder") is True and role == "builder"
+                    identity = checks_identity(script, cwd, child_env, **spawn)
+                    if reuse:
+                        identity["passed_commit"] = None
+                    round_gate = role == "gate" and prefix == "gate" and identity["mode"] == "round"
+                    if (reuse and allow_pass and (role == "builder" or round_gate)
                             and builder_command(repo, cmd, script)
-                            and git_value(cwd, child_env, "rev-parse", "--show-prefix") == ""):
-                        identity["clean_before"] = clean_tree(cwd, child_env)
-                        before = coverage_state(cwd, config)
-                        log.parent.mkdir(parents=True, exist_ok=True)
-                        saved = builder_temp(log.parent)
+                            and git_value(cwd, child_env, "rev-parse", "--show-prefix", **spawn) == ""):
+                        identity["clean_before"] = clean_tree(cwd, child_env, **spawn)
+                        if identity["clean_before"]:
+                            if allow_markdown and (anchor := markdown_pass(log, cwd, child_env, identity, script, **spawn)):
+                                passed, passed_output = anchor
+                            before = coverage_state(cwd, config)
+                            log.parent.mkdir(parents=True, exist_ok=True)
+                            saved = builder_temp(log.parent)
                 except (OSError, RuntimeError) as exc:
                     print(f"heavy: could not identify checks.sh run: {exc}", file=sys.stderr)
-            if interrupted:
-                return Result(128 + interrupted, waited=waited, blocked_by=blocker)
+            if passed:
+                child_env = dict(child_env, FACTORY_PASSED_COMMIT=passed)
+                identity["passed_commit"] = passed
+            if stopped():
+                raise Stopped
             started_at = time.time()
             started = time.monotonic()
             output = {"stdout": subprocess.PIPE, "stderr": subprocess.STDOUT} if capture or saved else {}
             broken = False
             with subprocess.Popen(cmd, cwd=cwd, env=child_env, start_new_session=True,
-                                  text=capture and not saved, **output) as child:
+                                  text=capture and not saved, **output, **spawn) as child:
                 if saved:
                     digest, broken = stream_builder(child, stopped, saved, capture)
                 stdout = communicate(child, stopped)
-            code = 128 + interrupted if interrupted else child.returncode
+            code = 128 + interrupted if stopped() else child.returncode
             if broken and code == 0:
                 code = 128 + signal.SIGPIPE
-            result = Result(code if code >= 0 else 128 - code, stdout, time.monotonic() - started, waited, blocker)
+            result = Result(code if code >= 0 else 128 - code, stdout, time.monotonic() - started,
+                            waited, blocker, passed, passed_output)
             if saved:
                 try:
-                    if capture and code:
-                        # The builder hook only displays the tail on failure.
-                        saved.seek(max(0, saved.tell() - 65536))
+                    if capture and (role == "gate" or code):
+                        # The gate needs the full log. The builder hook shows only the tail.
+                        saved.seek(0 if role == "gate" else max(0, saved.tell() - 65536))
                         result.stdout = saved.read().decode(errors="replace")
                     saved.flush()
-                    if code == 0 and builder_command(repo, cmd, script):
-                        save_builder_run(identity, script, cwd, child_env, config, before, digest)
+                    if code == 0:
+                        save_builder_run(identity, script, cwd, child_env, config, before, digest, **spawn)
                 except (OSError, RuntimeError) as exc:
                     print(f"heavy: could not save builder output: {exc}", file=sys.stderr)
+            # A shortened check must still describe the tree it started on.
+            retry = bool(passed and code == 0 and (not identity.get("clean_after") or "output" not in identity))
         if identity:
-            if config.get("gate_reuse_builder") is True:
-                identity["stopped"] = bool(interrupted)
-            record_checks(log, identity, started_at, result, role, "gate" if prefix == "gate" else "heavy", saved)
-        return result
+            sig = -child.returncode if child.returncode < 0 else None
+            if sig:
+                try:
+                    name = signal.Signals(sig).name
+                except ValueError:
+                    name = f"SIGRTMIN+{sig - signal.SIGRTMIN}"
+                identity["signal"] = name
+            if reuse:
+                identity["stopped"] = sig is not None
+            mark_interrupted()
+            record_checks(log, identity, started_at, result, role, runner, saved, mark_interrupted)
     except Stopped:
-        return Result(128 + interrupted)
+        result = Result(128 + interrupted, waited=waited, blocked_by=blocker)
     finally:
         if saved:
             with suppress(OSError):
                 saved.close()
             with suppress(OSError):
                 Path(saved.name).unlink(missing_ok=True)
+        if mask is not None:
+            stopped()
+            signal.pthread_sigmask(signal.SIG_SETMASK, mask)
         for sig, handler in previous.items():
             signal.signal(sig, handler)
+    if interrupted:
+        result.returncode = 128 + interrupted
+        if log and not recorded_interrupt:
+            diagnostic = dict(signal=signal.Signals(interrupted).name, stopped=True, diagnostic_only=True, **sender)
+            record_checks(log, diagnostic, started_at, result, role, runner)
+        return result
+    if retry:
+        print("heavy: shortened checks lost their evidence; running full checks.", file=sys.stderr)
+        return run(repo, config, cmd, cwd=cwd, env=env, job=job, role=role, prefix=prefix, capture=capture,
+                   pool=pool, round_number=round_number, allow_pass=allow_pass, allow_markdown=False)
+    return result
 
 
 def wait_blocker(info, job):
@@ -454,6 +684,7 @@ def main(argv):
         pool, argv = argv[1], argv[2:]
     try:
         env = os.environ.copy()
+        env.pop("FACTORY_PASSED_COMMIT", None)
         job, role = env.get("FACTORY_JOB"), env.get("FACTORY_ROLE")
         nested = SLOT_ENVS[pool] in env
         needs_base = job and "FACTORY_BASE_REF" not in env

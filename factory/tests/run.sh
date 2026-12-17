@@ -5628,6 +5628,165 @@ t_in_diff_nit_returns_to_builder_and_reruns_only_its_lens() {
   check "no issue is filed for the nit" "$(rg --files .scratch/f/issues -g '*.md' | wc -l)" "1"
 }
 
+t_nit_round_keeps_effort_until_the_next_normal_round() {
+  new_repo nit-effort; ticket 01 One
+  builder_cfg escalate '{"after_rounds":1,"to":{"agent":"codex","model":"gpt-6.2-sol","effort":"xhigh"}}'
+  commit_all
+  local id d initial
+  id=$(to_build 01 low none) || return 1
+  initial=$(field "$id" "d['agents']['builder']['effort']")
+  d="factory/jobs/$id"
+  build_commit "$id" y.txt before && to_review "$id" || return 1
+  rv "$id" 1 code PASS "" "F1 [nit] y.txt:1 Shorten the label."
+  J advance "$id" approve >/dev/null &&
+  check "the nit round keeps the same effort" "$(field "$id" "d['round'], d['agents']['builder']['effort']")" \
+    "(2, '$initial')" || return 1
+  build_commit "$id" FAIL bad && built "$id" ""
+  printf '\n## Nits\n- code F1: fixed: Shortened the label.\n' >> "$d/build.md"
+  J advance "$id" gate >/dev/null || return 1
+  factory/bin/gate "$id" >/dev/null
+  [[ $? == 1 ]] && J advance "$id" build >/dev/null &&
+  check "a later ordinary round can escalate" "$(field "$id" "d['round'], d['agents']['builder']['effort']")" \
+    "(3, 'xhigh')" &&
+  check "effort counts only ordinary rounds" "$(field "$id" "d['builder_log'][-1]['why']")" "after 1 round"
+}
+
+t_review_requested_deviations_are_recorded_after_a_fixed_nit() {
+  new_gh_repo nit-deviations; gh_issue 1 Parent
+  local id d
+  id=$(gh_to_approve 1) || return 1
+  d="factory/jobs/$id"
+  rv "$id" 1 code PASS "" $'F1 [nit] y.txt:1 Shorten the label.\nF2 [nit] y.txt:1 Hide the control.'
+  J advance "$id" approve >/dev/null && build_commit "$id" y.txt after &&
+    git -C ".worktrees/$id" push -q && built "$id" "" || return 1
+  cat >> "$d/build.md" <<'MD'
+
+## Nits
+- code F1: fixed: Shortened the label.
+- code F2: disagree: The control stays visible.
+
+## Deviations from spec
+- [requested by code F1] Shortened the label despite the text freeze.
+- [requested by code F1] Updated the accessible name despite the text freeze.
+- [requested by code F2] Hid the control despite the text freeze.
+- [requested by code F9] Changed a different label.
+- [requested by approver F1] Changed the timeout.
+MD
+  jobpy "
+from pathlib import Path
+import os
+import subprocess
+
+job = j.load('$id')
+build = Path('$d/build.md')
+item = '[requested by code F1] Shortened the label despite the text freeze.'
+nits = j.round_dir(job) / 'nits.md'
+original = nits.read_text()
+stamp = nits.stat()
+nits.write_text(original.replace('code F1:', 'code F3:'))
+assert not j.nit_deviations(job, build, [item])
+nits.write_text(original)
+os.utime(nits, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+tree = job['worktree']
+tip = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=tree, text=True).strip()
+try:
+    Path(tree, 'x.txt').write_text('outside reviewed diff')
+    subprocess.run(['git', 'commit', '-qam', 'fix(job): touch another file'], cwd=tree, check=True)
+    subprocess.run(['git', 'revert', '--no-edit', 'HEAD'], cwd=tree, check=True)
+    assert not j.nit_deviations(job, build, [item]), 'reverted paths still count'
+finally:
+    subprocess.run(['git', 'checkout', '--detach', tip], cwd=tree, check=True)
+    subprocess.run(['git', 'branch', '-f', job['branch'], tip], cwd=tree, check=True)
+    subprocess.run(['git', 'switch', job['branch']], cwd=tree, check=True)
+assert item in j.nit_deviations(job, build, [item])
+" || return 1
+  regate "$id" &&
+  check "recorded in report" "$(cat "$d/round-2/report.md")" \
+    $'## Deviations requested by reviewers\n\n- `code F1` (round 2): Shortened the label' &&
+  check "unconfirmed items ask the human" "$(cat "$GH_LOG")" \
+    $'1. Accept this deviation? [requested by code F2]' &&
+  check "an unknown nit asks the human" "$(cat "$GH_LOG")" '2. Accept this deviation? [requested by code F9]' &&
+  check "an approver item asks the human" "$(cat "$GH_LOG")" '3. Accept this deviation? [requested by approver F1]' &&
+  ! grep -q 'Accept this deviation? \[requested by code F1\]' "$GH_LOG" &&
+  [[ ! -e "$d/accepted.md" ]] || return 1
+  rv "$id" 2 code PASS "" "None."
+  J advance "$id" approve >/dev/null && J start "$id" approver >/dev/null &&
+  check "approver sees the request and a passed re-review" "$(cat "$SPECS")" \
+    $'code F1 (re-review PASS): Shortened the label despite the text freeze.\n>   Review request: y.txt:1 Shorten the label.' &&
+  check "approver is told when to escalate" "$(cat "$SPECS")" \
+    "Escalate if a fix changes behaviour, goes beyond the review request, or the requesting lens has no passed" || return 1
+  jobpy "
+from copy import deepcopy
+from unittest.mock import patch
+
+job = j.load('$id')
+unreviewed = deepcopy(job)
+unreviewed.pop('nit_deviation_reviews')
+unreviewed['skipped_reviews'] = {'code': 'carried'}
+assert 'code F1 (no passed re-review' in ' '.join(j.approver_notes(unreviewed))
+assert '**Deviations requested by reviewers**\n\n- \`code F1\` (round 2): Shortened the label' in j.merge_summary(job, [])
+
+third = deepcopy(job)
+third.update(round=3, reviews={}, skipped_reviews={})
+third.pop('deviation_questions')
+j.round_dir(third).mkdir()
+build = j.job_dir(third['id']) / 'build.md'
+label = '[requested by code F1] Shortened the label despite the text freeze.'
+name = '[requested by code F1] Updated the accessible name despite the text freeze.'
+reworded = label.replace('Shortened', 'Renamed')
+review = j.round_dir(job) / 'review-code.md'
+original = review.read_text()
+
+def ask(state, *items):
+    build.write_text('STATUS: READY\n\n## Deviations from spec\n' + ''.join('- ' + item + '\n' for item in items))
+    with patch.object(j, 'fetch_issue', return_value={'comments': []}), patch.object(j.TICKETS, 'comment'), \
+            patch.object(j, 'notify'):
+        j.ask_deviations_early(state)
+    return [q['text'] for q in state.get('deviation_questions', {}).values()]
+
+passed = deepcopy(third)
+assert ask(passed, label, name, reworded) == [reworded]
+assert [item['carried_from'] for item in passed['nit_deviations']['3']] == [2, 2]
+passed.update(reviews={'code': 'PASS'}, skipped_reviews={'code': 'previous PASS'})
+notes = ' '.join(j.approver_notes(passed))
+assert 're-review PASS in round 2, carried from round 2' in notes and 'code F1 (no passed re-review' not in notes
+assert 'round 3, carried from round 2' in j.merge_summary(passed, [])
+assert 'round 3, carried from round 2' in ' '.join(j.report_job.nit_deviation_rows(passed, 3))
+
+recovered = deepcopy(third)
+head = recovered['review_head']
+recovered['carry'] = {'round': 2, 'head': head, 'passed': ['code']}
+with patch.object(j, 'open_approval'), patch.object(j, 'finish_transition'), patch.object(j, 'save'), \
+        patch.object(j, 'sync'):
+    j.resume_after_ci(recovered, j.round_dir(job), head, False)
+assert 'round 3, carried from round 2' in (j.round_dir(recovered) / 'report.md').read_text()
+
+failed = deepcopy(third)
+failed['nit_deviation_reviews']['2']['code'] = 'CHANGES'
+assert ask(failed, label) == [label]
+assert '3' not in failed['nit_deviations']
+
+pending = deepcopy(third)
+pending.pop('nit_deviation_reviews')
+review.unlink()
+try:
+    assert not ask(pending, label)
+    assert pending['nit_deviations']['3'][0]['carried_from'] == 2
+    assert 'code F1 (no passed re-review' in ' '.join(j.approver_notes(pending))
+    head = j.git(pending, 'rev-parse', 'HEAD').stdout.strip()
+    with patch.object(j, 'rerun_lenses', return_value=set()), patch.object(j, 'record_diff'):
+        j.open_review(pending, head)
+    assert pending['reviews']['code'] == 'pending' and 'code' not in pending['skipped_reviews']
+    j.record_review_verdicts(pending, {'code': 'PASS'})
+    assert 're-review PASS, carried from round 2' in ' '.join(j.approver_notes(pending))
+    pending.update(round=4, reviews={'code': 'PASS'}, skipped_reviews={'code': 'previous PASS'})
+    assert not ask(pending, label)
+    assert 're-review PASS in round 3, carried from round 2' in ' '.join(j.approver_notes(pending))
+finally:
+    review.write_text(original)
+"
+}
+
 t_nits_outside_the_diff_or_round_limit_become_merge_notes() {
   new_gh_repo nit-notes; gh_issue 1 Parent; set_config max_rounds 1
   local id d
@@ -6452,8 +6611,14 @@ assert "output" not in run("bash", "factory/checks.sh")
 assert "output" not in run(cwd=tree / "factory")
 assert "output" not in run(FACTORY_ROLE="reviewer")
 (tree / "dirty").touch()
-before = run(ACTION="clean")
-assert not before["clean_before"] and before["clean_after"] and "output" not in before
+(tree / "x.txt").write_text("changed")
+settings = dict(os.environ, FACTORY_JOB=job, FACTORY_ROLE="builder", ACTION="clean")
+history = (directory / "checks-runs.jsonl").read_bytes()
+refusal = subprocess.run([runner, "bash", script], cwd=tree, env=settings, capture_output=True, timeout=5)
+assert refusal.returncode == 2 and b"?? dirty" in refusal.stderr and b"M x.txt" in refusal.stderr, refusal
+assert (tree / "dirty").exists() and (directory / "checks-runs.jsonl").read_bytes() == history
+subprocess.run(["git", "restore", "x.txt"], cwd=tree, check=True)
+(tree / "dirty").unlink()
 after = run(ACTION="dirty")
 assert after["clean_before"] and not after["clean_after"] and "output" not in after
 (tree / "dirty").unlink()
@@ -6585,22 +6750,90 @@ t_heavy_builder_live_output() {
   printf 'echo ready; sleep 10\n' >> factory/checks.sh
   commit_all
   FACTORY_ROLE=builder python3 - <<'PY'
-import signal, subprocess, select
+import json, os, signal, subprocess, select
+from pathlib import Path
+
 for sig in (signal.SIGINT, signal.SIGTERM):
     with subprocess.Popen(["factory/bin/heavy", "bash", "factory/checks.sh"], stdout=subprocess.PIPE) as runner:
         assert select.select([runner.stdout], [], [], 3)[0]
         assert runner.stdout.readline() == b"ready\n"
         runner.send_signal(sig)
         assert runner.wait(timeout=4) == 128 + sig
+        run = json.loads(Path("factory/jobs/_checks-runs.jsonl").read_text().splitlines()[-1])
+        assert run["stopped"] and run["signal"] == sig.name, run
+        if hasattr(signal, "sigtimedwait") and Path("/proc/self/cmdline").is_file():
+            assert run["signal_sender_pid"] == os.getpid() and "python3" in run["signal_sender_command"], run
 PY
   [[ $? == 0 ]] || return 1
   [[ $(grep -c '"stopped": true' factory/jobs/_checks-runs.jsonl) == 2 ]] || return 1
   printf 'echo first; sleep 0.1; yes more\n' > factory/checks.sh
+  commit_all
   FACTORY_ROLE=builder timeout 5 factory/bin/heavy bash factory/checks.sh 2>../err | head -1
   [[ ${PIPESTATUS[0]} == 141 && ! -s ../err ]] || return 1
   echo 'exit 37' > factory/checks.sh
+  commit_all
   FACTORY_ROLE=builder factory/bin/heavy bash factory/checks.sh
   [[ $? == 37 ]]
+}
+
+t_heavy_check_interrupts_in_the_queue_and_during_publication() {
+  new_repo late-check-signal
+  set_config gate_reuse_builder true heavy_parallel 1
+  printf 'printf "%%s\\n" "${FACTORY_PASSED_COMMIT:-full}"\n' >> factory/checks.sh
+  commit_all
+  FACTORY_ROLE=builder FACTORY_BASE_REF=HEAD python3 - <<'PY'
+import json, os, select, signal, subprocess, sys
+from pathlib import Path
+from unittest.mock import patch
+sys.path.insert(0, "factory/bin")
+import gate
+import heavy
+
+root = Path.cwd()
+cmd = ["bash", str(gate.CHECKS)]
+runner = ["factory/bin/heavy", *cmd]
+log = root / "factory/jobs/_checks-runs.jsonl"
+
+def records():
+    return [json.loads(line) for line in log.read_text().splitlines()]
+
+subprocess.run(runner, check=True, timeout=5)
+full = records()[-1]
+with subprocess.Popen(["factory/bin/heavy", sys.executable, "-c", "print('held', flush=True); input()"],
+                      stdin=subprocess.PIPE, stdout=subprocess.PIPE) as holder:
+    try:
+        assert select.select([holder.stdout], [], [], 5)[0] and holder.stdout.readline() == b"held\n"
+        with subprocess.Popen(runner, stderr=subprocess.PIPE, stdout=subprocess.PIPE) as waiting:
+            assert select.select([waiting.stderr], [], [], 5)[0] and b"waiting for" in waiting.stderr.readline()
+            waiting.terminate()
+            assert waiting.wait(timeout=5) == 143 and waiting.stdout.read() == b""
+    finally:
+        holder.stdin.close()
+stopped = records()[-1]
+assert stopped["stopped"] and stopped["diagnostic_only"] and stopped["signal"] == "SIGTERM"
+assert "commit" not in stopped and "output" not in stopped
+if hasattr(signal, "sigtimedwait") and Path("/proc/self/cmdline").is_file():
+    assert stopped["signal_sender_pid"] == os.getpid() and "python3" in stopped["signal_sender_command"]
+(log.parent / "checks-runs.jsonl").write_text(log.read_text())
+assert gate.builder_pass(log.parent, root, full["commit"], full["base"])
+
+def stop_here(*args, **kwargs):
+    os.kill(os.getpid(), signal.SIGTERM)
+
+with patch.object(heavy, "markdown_pass", return_value=(full["commit"], "full\n")), \
+        patch.object(heavy, "save_builder_run", side_effect=stop_here):
+    count = len(records())
+    result = heavy.run(root, gate.CONFIG, cmd, role="builder")
+    assert result.returncode == 143 and len(records()) == count + 1
+    stopped = records()[-1]
+    assert stopped["stopped"] and stopped["signal"] == "SIGTERM" and stopped["exit_code"] == 143
+
+with patch.object(heavy, "prune_builder_logs", side_effect=stop_here):
+    result = heavy.run(root, gate.CONFIG, cmd, role="builder")
+    assert result.returncode == 143
+    stopped = records()[-1]
+    assert stopped["stopped"] and stopped["signal"] == "SIGTERM" and stopped["exit_code"] == 143
+PY
 }
 
 t_round_gate_reuses_builder() {
@@ -6646,7 +6879,7 @@ def reuse(*records):
 
 assert reuse(run)
 for key in ("commit", "base", "checks_sh", "role", "clean_before", "clean_after", "exit_code",
-            "started_at", "duration_s", "output", "stopped"):
+            "started_at", "duration_s", "output", "stopped", "passed_commit"):
     assert not reuse({k:v for k,v in run.items() if k != key}), key
 for key, value in dict(commit="slice", base="old", checks_sh="changed", role="reviewer",
                        clean_before=False, clean_after=False, exit_code=1, output="missing").items():
@@ -6683,6 +6916,133 @@ PY
   [[ $? == 0 ]] || return 1
   set_config gate_reuse_builder false
   factory/bin/gate "$id" >/dev/null && [[ $(wc -l < "$RUNS") == 2 ]]
+}
+
+t_markdown_checks_use_full_ancestor() {
+  new_repo markdown-ancestor; ticket 01 One
+  set_config gate_reuse_builder true
+  cat >> factory/checks.sh <<'SH'
+echo "${FACTORY_PASSED_COMMIT:-full}" >> "$RUNS"
+if [[ -z ${FACTORY_PASSED_COMMIT:-} ]]; then echo 'test_code.py::test_code PASSED'; fi
+SH
+  commit_all
+  local id wt dir root="$PWD" ancestor base
+  export RUNS="$PWD/../starts"
+  id=$(to_build 01 low none) && build_commit "$id" code.py pass &&
+    build_commit "$id" test_code.py 'def test_code(): pass' || return 1
+  wt="$PWD/.worktrees/$id"; dir="factory/jobs/$id/round-1"
+  ancestor=$(git -C "$wt" rev-parse HEAD)
+  base=$(git rev-parse HEAD)
+  local hook="$PWD/../transcript.jsonl" refusal status
+  for i in {1..52}; do touch "$wt/dirty-$i"; done
+  printf '{"message":{"content":"Job: %s."}}\n' "$id" > "$hook"
+  refusal=$(printf '{"agent_transcript_path":"%s"}\n' "$hook" | factory/bin/gate --hook 2>&1)
+  status=$?
+  rm "$wt"/dirty-*
+  [[ $status == 2 && $refusal == *'Commit or remove these changes'* && $refusal == *'2 more paths'* &&
+     $refusal != *'fails in your worktree'* ]] || return 1
+  (cd "$wt" && FACTORY_JOB="$id" FACTORY_ROLE=builder FACTORY_PASSED_COMMIT=untrusted \
+    "$root/factory/bin/heavy" bash "$root/factory/checks.sh") || return 1
+  build_commit "$id" 'a file.md' markdown || return 1
+  (cd "$wt" && FACTORY_JOB="$id" FACTORY_ROLE=builder "$root/factory/bin/heavy" bash "$root/factory/checks.sh") ||
+    return 1
+  build_commit "$id" another.md markdown || return 1
+  ready "$id"
+  printf '\n## Acceptance criteria\n1. [x] Code passes. Test: `test_code.py::test_code`\n' >> "factory/jobs/$id/build.md"
+  J advance "$id" gate >/dev/null && factory/bin/gate "$id" >/dev/null &&
+    grep -q "^PASSED_COMMIT: $ancestor$" "$dir/checks.md" &&
+    grep -q "\"passed_commit\": \"$ancestor\"" "$dir/checks-runs.jsonl" &&
+    ! grep -q test_code.py "$dir/checks.log" &&
+    grep -q "saved full checks output from commit \`$ancestor\`" "$dir/report.md" &&
+    grep -q 'test_code.py::test_code.*seen in the gate log (case passed)' "$dir/report.md" &&
+    factory/bin/gate "$id" --merge >/dev/null &&
+    diff -u <(printf '%s\n' full "$ancestor" "$ancestor" full) "$RUNS" || return 1
+  python3 - "$dir" "$wt" "$base" <<'PY'
+import json, os, subprocess, sys
+from pathlib import Path
+sys.path.insert(0, "factory/bin")
+import gate
+import heavy
+
+directory, tree = map(Path, sys.argv[1:3])
+log = directory / "checks-runs.jsonl"
+runs = [json.loads(line) for line in log.read_text().splitlines()]
+full, short = runs[:2]
+env = dict(os.environ, FACTORY_BASE_REF=sys.argv[3])
+identity = heavy.checks_identity(gate.CHECKS, tree, env)
+
+def pass_for(*records, **settings):
+    log.write_text("".join(json.dumps(run) + "\n" for run in records))
+    return heavy.markdown_pass(log, tree, env, dict(identity, **settings), gate.CHECKS)
+
+assert pass_for(full, short) == (full["commit"], "test_code.py::test_code PASSED\n")
+assert not pass_for(short)
+assert not pass_for(full, None)
+assert not pass_for(full, base="changed")
+assert not pass_for(full, checks_sh="changed")
+assert not pass_for(full, dict(full, exit_code=1))
+for key in ("clean_before", "clean_after", "passed_commit", "output"):
+    assert not pass_for({k: v for k, v in full.items() if k != key}), key
+output = directory / f"builder-{full['output']}.log"
+old = output.read_bytes()
+output.write_bytes(b"corrupt")
+assert not pass_for(full)
+output.write_bytes(old)
+log.write_text(json.dumps(full) + "\n{")
+assert not heavy.markdown_pass(log, tree, env, identity, gate.CHECKS)
+other = directory.with_name("round-2")
+other.mkdir()
+assert pass_for(full) == heavy.markdown_pass(other / log.name, tree, env, identity, gate.CHECKS)
+subprocess.run(["git", "mv", "code.py", "code.md"], cwd=tree, check=True)
+subprocess.run(["git", "commit", "-qm", "docs(job): rename code"], cwd=tree, check=True)
+identity = heavy.checks_identity(gate.CHECKS, tree, env)
+assert not pass_for(full)
+PY
+  [[ $? == 0 ]] || return 1
+  set_config gate_reuse_builder false
+  (cd "$wt" && touch dirty && FACTORY_JOB="$id" FACTORY_ROLE=builder FACTORY_PASSED_COMMIT=untrusted \
+    "$root/factory/bin/heavy" bash "$root/factory/checks.sh") &&
+    [[ $(tail -1 "$RUNS") == full ]]
+}
+
+t_markdown_diff_rejects_non_document_modes() {
+  new_repo markdown-modes
+  printf 'first\n' > doc.md
+  ln -s x.txt link.md
+  commit_all
+  PYTHONDONTWRITEBYTECODE=1 python3 - <<'PY'
+import os, subprocess, sys
+from pathlib import Path
+sys.path.insert(0, "factory/bin")
+import heavy
+
+def git(*args):
+    return subprocess.check_output(["git", *args], text=True).strip()
+
+base = git("rev-parse", "HEAD")
+Path("doc.md").write_text("another line")
+git("commit", "-qam", "docs: edit Markdown")
+assert heavy.markdown_diff(".", os.environ, base, git("rev-parse", "HEAD"))
+
+def rejects():
+    git("commit", "-qm", "test: change Markdown mode")
+    assert not heavy.markdown_diff(".", os.environ, base, git("rev-parse", "HEAD"))
+    git("checkout", "--detach", base)
+
+git("update-index", "--chmod=+x", "doc.md")
+os.chmod("doc.md", 0o755)
+rejects()
+Path("link.md").unlink()
+Path("link.md").symlink_to("doc.md")
+git("add", "link.md")
+rejects()
+Path("doc.md").unlink()
+Path("doc.md").symlink_to("x.txt")
+git("add", "doc.md")
+rejects()
+git("update-index", "--add", "--cacheinfo", f"160000,{base},submodule.md")
+rejects()
+PY
 }
 
 t_checks_runs_record_gate_and_heavy_inputs() {
@@ -7488,6 +7848,69 @@ MD
   check "the malformed reference is a warning" "$report" 'criterion 4 has an unreadable `Test` reference'
 }
 
+t_report_node_case_names_and_templates() {
+  new_repo node-case-names; ticket 01 One
+  mkdir -p specs
+  cat > specs/architecture.test.mjs <<'JS'
+test('rejects an API runtime import of an API test helper', () => {})
+it(`allows ${runtime} runtime to import the shared redaction entry point`, () => {})
+test('rejects the shared redaction entry point in browser-oriented code', () => {})
+JS
+  cat > specs/layout.test.mjs <<'JS'
+for (const description of ['two wide pages in one run']) {
+  test(`reports ${description}`, () => {})
+}
+describe(`keeps ${view} visible`, () => {})
+JS
+  cat > specs/other.test.mjs <<'JS'
+test(`rejects the ${entry} entry point in browser-oriented code`, () => {})
+JS
+  {
+    printf "cat <<'LOG'\n"
+    cat "$FACTORY_SRC/tests/fixtures/nerdround-209-212-node-spec.log"
+    printf 'TAP version 13\nnot ok 1 - keeps the sidebar visible\n# tests 1\nLOG\n'
+  } >> factory/checks.sh
+  commit_all
+  local id report
+  id=$(to_build 01 low none) && build_commit "$id" y.txt change || return 1
+  ready "$id"
+  cat >> "factory/jobs/$id/build.md" <<'MD'
+
+## Acceptance criteria
+2. [x] A literal. Test: `specs/architecture.test.mjs::rejects an API runtime import of an API test helper`
+- [x] A plain it with interpolation. Test: `specs/architecture.test.mjs::allows Worker runtime to import the shared redaction entry point`
+- [x] A template reference. Test: `specs/layout.test.mjs::reports ${description}`
+- [x] A concrete reference. Test: `specs/layout.test.mjs::reports two wide pages in one run`
+- [x] An ambiguous literal. Test: `specs/architecture.test.mjs::rejects the shared redaction entry point in browser-oriented code`
+- [x] An ambiguous template. Test: `specs/other.test.mjs::rejects the ${entry} entry point in browser-oriented code`
+- [x] A failed TAP result. Test: `specs/layout.test.mjs::keeps the sidebar visible`
+MD
+  J advance "$id" gate >/dev/null && factory/bin/gate "$id" >/dev/null || return 1
+  report="factory/jobs/$id/round-1/report.md"
+  check "all plain calls and templates resolve" "$(cat "$report")" "REPORT: 0 contradictions" &&
+  check "the numbered criterion retains its own reference" "$(cat "$report")" \
+    "specs/architecture.test.mjs::rejects an API runtime import of an API test helper" &&
+  check "name-only passes are labeled" "$(grep -c 'case passed, node --test, matched by name only' "$report")" "4" &&
+  check "a name matching multiple referenced files stays unknown" \
+    "$(grep -c 'name is ambiguous across referenced files (case result unknown)' "$report")" "2" &&
+  check "a TAP failure is labeled" "$(cat "$report")" 'case failed in the gate log (node --test, matched by name only)' ||
+    return 1
+  PYTHONDONTWRITEBYTECODE=1 python3 - "$id" <<'PY'
+import sys
+from pathlib import Path
+from unittest.mock import patch
+sys.path.insert(0, "factory/bin")
+import report_job
+
+job = Path("factory/jobs") / sys.argv[1]
+build = (job / "build.md").read_text()
+log = (job / "round-1/checks.log").read_text()
+with patch.object(report_job, "test_templates", wraps=report_job.test_templates) as templates:
+    report_job.claims(Path(".worktrees") / sys.argv[1], build, log, {}, [])
+    assert templates.call_count == 3, templates.call_count
+PY
+}
+
 t_report_directory_changes_and_grouped_criteria() {
   new_repo report-directories; ticket 01 One
   mkdir -p server/src/nested server/src-extra messages stable tests
@@ -7584,11 +8007,15 @@ if args == ["affected", "--json", "--", "alpha.py"]:
                       "totalDependentsTraversed": 1}))
 elif args == ["affected", "--json", "--", "beta.py"]:
     print("broken JSON")
+elif args == ["affected", "--json", "--", "gamma.py"]:
+    print(json.dumps({"affectedTests": ["tests/other.py"]}))
 elif args == ["node", "--symbols-only", "--file", "alpha.py"]:
     print("**alpha.py** — 2 symbols, no other indexed file depends on it\n\n**Symbols**\n"
           "- `untouched` (function) () — :1\n- `alpha` (function) () — :4")
 elif args == ["node", "--symbols-only", "--file", "beta.py"]:
     sys.exit("bad index")
+elif args == ["node", "--symbols-only", "--file", "gamma.py"]:
+    print("**gamma.py**")
 elif args[:3] == ["callers", "--json", "--limit"] and args[-2:] == ["--", "alpha"]:
     print(json.dumps({"symbol": "alpha", "callers": [
         {"name": f"caller_{i:02}", "kind": "function", "filePath": "entry.py", "startLine": i + 1}
@@ -7602,18 +8029,20 @@ PY
   id=$(to_build 01 low none) || return 1
   wt=".worktrees/$id"
   build_commit "$id" alpha.py $'def untouched():\n    return 0\n\ndef alpha():\n    new()\n    new()\n    new()\n\n    return 9' &&
-  build_commit "$id" beta.py 'def beta(): pass' || return 1
+  build_commit "$id" beta.py 'def beta(): pass' &&
+  build_commit "$id" gamma.py 'def gamma(): pass' || return 1
   mkdir "$wt/.codegraph"
   ready "$id"; J advance "$id" gate >/dev/null && factory/bin/gate "$id" >/dev/null || return 1
   report="factory/jobs/$id/round-1/report.md"
   got=$(cat "$report") || return 1
   [[ "$got" != *'`untouched`'* && "$got" != *caller_05* ]] || return 1
-  check "source count excludes symbol rows" "$got" '2 changed source files identified, 1 with no test link found' &&
+  check "source count excludes symbol rows" "$got" '3 changed source files identified, 1 with no test link found' &&
   check "changed symbol and caller" "$got" '`alpha` at line 4. Callers: `caller_00 (entry.py:1)`' &&
   check "caller cap" "$got" '`caller_04 (entry.py:5)`, and 18 more' &&
   check "affected test" "$got" '`alpha.py`: CodeGraph affected tests: `tests/integration.py`' &&
   check "affected tests are capped" "$got" '`tests/test_08.py`, and 3 more' &&
-  [[ "$got" != *'tests/test_09.py'* ]] &&
+  check "the cap covers later source files too" "$got" '`gamma.py`: CodeGraph affected tests: 1 omitted' &&
+  [[ "$got" != *'tests/test_09.py'* && "$got" != *'tests/other.py'* ]] &&
   check "CodeGraph failures do not fail gate" "$got" 'CodeGraph: affected tests unavailable for `beta.py`.' &&
   check "second CodeGraph failure recorded" "$got" 'CodeGraph: symbol map unavailable for `beta.py`.' &&
   check "coverage only counts changed lines" "$got" '`alpha.py`: 1/4 changed lines covered (25.0%). Changed lines without a recorded hit: 6-7, 9.' &&
@@ -8393,19 +8822,21 @@ t_report_idle_counts_overlap_and_ready_intervals() {
   new_repo idle-overlap; commit_all
   jobpy "
 history = [
-    dict(stage='build', round=1, t=1000, ready_at=1480, overlap_waits=[
-        dict(blocker='older', role='builder', ended=1080),
-        dict(blocker='peer', role='builder', ended=1120, resumed=1240),
+    dict(stage='build', round=1, t=1000, ready_at=18880, overlap_waits=[
+        dict(blocker='older', role='builder', started=1000, ended=1080),
+        dict(blocker='peer', role='builder', started=1080, ended=18780, resumed=18834),
     ]),
-    dict(stage='gate', round=1, t=1660),
+    dict(stage='gate', round=1, t=19060),
 ]
 assert j.report_job.idle_times(history) == [
-    '- build (round 1), overlap with peer before builder started: 2.0 min',
+    '- build (round 1), overlap with older: 1.3 min waiting, builder start not recorded',
+    '- build (round 1), overlap with peer: 295.0 min waiting, 0.9 min from release to builder start',
     '- build (round 1): 3.0 min',
 ]
 del history[0]['ready_at']
 assert j.report_job.idle_times(history) == [
-    '- build (round 1), overlap with peer before builder started: 2.0 min',
+    '- build (round 1), overlap with older: 1.3 min waiting, builder start not recorded',
+    '- build (round 1), overlap with peer: 295.0 min waiting, 0.9 min from release to builder start',
 ]
 "
 }

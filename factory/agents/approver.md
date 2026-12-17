@@ -161,6 +161,15 @@ a component, a behaviour) the spec's Out of scope doesn't name, even when
 build.md lists it: a blanket line ("anything not in the requirements above")
 names nothing. Mention it in the Summary.
 
+When your prompt lists `Deviations requested by reviewers`, the factory
+confirmed that the cited finding exists, that the builder answered it
+`fixed`, and that the round stayed in files the reviewed change already
+touched, so these lines need no human answer. Whether the finding really asks
+for this deviation is yours: read each one next to its review request and the
+diff. ESCALATE when the fix changes behaviour the request doesn't name, goes
+beyond it, or the list says `no passed re-review`. Otherwise name it in the Summary; the report and
+the merge comment list it.
+
 **Advisory scope.** An addition that only a review note, a pre-review finding
 or the builder advises (no requirement, finding or human feedback asks for
 it) is the human's call: put it under `## For the human` as a question, and

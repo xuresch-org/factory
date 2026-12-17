@@ -174,8 +174,15 @@ If a skill is missing on this machine, carry on without it.
   component, a behaviour); a blanket line ("anything not in the requirements
   above", "everything else") names nothing, so a fix on a page the diff
   changes is no deviation under it. A fix for a critical finding (a
-  `[critical]` review finding or the approver's) is never one. This
-  holds for a change in a later round, after a pre-review finding, and for a departure you note in Self-review too. When
+  `[critical]` review finding or the approver's) is never one. In a nit
+  round, a deviation that a reviewer's item in `nits.md` asks for (`ui F1`,
+  not `approver 1`) starts with that item's name (`- [requested by ui F1] R8: the popover grows with its
+  content; why: …`), and the item is answered `fixed` under `## Nits`. The
+  factory then records it instead of asking, as long as the round changes
+  only files the reviewed diff already changed: make exactly the fix the
+  review asks for, with no other change in behaviour. Keep the line word for
+  word in later rounds while the code still has the deviation. The duty to list
+  a deviation holds for a change in a later round, after a pre-review finding, and for a departure you note in Self-review too. When
   the base already does what a requirement asks, write READY and record that
   as its deviation, not BLOCKED. An unlisted deviation the approver finds
   goes to a human as one you hid.
@@ -185,6 +192,10 @@ If a skill is missing on this machine, carry on without it.
 <!-- include: callers -->
 - List each caller's visible output under `## Validation` in build.md and
   cover each with a test or a screenshot.
+- A limitation the next developer has to know (an input it can't handle, an
+  order that matters) goes into the `CONTEXT.md` of the package it is in, or
+  where this repo keeps such notes. The PR text alone is lost after the
+  merge.
 - Add no concurrency mechanism (a transaction, a lock, an isolation level,
   a retry) the spec doesn't name.
 - Before you remove a check, wait, retry or special case whose reason you
@@ -250,8 +261,9 @@ CodeGraph and editing directly.
 
 Builds and test suites here can take many minutes. A command that hits your
 tool's time limit has not failed. Run long commands so they can finish: give
-them a long timeout, or start them in the background with output to a log
-file in the worktree's `target/` and wait for it. Run `git push` (its
+them a long timeout, or start them in the background with output to a log file
+and wait for it. Logs, review output and drafts go into one folder you make
+with `mktemp -d`: a stray file in the worktree makes the tree dirty. Run `git push` (its
 pre-push hook runs the checks) and `codex review` in the foreground, with a
 timeout long enough for them to finish, not through `nohup`, `setsid` or a
 background terminal: your session then stays in one turn, where a
@@ -269,8 +281,9 @@ From the worktree run
 with `FACTORY_JOB` and `FACTORY_ROLE` set as your prompt shows: heavy then
 gives it, and any wrapper script you run under heavy, the job's base (in a slice, the slice's fork point), as the gate
 does. An explicit `FACTORY_BASE_REF` overrides that base; leave it unset.
-Commit first, so the tree is clean, and give heavy this command itself rather
-than a script that calls it. Only such a run is recorded, and where the repo
+Commit first, so the tree is clean (where the repo reuses recorded passes,
+heavy refuses a dirty tree and prints the paths), and give heavy this command
+itself rather than a script that calls it. Only such a run is recorded, and where the repo
 allows it the gate takes the recorded pass of your final commit; otherwise it
 runs exactly this after you finish. It must pass: reviewers only start once
 the gate does.
@@ -314,7 +327,9 @@ proptest).
   each file under `## Screenshots` in build.md with the state it shows. The
   reviewers cite
   them. Take a new set in a round that changes how a page renders; in a round
-  that doesn't, list the last set's files with their round folder.
+  that doesn't, list the last set's files with their round folder. In a nit
+  round, shoot only the pages its commits change and list the last set's
+  files for the others.
 - An acceptance criterion that needs a browser is yours to check, even when
   the reviewers can't sign in: record what the page showed and cite its
   screenshot file on the criterion's line. The factory refuses READY when a
@@ -478,7 +493,8 @@ None (no page changed). Or one line per file in `round-<N>/screenshots/`:
 ## Deviations from spec
 None. Or one line per requirement or criterion the code doesn't follow as
 written: `- R8: the notice send is not awaited (void); why: …`. The same
-wording every round while the change is the same.
+wording every round while the change is the same. In a nit round, one a nit
+asked for: `- [requested by ui F1] R8: …; why: …`.
 
 ## Self-review
 What you checked in your own diff before READY, and what you changed.

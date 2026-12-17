@@ -10,9 +10,11 @@
 # `git diff --name-only "$FACTORY_BASE_REF"...HEAD`; on merge, and when the
 # variables are unset (a manual run), run everything.
 #
-# A diff that touches only Markdown can skip the suites and builds, on round
-# and on merge, when no code in the repo reads .md files; GitHub CI still runs
-# everything. Run `git diff --check "$FACTORY_BASE_REF"...HEAD` instead.
+# With gate_reuse_builder enabled, heavy and the round gate can set
+# FACTORY_PASSED_COMMIT to a full passing ancestor with the same base and
+# checks script. Only .md paths differ between that commit and HEAD. If code
+# does not read Markdown, you can run `git diff --check "$FACTORY_PASSED_COMMIT" HEAD`
+# and your Markdown checks. Run the full checks when the variable is unset.
 #
 # INSTALL.md replaces the line below with this project's real commands, e.g.:
 #

@@ -236,6 +236,21 @@ stack caches per checkout is rebuilt per job unless it is shared here. See
   when the commit, base commit and script match, the tree was clean before
   and after and is still clean, and the output is available. A later matching
   failure blocks reuse. Scripts that read `FACTORY_GATE` always run again.
+  Heavy refuses direct builder checks on a dirty worktree and prints up to 50
+  paths plus the number omitted.
+  Heavy and the round gate may set `FACTORY_PASSED_COMMIT` to an ancestor that
+  passed a full run in this job with the same base and checks script. Every
+  changed path from that ancestor to HEAD must end in `.md`, including both
+  paths of a rename, and each side must be a regular, non-executable file or
+  absent. If Markdown cannot affect your code checks, the script can
+  run `git diff --check "$FACTORY_PASSED_COMMIT" HEAD` and its Markdown checks.
+  Run the full checks when the variable is unset. Heavy clears caller-supplied
+  values, so only `checks.sh` itself sees the variable, not a command it
+  starts through heavy. The run log and checks.md record the ancestor, and report.md labels
+  test results from that commit's saved full output. The merge gate runs full
+  checks after a shortened round run. The run log records the signal name and,
+  when available, the sender PID and command line, including for a stop while
+  waiting for a slot.
 - `heavy_parallel` sets how many gates, builds and test runs can run at
   once across this repo's worktrees on this machine. It defaults to 1, with
   `0` allowing unlimited commands. Updates carry over an existing
@@ -329,6 +344,11 @@ stack caches per checkout is rebuilt per job unless it is shared here. See
   the flag off.
 - `report.pr_comment` (default `true`) updates one **Factory report** comment
   per GitHub PR when the job advances from the round gate.
+  The report labels pathless `node --test` results as matches by name only.
+  A name that could belong to more than one referenced file stays unknown.
+  Stage idle time shows overlap waits and the delay from release to builder
+  start. The report lists up to ten CodeGraph affected-test entries and
+  includes the omitted count for each affected source file.
 - `report.coverage_lcov` (default `""`) optionally names an LCOV file relative
   to the job worktree, such as `coverage/lcov.info`. Have `checks.sh` write or
   refresh it during the round gate, and ignore the generated file in Git.
@@ -392,6 +412,21 @@ stack caches per checkout is rebuilt per job unless it is shared here. See
   with the filing rules they started with. When a human approves an
   escalation whose decision has no `## Follow-ups` section, intake and
   review suggestions appear under **Notes for later**.
+  Opening the nit round keeps the builder's effort. A later normal round
+  can still raise it. In a nit round, capture new screenshots only for pages
+  affected by its commits and cite the last screenshots for other pages.
+  Under `## Deviations from spec` in build.md, use
+  `- [requested by ui F1] <deviation and spec rule it departs from>` for a
+  deviation a reviewer asked for. Use the exact lens and finding ID from
+  this round's nits.md and answer it with `- ui F1: fixed: <what changed>`
+  under `## Nits`. If every path touched by the round's commits was in the
+  reviewed diff, the factory records the item in the report and merge
+  comment. Later rounds carry the unchanged line when the requesting lens
+  passed its re-review. If the nit round ended before re-review, the next
+  round carries the line and requires that lens to review it. The approver
+  escalates if behaviour changed, the fix goes beyond the nit, or there is
+  no passed re-review. The factory asks the human about reworded deviations,
+  failed re-reviews, and items whose attribution or file scope it cannot verify.
 - When intake accepts a smaller scope, each bullet under
   `## Left out of scope` becomes a `needs-triage` issue with its reason and
   open question. GitHub links it as a sub-issue. If the link fails or the
