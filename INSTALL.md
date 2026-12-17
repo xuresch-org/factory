@@ -245,7 +245,8 @@ stack caches per checkout is rebuilt per job unless it is shared here. See
   absent. If Markdown cannot affect your code checks, the script can
   run `git diff --check "$FACTORY_PASSED_COMMIT" HEAD` and its Markdown checks.
   Run the full checks when the variable is unset. Heavy clears caller-supplied
-  values. The run log and checks.md record the ancestor, and report.md labels
+  values, so only `checks.sh` itself sees the variable, not a command it
+  starts through heavy. The run log and checks.md record the ancestor, and report.md labels
   test results from that commit's saved full output. The merge gate runs full
   checks after a shortened round run. The run log records the signal name and,
   when available, the sender PID and command line, including for a stop while
