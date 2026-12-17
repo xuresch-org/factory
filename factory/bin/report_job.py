@@ -108,16 +108,27 @@ def is_branch_directory(worktree, path):
         return False
 
 
-def parameterized_name_matches(template, name):
+def parameterized_name_pattern(template):
     parts = TEST_PARAMETER.split(template)
-    return len(parts) > 1 and any(parts) and bool(re.fullmatch(".*?".join(map(re.escape, parts)), name))
+    if len(parts) > 1 and any(parts):
+        return re.compile(".*?".join(map(re.escape, parts)))
 
 
-def test_name_found(content, name):
+def parameterized_name_matches(template, name):
+    pattern = parameterized_name_pattern(template)
+    return bool(pattern and pattern.fullmatch(name))
+
+
+def test_templates(content):
+    templates = [template for _, template in EACH_NAME.findall(content)]
+    return [pattern for template in templates + TEMPLATE_NAME.findall(content)
+            if (pattern := parameterized_name_pattern(template))]
+
+
+def test_name_found(content, name, templates=None):
     if name in content:
         return True
-    templates = [template for _, template in EACH_NAME.findall(content)]
-    return any(parameterized_name_matches(template, name) for template in templates + TEMPLATE_NAME.findall(content))
+    return any(pattern.fullmatch(name) for pattern in (test_templates(content) if templates is None else templates))
 
 
 def runner_results(log):
@@ -259,6 +270,7 @@ def claims(worktree, build, log, paths, inputs):
                     continue
             parsed.append((file, name))
 
+    templates = {file: test_templates(content) for file, content in blobs.items() if content is not None}
     node_owners = {}
     for case in {case for path, case, _ in results if path is None}:
         owners = set()
@@ -267,7 +279,7 @@ def claims(worktree, build, log, paths, inputs):
                 continue
             content = blobs.get(file)
             if content is not None:
-                owns_case = test_name_found(content, case)
+                owns_case = test_name_found(content, case, templates[file])
             else:
                 owns_case = any(name == case or parameterized_name_matches(name, case) for name in file_names)
             if owns_case:
@@ -279,7 +291,7 @@ def claims(worktree, build, log, paths, inputs):
             lines.append(f"- Criterion {index} has no `Test:` reference ({text}).")
         for file, name in refs:
             content = blobs[file]
-            found = content is not None and test_name_found(content, name)
+            found = content is not None and test_name_found(content, name, templates[file])
             outcomes = ["file exists on branch" if content is not None else "file missing on branch"]
             if content is not None:
                 outcomes.append("name found in file" if found else "name missing from file")

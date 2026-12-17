@@ -7892,7 +7892,22 @@ MD
   check "name-only passes are labeled" "$(grep -c 'case passed, node --test, matched by name only' "$report")" "4" &&
   check "a name matching multiple referenced files stays unknown" \
     "$(grep -c 'name is ambiguous across referenced files (case result unknown)' "$report")" "2" &&
-  check "a TAP failure is labeled" "$(cat "$report")" 'case failed in the gate log (node --test, matched by name only)'
+  check "a TAP failure is labeled" "$(cat "$report")" 'case failed in the gate log (node --test, matched by name only)' ||
+    return 1
+  PYTHONDONTWRITEBYTECODE=1 python3 - "$id" <<'PY'
+import sys
+from pathlib import Path
+from unittest.mock import patch
+sys.path.insert(0, "factory/bin")
+import report_job
+
+job = Path("factory/jobs") / sys.argv[1]
+build = (job / "build.md").read_text()
+log = (job / "round-1/checks.log").read_text()
+with patch.object(report_job, "test_templates", wraps=report_job.test_templates) as templates:
+    report_job.claims(Path(".worktrees") / sys.argv[1], build, log, {}, [])
+    assert templates.call_count == 3, templates.call_count
+PY
 }
 
 t_report_directory_changes_and_grouped_criteria() {
