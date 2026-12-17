@@ -339,6 +339,11 @@ stack caches per checkout is rebuilt per job unless it is shared here. See
   the flag off.
 - `report.pr_comment` (default `true`) updates one **Factory report** comment
   per GitHub PR when the job advances from the round gate.
+  The report labels pathless `node --test` results as matches by name only.
+  A name that could belong to more than one referenced file stays unknown.
+  Stage idle time shows overlap waits and the delay from release to builder
+  start. The report lists up to ten CodeGraph affected-test entries and
+  includes the omitted count for each affected source file.
 - `report.coverage_lcov` (default `""`) optionally names an LCOV file relative
   to the job worktree, such as `coverage/lcov.info`. Have `checks.sh` write or
   refresh it during the round gate, and ignore the generated file in Git.

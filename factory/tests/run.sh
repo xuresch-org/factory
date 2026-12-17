@@ -7668,6 +7668,54 @@ MD
   check "the malformed reference is a warning" "$report" 'criterion 4 has an unreadable `Test` reference'
 }
 
+t_report_node_case_names_and_templates() {
+  new_repo node-case-names; ticket 01 One
+  mkdir -p specs
+  cat > specs/architecture.test.mjs <<'JS'
+test('rejects an API runtime import of an API test helper', () => {})
+it(`allows ${runtime} runtime to import the shared redaction entry point`, () => {})
+test('rejects the shared redaction entry point in browser-oriented code', () => {})
+JS
+  cat > specs/layout.test.mjs <<'JS'
+for (const description of ['two wide pages in one run']) {
+  test(`reports ${description}`, () => {})
+}
+describe(`keeps ${view} visible`, () => {})
+JS
+  cat > specs/other.test.mjs <<'JS'
+test(`rejects the ${entry} entry point in browser-oriented code`, () => {})
+JS
+  {
+    printf "cat <<'LOG'\n"
+    cat "$FACTORY_SRC/tests/fixtures/nerdround-209-212-node-spec.log"
+    printf 'TAP version 13\nnot ok 1 - keeps the sidebar visible\n# tests 1\nLOG\n'
+  } >> factory/checks.sh
+  commit_all
+  local id report
+  id=$(to_build 01 low none) && build_commit "$id" y.txt change || return 1
+  ready "$id"
+  cat >> "factory/jobs/$id/build.md" <<'MD'
+
+## Acceptance criteria
+2. [x] A literal. Test: `specs/architecture.test.mjs::rejects an API runtime import of an API test helper`
+- [x] A plain it with interpolation. Test: `specs/architecture.test.mjs::allows Worker runtime to import the shared redaction entry point`
+- [x] A template reference. Test: `specs/layout.test.mjs::reports ${description}`
+- [x] A concrete reference. Test: `specs/layout.test.mjs::reports two wide pages in one run`
+- [x] An ambiguous literal. Test: `specs/architecture.test.mjs::rejects the shared redaction entry point in browser-oriented code`
+- [x] An ambiguous template. Test: `specs/other.test.mjs::rejects the ${entry} entry point in browser-oriented code`
+- [x] A failed TAP result. Test: `specs/layout.test.mjs::keeps the sidebar visible`
+MD
+  J advance "$id" gate >/dev/null && factory/bin/gate "$id" >/dev/null || return 1
+  report="factory/jobs/$id/round-1/report.md"
+  check "all plain calls and templates resolve" "$(cat "$report")" "REPORT: 0 contradictions" &&
+  check "the numbered criterion retains its own reference" "$(cat "$report")" \
+    "specs/architecture.test.mjs::rejects an API runtime import of an API test helper" &&
+  check "name-only passes are labeled" "$(grep -c 'case passed, node --test, matched by name only' "$report")" "4" &&
+  check "a name matching multiple referenced files stays unknown" \
+    "$(grep -c 'name is ambiguous across referenced files (case result unknown)' "$report")" "2" &&
+  check "a TAP failure is labeled" "$(cat "$report")" 'case failed in the gate log (node --test, matched by name only)'
+}
+
 t_report_directory_changes_and_grouped_criteria() {
   new_repo report-directories; ticket 01 One
   mkdir -p server/src/nested server/src-extra messages stable tests
@@ -7764,11 +7812,15 @@ if args == ["affected", "--json", "--", "alpha.py"]:
                       "totalDependentsTraversed": 1}))
 elif args == ["affected", "--json", "--", "beta.py"]:
     print("broken JSON")
+elif args == ["affected", "--json", "--", "gamma.py"]:
+    print(json.dumps({"affectedTests": ["tests/other.py"]}))
 elif args == ["node", "--symbols-only", "--file", "alpha.py"]:
     print("**alpha.py** — 2 symbols, no other indexed file depends on it\n\n**Symbols**\n"
           "- `untouched` (function) () — :1\n- `alpha` (function) () — :4")
 elif args == ["node", "--symbols-only", "--file", "beta.py"]:
     sys.exit("bad index")
+elif args == ["node", "--symbols-only", "--file", "gamma.py"]:
+    print("**gamma.py**")
 elif args[:3] == ["callers", "--json", "--limit"] and args[-2:] == ["--", "alpha"]:
     print(json.dumps({"symbol": "alpha", "callers": [
         {"name": f"caller_{i:02}", "kind": "function", "filePath": "entry.py", "startLine": i + 1}
@@ -7782,18 +7834,20 @@ PY
   id=$(to_build 01 low none) || return 1
   wt=".worktrees/$id"
   build_commit "$id" alpha.py $'def untouched():\n    return 0\n\ndef alpha():\n    new()\n    new()\n    new()\n\n    return 9' &&
-  build_commit "$id" beta.py 'def beta(): pass' || return 1
+  build_commit "$id" beta.py 'def beta(): pass' &&
+  build_commit "$id" gamma.py 'def gamma(): pass' || return 1
   mkdir "$wt/.codegraph"
   ready "$id"; J advance "$id" gate >/dev/null && factory/bin/gate "$id" >/dev/null || return 1
   report="factory/jobs/$id/round-1/report.md"
   got=$(cat "$report") || return 1
   [[ "$got" != *'`untouched`'* && "$got" != *caller_05* ]] || return 1
-  check "source count excludes symbol rows" "$got" '2 changed source files identified, 1 with no test link found' &&
+  check "source count excludes symbol rows" "$got" '3 changed source files identified, 1 with no test link found' &&
   check "changed symbol and caller" "$got" '`alpha` at line 4. Callers: `caller_00 (entry.py:1)`' &&
   check "caller cap" "$got" '`caller_04 (entry.py:5)`, and 18 more' &&
   check "affected test" "$got" '`alpha.py`: CodeGraph affected tests: `tests/integration.py`' &&
   check "affected tests are capped" "$got" '`tests/test_08.py`, and 3 more' &&
-  [[ "$got" != *'tests/test_09.py'* ]] &&
+  check "the cap covers later source files too" "$got" '`gamma.py`: CodeGraph affected tests: 1 omitted' &&
+  [[ "$got" != *'tests/test_09.py'* && "$got" != *'tests/other.py'* ]] &&
   check "CodeGraph failures do not fail gate" "$got" 'CodeGraph: affected tests unavailable for `beta.py`.' &&
   check "second CodeGraph failure recorded" "$got" 'CodeGraph: symbol map unavailable for `beta.py`.' &&
   check "coverage only counts changed lines" "$got" '`alpha.py`: 1/4 changed lines covered (25.0%). Changed lines without a recorded hit: 6-7, 9.' &&
@@ -8573,19 +8627,21 @@ t_report_idle_counts_overlap_and_ready_intervals() {
   new_repo idle-overlap; commit_all
   jobpy "
 history = [
-    dict(stage='build', round=1, t=1000, ready_at=1480, overlap_waits=[
-        dict(blocker='older', role='builder', ended=1080),
-        dict(blocker='peer', role='builder', ended=1120, resumed=1240),
+    dict(stage='build', round=1, t=1000, ready_at=18880, overlap_waits=[
+        dict(blocker='older', role='builder', started=1000, ended=1080),
+        dict(blocker='peer', role='builder', started=1080, ended=18780, resumed=18834),
     ]),
-    dict(stage='gate', round=1, t=1660),
+    dict(stage='gate', round=1, t=19060),
 ]
 assert j.report_job.idle_times(history) == [
-    '- build (round 1), overlap with peer before builder started: 2.0 min',
+    '- build (round 1), overlap with older: 1.3 min waiting, builder start not recorded',
+    '- build (round 1), overlap with peer: 295.0 min waiting, 0.9 min from release to builder start',
     '- build (round 1): 3.0 min',
 ]
 del history[0]['ready_at']
 assert j.report_job.idle_times(history) == [
-    '- build (round 1), overlap with peer before builder started: 2.0 min',
+    '- build (round 1), overlap with older: 1.3 min waiting, builder start not recorded',
+    '- build (round 1), overlap with peer: 295.0 min waiting, 0.9 min from release to builder start',
 ]
 "
 }

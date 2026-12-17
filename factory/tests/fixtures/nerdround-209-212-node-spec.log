@@ -1,0 +1,4 @@
+✔ rejects an API runtime import of an API test helper (166.017794ms)
+✔ allows Worker runtime to import the shared redaction entry point (152.940542ms)
+✔ rejects the shared redaction entry point in browser-oriented code (151.68749ms)
+✔ reports two wide pages in one run (3498.439637ms)

@@ -23,7 +23,8 @@ CRITERION = re.compile(r"^([ \t]*)(?:(\d+)[.)]|[-*+])\s+(?:\[[ xX]\]\s+)?(.+)$")
 TEST_REF = re.compile(r"\bTest(?::[ \t]*|[ \t]+(?=`|\S+::))")
 EACH_NAME = re.compile(r"\b(?:it|test|describe)(?:\.\w+)*\.each\s*(?:\(.*?\)|`.*?`)\s*"
                        r"\(\s*(['\"`])([^\n]*?)\1", re.S)
-TEST_PARAMETER = re.compile(r"%[sdifjoOp#$]|\$[A-Za-z_]\w*(?:\.\w+)*|\$#")
+TEMPLATE_NAME = re.compile(r"(?<![\w$.])(?:it|test|describe)\s*\(\s*`((?:\\.|[^`\\])*)`")
+TEST_PARAMETER = re.compile(r"%[sdifjoOp#$]|(?<!\\)\$\{[^{}\n]+\}|\$[A-Za-z_]\w*(?:\.\w+)*|\$#")
 WEB_TEST_FILE = r"\.(?:test|spec)\.[cm]?[jt]sx?"
 WEB_TEST_PATH = re.compile(rf"(?<![\w/])([\w./-]+{WEB_TEST_FILE})(?=[:\s]|$)")
 RESULT_MARK = r"✓|✔|ok|PASS|✗|✘|×|FAIL|✕|✖"
@@ -32,8 +33,10 @@ WEB_TEST_RESULT = re.compile(
     rf"([\w./-]+{WEB_TEST_FILE})(?=[:\s]|$)(.*)$")
 WEB_TEST_HEADER = re.compile(rf"^\s*([\w./-]+{WEB_TEST_FILE}):\s*$")
 WEB_CASE_RESULT = re.compile(rf"^\s*({RESULT_MARK})\s+(.+)$")
+NODE_SPEC_RESULT = re.compile(r"^\s*([✔✖])\s+(.+?)\s+\(\d+(?:\.\d+)?ms\)\s*$")
+NODE_TAP_RESULT = re.compile(r"^\s*(ok|not ok) \d+ - (.+)$")
 PYTEST_RESULT = re.compile(r"^\s*([\w./-]+\.py)::(.+?)\s+(PASSED|FAILED|ERROR)\b")
-FAILED_MARKS = {"✗", "✘", "×", "✕", "✖", "FAIL", "FAILED", "ERROR"}
+FAILED_MARKS = {"✗", "✘", "×", "✕", "✖", "FAIL", "FAILED", "ERROR", "not ok"}
 CHANGE_START = re.compile(r"^\s*(?:[-*+]\s+|\d+[.)]\s+)?(?:\*\*)?")
 CHANGE_PATHS = re.compile(r"^(`[^`]+`(?:(?:\s*,\s*|\s+and\s+)`[^`]+`)*)")
 CHANGE_ENTRY = re.compile(r"^([^\s:*]+)")
@@ -113,18 +116,25 @@ def parameterized_name_matches(template, name):
 def test_name_found(content, name):
     if name in content:
         return True
-    for _, template in EACH_NAME.findall(content):
-        if parameterized_name_matches(template, name):
-            return True
-    return False
+    templates = [template for _, template in EACH_NAME.findall(content)]
+    return any(parameterized_name_matches(template, name) for template in templates + TEMPLATE_NAME.findall(content))
 
 
 def runner_results(log):
-    """Result rows from Vitest, Jest, Bun, Playwright and pytest."""
+    """Result rows from Vitest, Jest, Bun, Playwright, pytest and node --test."""
     results = []
     bun_file = None
+    tap = False
     for line in log.splitlines():
-        if match := WEB_TEST_RESULT.match(line):
+        if line.startswith("TAP version "):
+            tap = True
+            continue
+        if tap and (match := NODE_TAP_RESULT.match(line)):
+            mark, name = match.groups()
+            if re.search(r"\s+#\s*(?:skip|todo)\b", name, re.I):
+                continue
+            path = None
+        elif match := WEB_TEST_RESULT.match(line):
             mark, path, tail = match.groups()
             name = re.sub(r"^:\d+:\d+\s*", "", tail).lstrip()
             name = re.sub(r"^[>›]\s*|\s+\(?\d+(?:\.\d+)?\s*m?s\)?\s*$", "", name) if name.startswith((">", "›")) else ""
@@ -137,19 +147,24 @@ def runner_results(log):
             mark, name = match.groups()
             path = bun_file
             name = re.sub(r"\s*[\[(]\d+(?:\.\d+)?\s*m?s[)\]]\s*$", "", name)
+        elif match := NODE_SPEC_RESULT.match(line):
+            mark, name = match.groups()
+            path = None
         else:
+            if tap and line.startswith("# tests "):
+                tap = False
             if line.strip():
                 bun_file = None
             continue
-        results.append((repository_path(path), name, "failed" if mark in FAILED_MARKS else "passed"))
+        results.append((repository_path(path) if path else None, name, "failed" if mark in FAILED_MARKS else "passed"))
     return results
 
 
-def gate_log_evidence(log, results, listed, file, name):
+def gate_log_evidence(log, results, listed, file, name, node_owners=None):
     if log is None:
         return "gate log unavailable"
     # Reporters can print paths relative to their package or config directory.
-    matches = [(case, state) for path, case, state in results if path == file or file.endswith("/" + path)]
+    matches = [(case, state) for path, case, state in results if path and (path == file or file.endswith("/" + path))]
     case_results = {state for case, state in matches if case and any(
         name == candidate or parameterized_name_matches(name, candidate)
         for candidate in [case, *(case[m.end():] for m in re.finditer(r" [>›] ", case))])}
@@ -159,6 +174,16 @@ def gate_log_evidence(log, results, listed, file, name):
         return "seen in the gate log (case passed)"
     if any(state == "failed" for _, state in matches):
         return "file failed in the gate log (case result unknown)"
+    if node_owners:
+        cases = [(state, node_owners[case]) for path, case, state in results
+                 if path is None and (name == case or parameterized_name_matches(name, case))]
+        if any(file in owners and len(owners) > 1 for _, owners in cases):
+            return "node --test name is ambiguous across referenced files (case result unknown)"
+        states = {state for state, owners in cases if owners == {file}}
+        if "failed" in states:
+            return "case failed in the gate log (node --test, matched by name only)"
+        if "passed" in states:
+            return "seen in the gate log (case passed, node --test, matched by name only)"
     if ("", "passed") in matches:
         return "seen in the gate log (file passed)"
     if matches:
@@ -207,12 +232,11 @@ def claims(worktree, build, log, paths, inputs):
         inputs.append("build.md: no criteria found.")
     results = runner_results(log or "")
     listed = {repository_path(path) for path in WEB_TEST_PATH.findall(log or "")}
-    blobs = {}
+    blobs, references, names = {}, [], {}
     for index, criterion in criteria:
         refs = TEST_REF.split(criterion)[1:]
-        if not refs:
-            text = criterion.replace("\n", " ")
-            lines.append(f"- Criterion {index} has no `Test:` reference ({text}).")
+        parsed = []
+        references.append((index, criterion, parsed))
         for ref in refs:
             ref = ref.lstrip().split("\n", 1)[0].rstrip()
             if ref.startswith("`"):
@@ -224,6 +248,7 @@ def claims(worktree, build, log, paths, inputs):
             if not file or not name:
                 inputs.append(f"build.md: criterion {index} has an unreadable `Test` reference. Use `path::name`.")
                 continue
+            names.setdefault(file, set()).add(name)
             if file not in blobs:
                 try:
                     blobs[file] = command(worktree, "git", "cat-file", "blob", f"HEAD:{file}")
@@ -232,6 +257,27 @@ def claims(worktree, build, log, paths, inputs):
                 except INPUT_ERRORS:
                     inputs.append(f"Git: could not read `{file}` at HEAD.")
                     continue
+            parsed.append((file, name))
+
+    node_owners = {}
+    for case in {case for path, case, _ in results if path is None}:
+        owners = set()
+        for file, file_names in names.items():
+            if not re.search(r"\.[cm]?[jt]sx?$", file):
+                continue
+            content = blobs.get(file)
+            if content is not None:
+                owns_case = test_name_found(content, case)
+            else:
+                owns_case = any(name == case or parameterized_name_matches(name, case) for name in file_names)
+            if owns_case:
+                owners.add(file)
+        node_owners[case] = owners
+    for index, criterion, refs in references:
+        if not TEST_REF.search(criterion):
+            text = criterion.replace("\n", " ")
+            lines.append(f"- Criterion {index} has no `Test:` reference ({text}).")
+        for file, name in refs:
             content = blobs[file]
             found = content is not None and test_name_found(content, name)
             outcomes = ["file exists on branch" if content is not None else "file missing on branch"]
@@ -239,7 +285,7 @@ def claims(worktree, build, log, paths, inputs):
                 outcomes.append("name found in file" if found else "name missing from file")
             outcomes.append("file changed" if paths is not None and file in paths else
                             "file unchanged" if paths is not None else "diff unavailable")
-            outcomes.append(gate_log_evidence(log, results, listed, file, name))
+            outcomes.append(gate_log_evidence(log, results, listed, file, name, node_owners if found else None))
             contradicts = not found
             contradictions += contradicts
             label = " **Contradiction.**" if contradicts else ""
@@ -419,7 +465,7 @@ def idle_times(history):
     for i, entry in enumerate(history):
         following = history[i + 1] if i + 1 < len(history) else None
         ready = entry.get("ready_at")
-        waits = [w for w in entry.get("overlap_waits", []) if "ended" in w and "resumed" in w]
+        waits = [w for w in entry.get("overlap_waits", []) if "ended" in w]
         if ready is None and not waits:
             continue
         start = entry.get("t") or datetime.fromisoformat(entry["at"].replace("Z", "+00:00")).timestamp()
@@ -427,10 +473,14 @@ def idle_times(history):
             following.get("t") or datetime.fromisoformat(following["at"].replace("Z", "+00:00")).timestamp())
         stage = f"{entry['stage']} (round {entry.get('round', '–')})"
         for wait in waits:
-            ended, resumed = wait["ended"], wait["resumed"]
-            if start <= ended <= resumed <= end:
-                rows.append(f"- {stage}, overlap with {wait['blocker']} before {wait['role']} started: "
-                            f"{(resumed - ended) / 60:.1f} min")
+            started, ended, resumed = wait.get("started"), wait["ended"], wait.get("resumed")
+            if not start <= ended <= end:
+                continue
+            overlap = (f"{(ended - started) / 60:.1f} min waiting" if started is not None and start <= started <= ended
+                       else "wait duration unavailable")
+            after = (f"{(resumed - ended) / 60:.1f} min from release to {wait['role']} start"
+                     if resumed is not None and ended <= resumed <= end else f"{wait['role']} start not recorded")
+            rows.append(f"- {stage}, overlap with {wait['blocker']}: {overlap}, {after}")
         if following is not None and ready is not None and start <= ready <= end:
             rows.append(f"- {stage}: {(end - ready) / 60:.1f} min")
     return rows or ["No completed idle intervals recorded."]
@@ -492,6 +542,7 @@ def write(worktree, base_ref, round_dir, verdict, lcov_before, lcov_after):
     deadline = monotonic() + CODEGRAPH_BUDGET if indexed else None
     sources, tests, covered = [], [], []
     source_count, untested = 0, 0
+    affected_left = AFFECTED_TEST_LIMIT
     changed_tests = [file for file, (status, _) in (paths or {}).items()
                      if not status.startswith("D") and Path(file).suffix in SOURCE_SUFFIXES and is_test(file)]
     for file, (status, original) in (paths or {}).items():
@@ -523,9 +574,12 @@ def write(worktree, base_ref, round_dir, verdict, lcov_before, lcov_after):
             sources.extend(symbols)
             links = []
             if affected:
-                listing = ", ".join(f"`{test}`" for test in affected[:AFFECTED_TEST_LIMIT])
-                if len(affected) > AFFECTED_TEST_LIMIT:
-                    listing += f", and {len(affected) - AFFECTED_TEST_LIMIT} more"
+                shown = affected[:affected_left]
+                affected_left -= len(shown)
+                listing = ", ".join(f"`{test}`" for test in shown)
+                omitted = len(affected) - len(shown)
+                if omitted:
+                    listing += f", and {omitted} more" if shown else f"{omitted} omitted"
                 links.append("CodeGraph affected tests: " + listing)
             if nearby:
                 links.append("changed tests with a matching filename stem: " + ", ".join(f"`{test}`" for test in nearby))
