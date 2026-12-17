@@ -518,7 +518,7 @@ def nit_deviation_rows(job, round_number=None):
             if round_number is None or n == str(round_number) for item in items]
 
 
-def write(worktree, base_ref, round_dir, verdict, lcov_before, lcov_after):
+def write(worktree, base_ref, round_dir, verdict, lcov_before, lcov_after, *, passed_commit=None, passed_output=None):
     inputs = []
     revision = f"{base_ref}...HEAD"
     try:
@@ -528,7 +528,13 @@ def write(worktree, base_ref, round_dir, verdict, lcov_before, lcov_after):
         paths = None
     build = read_input(round_dir.parent / "build.md", "build.md", inputs)
     log = read_input(round_dir / "checks.log", "checks.log", inputs)
-    claims_lines, contradictions = claims(worktree, build, log, paths, inputs)
+    claims_lines, contradictions = claims(worktree, build, passed_output if passed_output is not None else log,
+                                          paths, inputs)
+    if passed_commit:
+        label = (f"Test results below use the saved full checks output from commit `{passed_commit}`."
+                 if passed_output is not None else
+                 f"Saved full checks output from commit `{passed_commit}` is unavailable.")
+        claims_lines.insert(0, label + "\n")
     coverage = coverage_records(worktree, lcov_before, lcov_after, inputs)
     indexed = (Path(worktree) / ".codegraph").is_dir()
     if not indexed:
@@ -610,6 +616,9 @@ def write(worktree, base_ref, round_dir, verdict, lcov_before, lcov_after):
     summary = [f"- Round gate: {verdict}.", claims_summary,
                f"- {source_count} changed source files identified, {untested} with no test link found.",
                f"- Changed-line coverage: {'LCOV records available' if coverage is not None else 'unavailable'}."]
+    if passed_commit:
+        summary.insert(1, f"- The round gate received Markdown-only changes and ran checks.sh with "
+                          f"`FACTORY_PASSED_COMMIT` from the full PASS at commit `{passed_commit}`.")
     try:
         job = jobfiles.read_job(round_dir.parent / "job.json")
     except INPUT_ERRORS:

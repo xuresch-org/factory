@@ -6711,6 +6711,66 @@ PY
   [[ $? == 37 ]]
 }
 
+t_heavy_check_interrupts_in_the_queue_and_during_publication() {
+  new_repo late-check-signal
+  set_config gate_reuse_builder true heavy_parallel 1
+  printf 'printf "%%s\\n" "${FACTORY_PASSED_COMMIT:-full}"\n' >> factory/checks.sh
+  commit_all
+  FACTORY_ROLE=builder FACTORY_BASE_REF=HEAD python3 - <<'PY'
+import json, os, select, signal, subprocess, sys
+from pathlib import Path
+from unittest.mock import patch
+sys.path.insert(0, "factory/bin")
+import gate
+import heavy
+
+root = Path.cwd()
+cmd = ["bash", str(gate.CHECKS)]
+runner = ["factory/bin/heavy", *cmd]
+log = root / "factory/jobs/_checks-runs.jsonl"
+
+def records():
+    return [json.loads(line) for line in log.read_text().splitlines()]
+
+subprocess.run(runner, check=True, timeout=5)
+full = records()[-1]
+with subprocess.Popen(["factory/bin/heavy", sys.executable, "-c", "print('held', flush=True); input()"],
+                      stdin=subprocess.PIPE, stdout=subprocess.PIPE) as holder:
+    try:
+        assert select.select([holder.stdout], [], [], 5)[0] and holder.stdout.readline() == b"held\n"
+        with subprocess.Popen(runner, stderr=subprocess.PIPE, stdout=subprocess.PIPE) as waiting:
+            assert select.select([waiting.stderr], [], [], 5)[0] and b"waiting for" in waiting.stderr.readline()
+            waiting.terminate()
+            assert waiting.wait(timeout=5) == 143 and waiting.stdout.read() == b""
+    finally:
+        holder.stdin.close()
+stopped = records()[-1]
+assert stopped["stopped"] and stopped["diagnostic_only"] and stopped["signal"] == "SIGTERM"
+assert "commit" not in stopped and "output" not in stopped
+if hasattr(signal, "sigtimedwait") and Path("/proc/self/cmdline").is_file():
+    assert stopped["signal_sender_pid"] == os.getpid() and "python3" in stopped["signal_sender_command"]
+(log.parent / "checks-runs.jsonl").write_text(log.read_text())
+assert gate.builder_pass(log.parent, root, full["commit"], full["base"])
+
+def stop_here(*args, **kwargs):
+    os.kill(os.getpid(), signal.SIGTERM)
+
+with patch.object(heavy, "markdown_pass", return_value=(full["commit"], "full\n")), \
+        patch.object(heavy, "save_builder_run", side_effect=stop_here):
+    count = len(records())
+    result = heavy.run(root, gate.CONFIG, cmd, role="builder")
+    assert result.returncode == 143 and len(records()) == count + 1
+    stopped = records()[-1]
+    assert stopped["stopped"] and stopped["signal"] == "SIGTERM" and stopped["exit_code"] == 143
+
+with patch.object(heavy, "prune_builder_logs", side_effect=stop_here):
+    result = heavy.run(root, gate.CONFIG, cmd, role="builder")
+    assert result.returncode == 143
+    stopped = records()[-1]
+    assert stopped["stopped"] and stopped["signal"] == "SIGTERM" and stopped["exit_code"] == 143
+PY
+}
+
 t_round_gate_reuses_builder() {
   new_repo builder-reuse; ticket 01 One
   set_config gate_reuse_builder true report '{"coverage_lcov":"target/lcov.info"}'
@@ -6798,14 +6858,24 @@ t_markdown_checks_use_full_ancestor() {
   set_config gate_reuse_builder true
   cat >> factory/checks.sh <<'SH'
 echo "${FACTORY_PASSED_COMMIT:-full}" >> "$RUNS"
+if [[ -z ${FACTORY_PASSED_COMMIT:-} ]]; then echo 'test_code.py::test_code PASSED'; fi
 SH
   commit_all
   local id wt dir root="$PWD" ancestor base
   export RUNS="$PWD/../starts"
-  id=$(to_build 01 low none) && build_commit "$id" code.py pass || return 1
+  id=$(to_build 01 low none) && build_commit "$id" code.py pass &&
+    build_commit "$id" test_code.py 'def test_code(): pass' || return 1
   wt="$PWD/.worktrees/$id"; dir="factory/jobs/$id/round-1"
   ancestor=$(git -C "$wt" rev-parse HEAD)
   base=$(git rev-parse HEAD)
+  local hook="$PWD/../transcript.jsonl" refusal status
+  for i in {1..52}; do touch "$wt/dirty-$i"; done
+  printf '{"message":{"content":"Job: %s."}}\n' "$id" > "$hook"
+  refusal=$(printf '{"agent_transcript_path":"%s"}\n' "$hook" | factory/bin/gate --hook 2>&1)
+  status=$?
+  rm "$wt"/dirty-*
+  [[ $status == 2 && $refusal == *'Commit or remove these changes'* && $refusal == *'2 more paths'* &&
+     $refusal != *'fails in your worktree'* ]] || return 1
   (cd "$wt" && FACTORY_JOB="$id" FACTORY_ROLE=builder FACTORY_PASSED_COMMIT=untrusted \
     "$root/factory/bin/heavy" bash "$root/factory/checks.sh") || return 1
   build_commit "$id" 'a file.md' markdown || return 1
@@ -6813,9 +6883,13 @@ SH
     return 1
   build_commit "$id" another.md markdown || return 1
   ready "$id"
+  printf '\n## Acceptance criteria\n1. [x] Code passes. Test: `test_code.py::test_code`\n' >> "factory/jobs/$id/build.md"
   J advance "$id" gate >/dev/null && factory/bin/gate "$id" >/dev/null &&
     grep -q "^PASSED_COMMIT: $ancestor$" "$dir/checks.md" &&
     grep -q "\"passed_commit\": \"$ancestor\"" "$dir/checks-runs.jsonl" &&
+    ! grep -q test_code.py "$dir/checks.log" &&
+    grep -q "saved full checks output from commit \`$ancestor\`" "$dir/report.md" &&
+    grep -q 'test_code.py::test_code.*seen in the gate log (case passed)' "$dir/report.md" &&
     factory/bin/gate "$id" --merge >/dev/null &&
     diff -u <(printf '%s\n' full "$ancestor" "$ancestor" full) "$RUNS" || return 1
   python3 - "$dir" "$wt" "$base" <<'PY'
@@ -6836,7 +6910,7 @@ def pass_for(*records, **settings):
     log.write_text("".join(json.dumps(run) + "\n" for run in records))
     return heavy.markdown_pass(log, tree, env, dict(identity, **settings), gate.CHECKS)
 
-assert pass_for(full, short) == full["commit"]
+assert pass_for(full, short) == (full["commit"], "test_code.py::test_code PASSED\n")
 assert not pass_for(short)
 assert not pass_for(full, base="changed")
 assert not pass_for(full, checks_sh="changed")
@@ -6860,9 +6934,49 @@ assert not pass_for(full)
 PY
   [[ $? == 0 ]] || return 1
   set_config gate_reuse_builder false
-  (cd "$wt" && touch dirty && FACTORY_JOB="$id" FACTORY_ROLE=builder \
+  (cd "$wt" && touch dirty && FACTORY_JOB="$id" FACTORY_ROLE=builder FACTORY_PASSED_COMMIT=untrusted \
     "$root/factory/bin/heavy" bash "$root/factory/checks.sh") &&
     [[ $(tail -1 "$RUNS") == full ]]
+}
+
+t_markdown_diff_rejects_non_document_modes() {
+  new_repo markdown-modes
+  printf 'first\n' > doc.md
+  ln -s x.txt link.md
+  commit_all
+  PYTHONDONTWRITEBYTECODE=1 python3 - <<'PY'
+import os, subprocess, sys
+from pathlib import Path
+sys.path.insert(0, "factory/bin")
+import heavy
+
+def git(*args):
+    return subprocess.check_output(["git", *args], text=True).strip()
+
+base = git("rev-parse", "HEAD")
+Path("doc.md").write_text("another line")
+git("commit", "-qam", "docs: edit Markdown")
+assert heavy.markdown_diff(".", os.environ, base, git("rev-parse", "HEAD"))
+
+def rejects():
+    git("commit", "-qm", "test: change Markdown mode")
+    assert not heavy.markdown_diff(".", os.environ, base, git("rev-parse", "HEAD"))
+    git("checkout", "--detach", base)
+
+git("update-index", "--chmod=+x", "doc.md")
+os.chmod("doc.md", 0o755)
+rejects()
+Path("link.md").unlink()
+Path("link.md").symlink_to("doc.md")
+git("add", "link.md")
+rejects()
+Path("doc.md").unlink()
+Path("doc.md").symlink_to("x.txt")
+git("add", "doc.md")
+rejects()
+git("update-index", "--add", "--cacheinfo", f"160000,{base},submodule.md")
+rejects()
+PY
 }
 
 t_checks_runs_record_gate_and_heavy_inputs() {

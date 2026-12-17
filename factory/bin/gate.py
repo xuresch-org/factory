@@ -407,7 +407,7 @@ def run_gate(job, merge):
     elif not merge and not (protected or commits):
         if saved := builder_pass(round_dir, worktree, commit, base_commit):
             reuse, log, lcov_before, lcov_after = saved
-    passed_commit = None
+    passed_commit, passed_output = None, None
     if reuse:
         code, seconds = 0, 0
         other, queued = None, 0
@@ -418,6 +418,8 @@ def run_gate(job, merge):
             lcov_before = coverage_snapshot(worktree, lcov)
         result = run_checks(job, base_ref, "merge" if merge else "round", allow_pass=not (protected or commits))
         passed_commit = result.passed_commit
+        if result.passed_output is not None:
+            passed_output = strip_ansi(result.passed_output)
         if not merge:
             lcov_after = coverage_snapshot(worktree, lcov)
         code, log, seconds = result.returncode, strip_ansi(result.stdout or ""), int(result.seconds)
@@ -427,7 +429,8 @@ def run_gate(job, merge):
     (round_dir / f"{name}.log").write_text(log)
     if not merge:
         try:
-            report_job.write(worktree, base_ref, round_dir, verdict, lcov_before, lcov_after)
+            report_job.write(worktree, base_ref, round_dir, verdict, lcov_before, lcov_after,
+                             passed_commit=passed_commit, passed_output=passed_output)
         except Exception as error:  # a report never changes the gate's verdict
             print(f"gate: couldn't write report.md: {error}", file=sys.stderr)
     lines = TAIL if verdict == "FAIL" else PASS_TAIL
@@ -488,6 +491,9 @@ def hook():
         job, branch=branch[1] if branch else None, cwd=Path.cwd())
     result = run_checks(job, base_ref, worktree=worktree)
     code, log = result.returncode, strip_ansi(result.stdout or "")
+    if result.refused:
+        print(log, file=sys.stderr)
+        sys.exit(2)
     if code != 0:
         tail = "\n".join(log.rstrip().splitlines()[-40:])
         print(f"factory/checks.sh fails in your worktree (exit {code}). The gate will reject this "
