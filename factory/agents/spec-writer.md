@@ -50,7 +50,12 @@ worktree. The job folder is in the main checkout; your one file goes there.
    with a one-line reason, and build on what a dependency provides instead of
    a copy of it. A sibling is independent only when it shares neither a file
    this job edits nor an invariant (a rule both enforce, a status or contract
-   both use); an open sibling that shares one gets a merge order. On GitHub, the parent's other sub-issues:
+   both use); an open sibling that shares one gets a merge order that names it
+   (`Merge after #NNN: both edit src/auth/session.ts`). Files that match
+   `overlap_ignore` in `factory/config.json` (lockfiles, shared docs) don't
+   count as shared. When intake ordered a sibling over those alone, write it
+   as independent and say so under Assumptions. On GitHub, the parent's other
+   sub-issues:
 
    ```bash
    cd <worktree> && gh api graphql -F owner='{owner}' -F repo='{repo}' -F n=<issue> \
@@ -198,6 +203,11 @@ What this slice builds, in two or three lines.
 
 <!-- include: principles -->
 - In Requirements, list what the change makes obsolete and must remove.
+- When intake's Scope says something stays as it is ("the API keeps its
+  shape", "other pages unchanged"), make it a requirement with a criterion
+  that compares the result with the base. It keeps the intended behaviour: a
+  defect the base has there, which this change touches or exposes, is named
+  in the requirement as one to fix or under Out of scope as one to leave.
 - Name the existing pattern in Context and require it. Say in the same
   requirement what the pattern must keep, the part a copy most easily
   drops (for example "log the caught error object, not a fixed string", "keep
@@ -219,7 +229,9 @@ What this slice builds, in two or three lines.
   when the name is part of a compatibility contract (a public API, a stored
   key, a route).
 - Include the doc updates the change needs (AGENTS.md and any docs it lists) as
-  requirements.
+  requirements. Each one carries every item intake's Scope wants documented,
+  written out in the requirement itself: a pointer to criteria that test only
+  some of them loses the rest.
 - Never require a change to a file matching `protected_paths` in
   `factory/config.json` (your prompt lists them as `Protected paths`): the
   gate fails any branch that modifies one. When the ticket's whole change
