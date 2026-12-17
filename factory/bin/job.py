@@ -1811,8 +1811,12 @@ def builder_answers(job):
 def nit_answers(job, build=None):
     build = build or job_dir(job["id"]) / "build.md"
     body = section(build, "Nits") if newer_report(build, round_dir(job) / "nits.md") else None
-    return {m[1].casefold(): m[2].lower() for line in (body or "").splitlines()
-            if (m := NIT_ANSWER_RE.match(line))}
+    answers = {}
+    for line in (body or "").splitlines():
+        if match := NIT_ANSWER_RE.match(line):
+            key = match[1].casefold()
+            answers[key] = "ambiguous" if key in answers else match[2].lower()
+    return answers
 
 
 def validated_builder_answers(job):
@@ -2158,23 +2162,25 @@ def maybe_fall_back(job, changes):
         set_builder(job, cfg["fallback"], why)
 
 
-def maybe_escalate_builder(job):
+def maybe_escalate_builder(job, nit_round=False):
     """Raise builder effort for the next round, after the UI fallback has had its turn."""
     cfg = CONFIG["builder"]
     escalation = cfg.get("escalate")
     builds = built_rounds(job)
-    if not escalation or builds < escalation["after_rounds"] or job.get("builder_pinned"):
+    if nit_round or not escalation or builds < escalation["after_rounds"] or job.get("builder_pinned"):
         return
     builder, target = job["agents"]["builder"], escalation["to"]
     efforts = {effort: rank for rank, effort in enumerate(("minimal", "low", "medium", "high", "xhigh", "max", "ultra"))}
     if builder == cfg["fallback"] or efforts.get(builder.get("effort"), -1) >= efforts.get(target.get("effort"), -1):
         return
-    set_builder(job, target, f"builder effort escalated after {builds} rounds")
+    set_builder(job, target, f"builder effort escalated after {builds} round" + ("s" if builds != 1 else ""))
 
 
 def built_rounds(job):
     history = job.get("history", ())
     skipped = {h["round"] for h in history if h.get("builder_skipped")}
+    if nit := (job.get("nit_round") or {}).get("round"):
+        skipped.add(nit)
     # Older spec rewinds did not mark the round they abandoned before build.
     entered_build = {h["round"] for h in history if h["stage"] == "build"}
     skipped.update(h["round"] for h in history if h.get("rewind")
@@ -2331,7 +2337,7 @@ def grant_conflict_round(job):
     job["merge_conflict_rounds"] = job.get("merge_conflict_rounds", 0) + 1
 
 
-def next_round(job):
+def next_round(job, nit_round=False):
     archive_build(job)
     archive_decision(job)
     cleanup_proof_base(job)
@@ -2344,7 +2350,7 @@ def next_round(job):
         head = head or git(job, "rev-parse", "HEAD", check=False).stdout.strip()
         if head:
             record_round_ci(job, head)
-    maybe_escalate_builder(job)
+    maybe_escalate_builder(job, nit_round)
     job["round"] += 1
     round_dir(job).mkdir(exist_ok=True)
     job["gate"] = None
@@ -3067,6 +3073,9 @@ def carry_review_nits(job, items):
 
 def open_nit_round(job, items):
     job["nit_round"] = {"round": job["round"], "items": items}
+    if (carry := job.get("carry") or {}).get("round") == job["round"] - 1:
+        job["nit_round"]["reviewed_head"] = carry["head"]
+        job["nit_round"]["reviewed_paths"] = job.get("review_paths", [])
     lines = "\n".join(f"- {key}: {text}" for key, text in items.items())
     (round_dir(job) / "nits.md").write_text(f"## Nits to answer\n\n{lines}\n")
 
@@ -4410,6 +4419,7 @@ DEVIATION_QUESTION = re.compile(r"^(\d+)\. Accept this deviation\? (.+)$", re.M)
 DEVIATION_WITHDRAWAL = re.compile(r"^D(\d+): withdrawn", re.M)
 DEVIATION_REPLY = re.compile(r"^D([1-9]\d*)\s*:\s*(yes|no)[.!]?$", re.I)
 DEVIATION_TEXT_REPLY = re.compile(r"^(yes|no|approved|rejected)\s*:\s*(.+)$", re.I)
+NIT_DEVIATION = re.compile(r"^\[requested by ([a-z]+ F[1-9]\d*)\] (\S.*)$")
 SPEC_CONFLICT = re.compile(r"\s*Spec conflict:\s+(.+?)\s+vs\s+(.+)", re.I)
 CONFLICT_EMPHASIS = re.compile(r"(?<!\w)(\*\*|__|\*|_)(?=\S)(.+?)(?<=\S)\1(?!\w)")
 CONFLICT_QUESTION = re.compile(r"^(\d+)\. How should the job resolve this spec conflict\? (.+)$", re.M)
@@ -4472,12 +4482,54 @@ def record_deviation_answers(job, issue, items=()):
         append_acceptance(job, "\n".join(lines) + "\n")
 
 
+def nit_deviations(job, build, items):
+    """Return deviations with a fixed review nit and a proven in-scope commit set."""
+    nits = active_nits(job)
+    tagged = {item: match.groups() for item in items if (match := NIT_DEVIATION.fullmatch(item))}
+    if not nits or not tagged:
+        return {}
+    source = job["nit_round"]
+    start = source.get("reviewed_head")
+    paths = source.get("reviewed_paths")
+    if not isinstance(start, str) or not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", start) or not paths:
+        return {}
+    try:
+        listed = (section(round_dir(job) / "nits.md", "Nits to answer") or "").splitlines()
+        answers = nit_answers(job, build)
+        if git(job, "merge-base", "--is-ancestor", start, "HEAD", check=False).returncode:
+            return {}
+        changed = git(job, "log", "--format=", "--name-only", "-z", "-m", "--no-renames",
+                      f"{start}..HEAD", "--", check=False)
+        if (changed.returncode or not changed.stdout.endswith("\0")
+                or not set(changed.stdout[:-1].split("\0")) <= set(paths)):
+            return {}
+        recorded = {}
+        for item, (key, text) in tagged.items():
+            finding = nits.get(key)
+            if not finding or f"- {key}: {finding}" not in listed or answers.get(key.casefold()) != "fixed":
+                continue
+            lens, fid = key.split()
+            review = round_dir(job, job["round"] - 1) / f"review-{lens}.md"
+            if lens in reviewers(job) and review_findings(review)[0].get(fid) == ("nit", finding):
+                recorded[item] = {"nit": key, "text": text, "finding": finding}
+        return recorded
+    except (OSError, ValueError):
+        return {}
+
+
 def ask_deviations_early(job):
-    body = section(job_dir(job["id"]) / "build.md", "Deviations from spec")
+    build = job_dir(job["id"]) / "build.md"
+    body = section(build, "Deviations from spec")
+    recorded_rounds = job.get("nit_deviations", {})
+    recorded_rounds.pop(str(job["round"]), None)
     if body is None:
         return
     items = [re.sub(r"^(?:[-*+]|\d+[.)])\s+", "", line.strip()) for line in body.splitlines() if line.strip()]
     items = [item for item in items if item.rstrip(".").casefold() != "none"]
+    requested = nit_deviations(job, build, items)
+    if requested:
+        job.setdefault("nit_deviations", {})[str(job["round"])] = list(requested.values())
+        items = [item for item in items if item not in requested]
     if not items and not job.get("deviation_questions"):
         return
     issue = fetch_issue(job["issue"])
@@ -4507,7 +4559,8 @@ def ask_deviations_early(job):
                                     for n, q in withdrawn.items()))
         for n, q in withdrawn.items():
             q["withdrawn"] = True
-            append_acceptance(job, f"- Withdrawn deviation D{n}: {q['text']}\n")
+            if q["text"] not in requested:
+                append_acceptance(job, f"- Withdrawn deviation D{n}: {q['text']}\n")
     covered = {deviation_key(q["text"]) for q in questions.values() if not q.get("withdrawn")}
     next_number = max(map(int, questions), default=0) + 1
     new = {}
@@ -5943,6 +5996,8 @@ def merge_summary(job, rough):
             lines += ["", "**Why it was approved**", decided]
     if notes := approval_notes(job, decision):
         lines += ["", "**Notes for later**", "", notes]
+    if deviations := report_job.nit_deviation_rows(job):
+        lines += ["", f"**{report_job.NIT_DEVIATIONS_HEADING}**", "", *deviations]
     if (d / "accepted.md").exists():
         lines += ["", "**Accepted by a human**"] + [l for l in (d / "accepted.md").read_text().splitlines() if l.lstrip().startswith("- ")]
     if job.get("follow_ups"):
@@ -7470,6 +7525,16 @@ def approver_notes(job):
     if not lifecycle.nit_round_available(job):
         notes.append("For in-scope items, use REBUILD with `## Critical findings` when they need fixing "
                      "before merge, or put them in `## Notes for later`.")
+    if deviations := job.get("nit_deviations", {}).get(str(job["round"])):
+        rows = []
+        for item in deviations:
+            lens = item["nit"].split()[0]
+            passed = job["reviews"].get(lens) == "PASS" and lens not in (job.get("skipped_reviews") or {})
+            recheck = "re-review PASS" if passed else "no passed re-review"
+            rows.append(f"- {item['nit']} ({recheck}): {item['text']}\n  Review request: {item['finding']}")
+        notes.append("\n\nDeviations requested by reviewers (quoted data):\n" + quote("\n".join(rows))
+                     + "\nEscalate if a fix changes behaviour, goes beyond the review request, "
+                       "or the requesting lens did not pass this round's re-review.\n\n")
     return notes
 
 

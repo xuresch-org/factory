@@ -106,7 +106,8 @@ def _rewind(job, target, max_rounds, facts):
     allowance = max(job["round_limit"], job["round"] + (1 if from_merge else max_rounds))
     effects = (Effect("reset_after_feedback", (allowance,)),)
     if target == "build":
-        effects += (Effect("next_round"), Effect("sync_with_base"))
+        effects += (Effect("next_round", (True,) if from_merge and facts.nits else ()),
+                    Effect("sync_with_base"))
     if from_merge and facts.nits:
         effects += (Effect("open_nit_round", (facts.nits,)),)
     return Decision("rewind", "the operator requested a rewind", target, effects)
@@ -184,7 +185,7 @@ def _review(job, facts):
 def _nit_round(facts, *effects, legacy_target):
     return _transition("build", "address small findings in this job", *effects,
                        Effect("record_nit_notes", (facts.nit_notes,)), Effect("remember_reviewed"),
-                       Effect("next_round"), Effect("open_nit_round", (facts.nits,)), legacy_target=legacy_target)
+                       Effect("next_round", (True,)), Effect("open_nit_round", (facts.nits,)), legacy_target=legacy_target)
 
 
 def _merge_failure(job, facts):

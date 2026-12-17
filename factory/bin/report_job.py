@@ -460,6 +460,14 @@ def refresh_idle_times(job_dir, history):
         return
 
 
+NIT_DEVIATIONS_HEADING = "Deviations requested by reviewers"
+
+
+def nit_deviation_rows(job, round_number=None):
+    return [f"- `{item['nit']}` (round {n}): {item['text']}" for n, items in job.get("nit_deviations", {}).items()
+            if round_number is None or n == str(round_number) for item in items]
+
+
 def write(worktree, base_ref, round_dir, verdict, lcov_before, lcov_after):
     inputs = []
     revision = f"{base_ref}...HEAD"
@@ -549,15 +557,17 @@ def write(worktree, base_ref, round_dir, verdict, lcov_before, lcov_after):
                f"- {source_count} changed source files identified, {untested} with no test link found.",
                f"- Changed-line coverage: {'LCOV records available' if coverage is not None else 'unavailable'}."]
     try:
-        history = jobfiles.read_job(round_dir.parent / "job.json").get("history") or []
+        job = jobfiles.read_job(round_dir.parent / "job.json")
     except INPUT_ERRORS:
-        history = []
+        job = {}
     parts = [("Summary", summary), ("Claims", claims_lines or ["No claims to list."]),
              ("Changed code", sources or ["No changed source files listed."]),
              ("Tests for the change", tests or ["No changed source files to link to tests."]),
              ("Coverage", covered or ["No changed-line coverage to list."]),
-             (IDLE_HEADING, idle_times(history)),
+             (IDLE_HEADING, idle_times(job.get("history") or [])),
              ("Inputs", [f"- {item}" for item in inputs] or ["All inputs available."])]
+    if deviations := nit_deviation_rows(job, round_dir.name.removeprefix("round-")):
+        parts.insert(-1, (NIT_DEVIATIONS_HEADING, deviations))
     report = f"REPORT: {claims_status}, {untested} untested\n\n"
     report += "\n\n".join(f"## {title}\n\n" + "\n".join(body) for title, body in parts) + "\n"
     (round_dir / "report.md").write_text(report, encoding="utf-8")

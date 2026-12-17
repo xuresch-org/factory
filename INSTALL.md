@@ -402,6 +402,18 @@ stack caches per checkout is rebuilt per job unless it is shared here. See
   with the filing rules they started with. When a human approves an
   escalation whose decision has no `## Follow-ups` section, intake and
   review suggestions appear under **Notes for later**.
+  Opening the nit round keeps the builder's effort. A later normal round
+  can still raise it. In a nit round, capture new screenshots only for pages
+  affected by its commits and cite the last screenshots for other pages.
+  Under `## Deviations from spec` in build.md, use
+  `- [requested by ui F1] <deviation and spec rule it departs from>` for a
+  deviation a reviewer asked for. Use the exact lens and finding ID from
+  this round's nits.md and answer it with `- ui F1: fixed: <what changed>`
+  under `## Nits`. If every path touched by the round's commits was in the
+  reviewed diff, the factory records the item in the report and merge
+  comment. The approver escalates if behaviour changed, the fix goes beyond
+  the nit, or the requesting lens did not pass the re-review. When the
+  factory cannot verify the attribution or file scope, it asks the human.
 - When intake accepts a smaller scope, each bullet under
   `## Left out of scope` becomes a `needs-triage` issue with its reason and
   open question. GitHub links it as a sub-issue. If the link fails or the

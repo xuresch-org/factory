@@ -5628,6 +5628,100 @@ t_in_diff_nit_returns_to_builder_and_reruns_only_its_lens() {
   check "no issue is filed for the nit" "$(rg --files .scratch/f/issues -g '*.md' | wc -l)" "1"
 }
 
+t_nit_round_keeps_effort_until_the_next_normal_round() {
+  new_repo nit-effort; ticket 01 One
+  builder_cfg escalate '{"after_rounds":1,"to":{"agent":"codex","model":"gpt-6.2-sol","effort":"xhigh"}}'
+  commit_all
+  local id d initial
+  id=$(to_build 01 low none) || return 1
+  initial=$(field "$id" "d['agents']['builder']['effort']")
+  d="factory/jobs/$id"
+  build_commit "$id" y.txt before && to_review "$id" || return 1
+  rv "$id" 1 code PASS "" "F1 [nit] y.txt:1 Shorten the label."
+  J advance "$id" approve >/dev/null &&
+  check "the nit round keeps the same effort" "$(field "$id" "d['round'], d['agents']['builder']['effort']")" \
+    "(2, '$initial')" || return 1
+  build_commit "$id" FAIL bad && built "$id" ""
+  printf '\n## Nits\n- code F1: fixed: Shortened the label.\n' >> "$d/build.md"
+  J advance "$id" gate >/dev/null || return 1
+  factory/bin/gate "$id" >/dev/null
+  [[ $? == 1 ]] && J advance "$id" build >/dev/null &&
+  check "a later ordinary round can escalate" "$(field "$id" "d['round'], d['agents']['builder']['effort']")" \
+    "(3, 'xhigh')" &&
+  check "effort counts only ordinary rounds" "$(field "$id" "d['builder_log'][-1]['why']")" "after 1 round"
+}
+
+t_review_requested_deviations_are_recorded_after_a_fixed_nit() {
+  new_gh_repo nit-deviations; gh_issue 1 Parent
+  local id d
+  id=$(gh_to_approve 1) || return 1
+  d="factory/jobs/$id"
+  rv "$id" 1 code PASS "" $'F1 [nit] y.txt:1 Shorten the label.\nF2 [nit] y.txt:1 Hide the control.'
+  J advance "$id" approve >/dev/null && build_commit "$id" y.txt after &&
+    git -C ".worktrees/$id" push -q && built "$id" "" || return 1
+  cat >> "$d/build.md" <<'MD'
+
+## Nits
+- code F1: fixed: Shortened the label.
+- code F2: disagree: The control stays visible.
+
+## Deviations from spec
+- [requested by code F1] Shortened the label despite the text freeze.
+- [requested by code F2] Hid the control despite the text freeze.
+- [requested by code F9] Changed a different label.
+- [requested by approver F1] Changed the timeout.
+MD
+  jobpy "
+from pathlib import Path
+import os
+import subprocess
+
+job = j.load('$id')
+build = Path('$d/build.md')
+item = '[requested by code F1] Shortened the label despite the text freeze.'
+nits = j.round_dir(job) / 'nits.md'
+original = nits.read_text()
+stamp = nits.stat()
+nits.write_text(original.replace('code F1:', 'code F3:'))
+assert not j.nit_deviations(job, build, [item])
+nits.write_text(original)
+os.utime(nits, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+tree = job['worktree']
+tip = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=tree, text=True).strip()
+try:
+    Path(tree, 'x.txt').write_text('outside reviewed diff')
+    subprocess.run(['git', 'commit', '-qam', 'fix(job): touch another file'], cwd=tree, check=True)
+    subprocess.run(['git', 'revert', '--no-edit', 'HEAD'], cwd=tree, check=True)
+    assert not j.nit_deviations(job, build, [item]), 'reverted paths still count'
+finally:
+    subprocess.run(['git', 'checkout', '--detach', tip], cwd=tree, check=True)
+    subprocess.run(['git', 'branch', '-f', job['branch'], tip], cwd=tree, check=True)
+    subprocess.run(['git', 'switch', job['branch']], cwd=tree, check=True)
+assert item in j.nit_deviations(job, build, [item])
+" || return 1
+  regate "$id" &&
+  check "recorded in report" "$(cat "$d/round-2/report.md")" \
+    $'## Deviations requested by reviewers\n\n- `code F1` (round 2): Shortened the label' &&
+  check "unconfirmed items ask the human" "$(cat "$GH_LOG")" \
+    $'1. Accept this deviation? [requested by code F2]' &&
+  check "an unknown nit asks the human" "$(cat "$GH_LOG")" '2. Accept this deviation? [requested by code F9]' &&
+  check "an approver item asks the human" "$(cat "$GH_LOG")" '3. Accept this deviation? [requested by approver F1]' &&
+  ! grep -q 'Accept this deviation? \[requested by code F1\]' "$GH_LOG" &&
+  [[ ! -e "$d/accepted.md" ]] || return 1
+  rv "$id" 2 code PASS "" "None."
+  J advance "$id" approve >/dev/null && J start "$id" approver >/dev/null &&
+  check "approver sees the request and a passed re-review" "$(cat "$SPECS")" \
+    $'code F1 (re-review PASS): Shortened the label despite the text freeze.\n>   Review request: y.txt:1 Shorten the label.' &&
+  check "approver is told when to escalate" "$(cat "$SPECS")" \
+    "Escalate if a fix changes behaviour, goes beyond the review request, or the requesting lens did not pass" || return 1
+  jobpy "
+job = j.load('$id')
+job['skipped_reviews'] = {'code': 'carried'}
+assert 'no passed re-review' in ' '.join(j.approver_notes(job))
+assert '**Deviations requested by reviewers**\n\n- \`code F1\` (round 2): Shortened the label' in j.merge_summary(job, [])
+"
+}
+
 t_nits_outside_the_diff_or_round_limit_become_merge_notes() {
   new_gh_repo nit-notes; gh_issue 1 Parent; set_config max_rounds 1
   local id d
