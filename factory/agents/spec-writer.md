@@ -52,8 +52,8 @@ worktree. The job folder is in the main checkout; your one file goes there.
    this job edits nor an invariant (a rule both enforce, a status or contract
    both use); an open sibling that shares one gets a merge order that names it
    (`Merge after #NNN: both edit src/auth/session.ts`). Files that match
-   `overlap_ignore` in `factory/config.json` (lockfiles, shared docs) don't
-   count as shared. When intake ordered a sibling over those alone, write it
+   `overlap_ignore` in `factory/config.json` don't count as shared, whatever
+   the list holds (a lockfile, for example). When intake ordered a sibling over those alone, write it
    as independent and say so under Assumptions. On GitHub, the parent's other
    sub-issues:
 

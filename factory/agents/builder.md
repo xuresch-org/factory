@@ -175,12 +175,13 @@ If a skill is missing on this machine, carry on without it.
   above", "everything else") names nothing, so a fix on a page the diff
   changes is no deviation under it. A fix for a critical finding (a
   `[critical]` review finding or the approver's) is never one. In a nit
-  round, a deviation that an item in `nits.md` asks for starts with that
-  item's name (`- [requested by ui F1] R8: the popover grows with its
+  round, a deviation that a reviewer's item in `nits.md` asks for (`ui F1`,
+  not `approver 1`) starts with that item's name (`- [requested by ui F1] R8: the popover grows with its
   content; why: …`), and the item is answered `fixed` under `## Nits`. The
   factory then records it instead of asking, as long as the round changes
   only files the reviewed diff already changed: make exactly the fix the
-  review asks for, with no other change in behaviour. The duty to list
+  review asks for, with no other change in behaviour. Keep the line word for
+  word in later rounds while the code still has the deviation. The duty to list
   a deviation holds for a change in a later round, after a pre-review finding, and for a departure you note in Self-review too. When
   the base already does what a requirement asks, write READY and record that
   as its deviation, not BLOCKED. An unlisted deviation the approver finds
@@ -262,8 +263,7 @@ Builds and test suites here can take many minutes. A command that hits your
 tool's time limit has not failed. Run long commands so they can finish: give
 them a long timeout, or start them in the background with output to a log file
 and wait for it. Logs, review output and drafts go into one folder you make
-with `mktemp -d`, outside the worktree: a stray file there makes the tree
-dirty. Run `git push` (its
+with `mktemp -d`: a stray file in the worktree makes the tree dirty. Run `git push` (its
 pre-push hook runs the checks) and `codex review` in the foreground, with a
 timeout long enough for them to finish, not through `nohup`, `setsid` or a
 background terminal: your session then stays in one turn, where a

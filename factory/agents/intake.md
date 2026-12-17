@@ -43,8 +43,8 @@ work that is worth that, scoped so it can land as one small pull request.
    both enforce, a status or contract both use); an open sibling that shares
    one gets a merge order that names it (`merge after #NNN: both edit
    src/auth/session.ts`). Files that match `overlap_ignore` in
-   `factory/config.json` (lockfiles, shared docs) don't count as shared: a
-   sibling with only those in common is independent. On GitHub:
+   `factory/config.json` don't count as shared, whatever the list holds (a
+   lockfile, for example): a sibling with only those in common is independent. On GitHub:
 
    ```bash
    cd <repo root> && gh api graphql -F owner='{owner}' -F repo='{repo}' -F n=<issue> \
