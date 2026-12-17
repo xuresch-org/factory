@@ -45,7 +45,6 @@ import fcntl
 import hashlib
 import fnmatch
 import json
-import math
 import os
 import re
 import subprocess
@@ -184,7 +183,7 @@ def commit_format(job, worktree, base_ref):
     return "\n".join(out)
 
 
-def run_checks(job, base_ref=None, mode="full", *, worktree=None):
+def run_checks(job, base_ref=None, mode="full", *, worktree=None, allow_pass=True):
     """Run checks.sh in a shared slot with its round, merge or full settings."""
     env = dict(os.environ, FACTORY_GATE=mode)
     wait_fd = env.pop("FACTORY_GATE_WAIT_FD", None)
@@ -192,7 +191,8 @@ def run_checks(job, base_ref=None, mode="full", *, worktree=None):
         env["FACTORY_BASE_REF"] = base_ref
     role = "builder" if mode == "full" else "gate"
     result = heavy.run(REPO, CONFIG, ["bash", str(CHECKS)], cwd=worktree or job["worktree"],
-                       env=env, job=job["id"], role=role, prefix="gate", capture=True, round_number=job["round"])
+                       env=env, job=job["id"], role=role, prefix="gate", capture=True, round_number=job["round"],
+                       allow_pass=allow_pass)
     if mode == "merge" and wait_fd is not None:
         with os.fdopen(int(wait_fd), "w") as wait:
             json.dump([result.waited, heavy.wait_blocker(result.blocked_by, job["id"])], wait)
@@ -266,7 +266,8 @@ def reusable(checks_md, commit, *, base_commit=None):
     """Reuse a round PASS with the same head and script. Within a round, the base must
     also match. At merge, the script must run the same checks as in a round."""
     got = jobfiles.checks(checks_md)
-    if got["verdict"] != "PASS" or got["commit"] != commit or got["checks_sh"] != checks_hash():
+    if (got["verdict"] != "PASS" or got["commit"] != commit or got["checks_sh"] != checks_hash()
+            or got["passed_commit"] is not None):
         return False
     if base_commit is not None:
         return got["base_commit"] == base_commit
@@ -274,8 +275,7 @@ def reusable(checks_md, commit, *, base_commit=None):
 
 
 def same_checks_across_modes():
-    return not any("FACTORY_GATE" in line for line in CHECKS.read_text().splitlines()
-                   if not line.lstrip().startswith("#"))
+    return heavy.same_checks_across_modes(CHECKS)
 
 
 def builder_pass(directory, worktree, commit, base):
@@ -287,39 +287,19 @@ def builder_pass(directory, worktree, commit, base):
         records = (directory / "checks-runs.jsonl").read_text().splitlines()
         for line in reversed(records):
             run = json.loads(line)
-            identity = run["commit"], run["base"], run["checks_sh"]
-            if not all(isinstance(value, str) and value for value in identity):
-                return None
-            if identity != (commit, base, script):
+            if heavy.checks_key(run) != (commit, base, script) or not heavy.completed_check(run):
                 continue
-            code = run["exit_code"]
-            if type(code) is not int:
+            if run["role"] != "builder" or not heavy.clean_tree(worktree, os.environ):
                 return None
-            if run.get("stopped") is True and code in (130, 143):
-                continue
-            if run.get("stopped") is not False:
-                return None
-            if code or run["role"] != "builder" or run["clean_before"] is not True or run["clean_after"] is not True:
-                return None
-            for number in (run["started_at"], run["duration_s"]):
-                if type(number) not in (int, float) or not math.isfinite(number) or number < 0:
-                    return None
-            if not heavy.clean_tree(worktree, os.environ):
-                return None
+            output = heavy.saved_checks(directory, run)
             after = heavy.coverage_state(worktree, CONFIG)
-            if run["coverage"] != json.dumps(after, default=str) or type(run["coverage_updated"]) is not bool:
+            if run["coverage"] != json.dumps(after, default=str):
                 return None
             before = (None, None, None) if run["coverage_updated"] else after
-            digest = run["output"]
-            if not re.fullmatch("[0-9a-f]{64}", digest):
-                return None
-            output = (directory / f"builder-{digest}.log").read_bytes()
-            if hashlib.sha256(output).hexdigest() != digest:
-                return None
             when = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(run["started_at"]))
             note = f"Reused builder's checks.sh PASS from {when} ({run['duration_s']:.2f}s, commit {commit[:7]})"
-            return note, strip_ansi(output.decode()), before, after
-    except (OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError):
+            return note, strip_ansi(output), before, after
+    except heavy.CHECKS_INPUT_ERRORS:
         return None
 
 
@@ -427,6 +407,7 @@ def run_gate(job, merge):
     elif not merge and not (protected or commits):
         if saved := builder_pass(round_dir, worktree, commit, base_commit):
             reuse, log, lcov_before, lcov_after = saved
+    passed_commit = None
     if reuse:
         code, seconds = 0, 0
         other, queued = None, 0
@@ -435,7 +416,8 @@ def run_gate(job, merge):
             report_config = CONFIG.get("report", {})
             lcov = report_config.get("coverage_lcov") if isinstance(report_config, dict) else None
             lcov_before = coverage_snapshot(worktree, lcov)
-        result = run_checks(job, base_ref, "merge" if merge else "round")
+        result = run_checks(job, base_ref, "merge" if merge else "round", allow_pass=not (protected or commits))
+        passed_commit = result.passed_commit
         if not merge:
             lcov_after = coverage_snapshot(worktree, lcov)
         code, log, seconds = result.returncode, strip_ansi(result.stdout or ""), int(result.seconds)
@@ -455,6 +437,9 @@ def run_gate(job, merge):
         f"Protected paths: {'changed: ' + ', '.join(protected) if protected else 'none changed'}",
         f"Commit {commit[:7]}" + (", synced with the latest main before merging" if merge else ""),
     ]
+    if passed_commit:
+        summary.append(f"Markdown-only changes since full checks.sh PASS at `{passed_commit}` "
+                       "(FACTORY_PASSED_COMMIT)")
     if commits:
         summary.append("Commit format: a commit subject or the PR title isn't Conventional Commits "
                        "(see `## Commit format`)")
@@ -469,6 +454,8 @@ def run_gate(job, merge):
         summary.append(f"The gate ran {waited} min after the job entered `gate`: that time went to "
                        f"waiting for the orchestrator, not to checks.sh ({seconds}s)")
     metadata = f"BASE_COMMIT: {base_commit}\n" if not merge else ""
+    if passed_commit:
+        metadata += f"PASSED_COMMIT: {passed_commit}\n"
     outcome = reuse or f"checks.sh exit {code} in {seconds}s"
     evidence = reuse or f"Exit {code} in {seconds}s"
     (round_dir / f"{name}.md").write_text(

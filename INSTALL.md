@@ -236,6 +236,16 @@ stack caches per checkout is rebuilt per job unless it is shared here. See
   when the commit, base commit and script match, the tree was clean before
   and after and is still clean, and the output is available. A later matching
   failure blocks reuse. Scripts that read `FACTORY_GATE` always run again.
+  Heavy refuses direct builder checks on a dirty worktree and prints the paths.
+  Heavy and the round gate may set `FACTORY_PASSED_COMMIT` to an ancestor that
+  passed a full run in this job with the same base and checks script. Every
+  changed path from that ancestor to HEAD must end in `.md`, including both
+  paths of a rename. If Markdown cannot affect your code checks, the script can
+  run `git diff --check "$FACTORY_PASSED_COMMIT" HEAD` and its Markdown checks.
+  Run the full checks when the variable is unset. The run log and checks.md
+  record the ancestor. The merge gate runs full checks after a shortened round
+  run. When checks stop on a signal, the run log records the signal name and
+  the sender PID and command line when available.
 - `heavy_parallel` sets how many gates, builds and test runs can run at
   once across this repo's worktrees on this machine. It defaults to 1, with
   `0` allowing unlimited commands. Updates carry over an existing

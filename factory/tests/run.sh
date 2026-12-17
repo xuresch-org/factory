@@ -6452,8 +6452,14 @@ assert "output" not in run("bash", "factory/checks.sh")
 assert "output" not in run(cwd=tree / "factory")
 assert "output" not in run(FACTORY_ROLE="reviewer")
 (tree / "dirty").touch()
-before = run(ACTION="clean")
-assert not before["clean_before"] and before["clean_after"] and "output" not in before
+(tree / "x.txt").write_text("changed")
+settings = dict(os.environ, FACTORY_JOB=job, FACTORY_ROLE="builder", ACTION="clean")
+history = (directory / "checks-runs.jsonl").read_bytes()
+refusal = subprocess.run([runner, "bash", script], cwd=tree, env=settings, capture_output=True, timeout=5)
+assert refusal.returncode == 2 and b"?? dirty" in refusal.stderr and b"M x.txt" in refusal.stderr, refusal
+assert (tree / "dirty").exists() and (directory / "checks-runs.jsonl").read_bytes() == history
+subprocess.run(["git", "restore", "x.txt"], cwd=tree, check=True)
+(tree / "dirty").unlink()
 after = run(ACTION="dirty")
 assert after["clean_before"] and not after["clean_after"] and "output" not in after
 (tree / "dirty").unlink()
@@ -6585,20 +6591,28 @@ t_heavy_builder_live_output() {
   printf 'echo ready; sleep 10\n' >> factory/checks.sh
   commit_all
   FACTORY_ROLE=builder python3 - <<'PY'
-import signal, subprocess, select
+import json, os, signal, subprocess, select
+from pathlib import Path
+
 for sig in (signal.SIGINT, signal.SIGTERM):
     with subprocess.Popen(["factory/bin/heavy", "bash", "factory/checks.sh"], stdout=subprocess.PIPE) as runner:
         assert select.select([runner.stdout], [], [], 3)[0]
         assert runner.stdout.readline() == b"ready\n"
         runner.send_signal(sig)
         assert runner.wait(timeout=4) == 128 + sig
+        run = json.loads(Path("factory/jobs/_checks-runs.jsonl").read_text().splitlines()[-1])
+        assert run["stopped"] and run["signal"] == sig.name, run
+        if hasattr(signal, "sigtimedwait") and Path("/proc/self/cmdline").is_file():
+            assert run["signal_sender_pid"] == os.getpid() and "python3" in run["signal_sender_command"], run
 PY
   [[ $? == 0 ]] || return 1
   [[ $(grep -c '"stopped": true' factory/jobs/_checks-runs.jsonl) == 2 ]] || return 1
   printf 'echo first; sleep 0.1; yes more\n' > factory/checks.sh
+  commit_all
   FACTORY_ROLE=builder timeout 5 factory/bin/heavy bash factory/checks.sh 2>../err | head -1
   [[ ${PIPESTATUS[0]} == 141 && ! -s ../err ]] || return 1
   echo 'exit 37' > factory/checks.sh
+  commit_all
   FACTORY_ROLE=builder factory/bin/heavy bash factory/checks.sh
   [[ $? == 37 ]]
 }
@@ -6646,7 +6660,7 @@ def reuse(*records):
 
 assert reuse(run)
 for key in ("commit", "base", "checks_sh", "role", "clean_before", "clean_after", "exit_code",
-            "started_at", "duration_s", "output", "stopped"):
+            "started_at", "duration_s", "output", "stopped", "passed_commit"):
     assert not reuse({k:v for k,v in run.items() if k != key}), key
 for key, value in dict(commit="slice", base="old", checks_sh="changed", role="reviewer",
                        clean_before=False, clean_after=False, exit_code=1, output="missing").items():
@@ -6683,6 +6697,78 @@ PY
   [[ $? == 0 ]] || return 1
   set_config gate_reuse_builder false
   factory/bin/gate "$id" >/dev/null && [[ $(wc -l < "$RUNS") == 2 ]]
+}
+
+t_markdown_checks_use_full_ancestor() {
+  new_repo markdown-ancestor; ticket 01 One
+  set_config gate_reuse_builder true
+  cat >> factory/checks.sh <<'SH'
+echo "${FACTORY_PASSED_COMMIT:-full}" >> "$RUNS"
+SH
+  commit_all
+  local id wt dir root="$PWD" ancestor base
+  export RUNS="$PWD/../starts"
+  id=$(to_build 01 low none) && build_commit "$id" code.py pass || return 1
+  wt="$PWD/.worktrees/$id"; dir="factory/jobs/$id/round-1"
+  ancestor=$(git -C "$wt" rev-parse HEAD)
+  base=$(git rev-parse HEAD)
+  (cd "$wt" && FACTORY_JOB="$id" FACTORY_ROLE=builder FACTORY_PASSED_COMMIT=untrusted \
+    "$root/factory/bin/heavy" bash "$root/factory/checks.sh") || return 1
+  build_commit "$id" 'a file.md' markdown || return 1
+  (cd "$wt" && FACTORY_JOB="$id" FACTORY_ROLE=builder "$root/factory/bin/heavy" bash "$root/factory/checks.sh") ||
+    return 1
+  build_commit "$id" another.md markdown || return 1
+  ready "$id"
+  J advance "$id" gate >/dev/null && factory/bin/gate "$id" >/dev/null &&
+    grep -q "^PASSED_COMMIT: $ancestor$" "$dir/checks.md" &&
+    grep -q "\"passed_commit\": \"$ancestor\"" "$dir/checks-runs.jsonl" &&
+    factory/bin/gate "$id" --merge >/dev/null &&
+    diff -u <(printf '%s\n' full "$ancestor" "$ancestor" full) "$RUNS" || return 1
+  python3 - "$dir" "$wt" "$base" <<'PY'
+import json, os, subprocess, sys
+from pathlib import Path
+sys.path.insert(0, "factory/bin")
+import gate
+import heavy
+
+directory, tree = map(Path, sys.argv[1:3])
+log = directory / "checks-runs.jsonl"
+runs = [json.loads(line) for line in log.read_text().splitlines()]
+full, short = runs[:2]
+env = dict(os.environ, FACTORY_BASE_REF=sys.argv[3])
+identity = heavy.checks_identity(gate.CHECKS, tree, env)
+
+def pass_for(*records, **settings):
+    log.write_text("".join(json.dumps(run) + "\n" for run in records))
+    return heavy.markdown_pass(log, tree, env, dict(identity, **settings), gate.CHECKS)
+
+assert pass_for(full, short) == full["commit"]
+assert not pass_for(short)
+assert not pass_for(full, base="changed")
+assert not pass_for(full, checks_sh="changed")
+assert not pass_for(full, dict(full, exit_code=1))
+for key in ("clean_before", "clean_after", "passed_commit", "output"):
+    assert not pass_for({k: v for k, v in full.items() if k != key}), key
+output = directory / f"builder-{full['output']}.log"
+old = output.read_bytes()
+output.write_bytes(b"corrupt")
+assert not pass_for(full)
+output.write_bytes(old)
+log.write_text(json.dumps(full) + "\n{")
+assert not heavy.markdown_pass(log, tree, env, identity, gate.CHECKS)
+other = directory.with_name("round-2")
+other.mkdir()
+assert pass_for(full) == heavy.markdown_pass(other / log.name, tree, env, identity, gate.CHECKS)
+subprocess.run(["git", "mv", "code.py", "code.md"], cwd=tree, check=True)
+subprocess.run(["git", "commit", "-qm", "docs(job): rename code"], cwd=tree, check=True)
+identity = heavy.checks_identity(gate.CHECKS, tree, env)
+assert not pass_for(full)
+PY
+  [[ $? == 0 ]] || return 1
+  set_config gate_reuse_builder false
+  (cd "$wt" && touch dirty && FACTORY_JOB="$id" FACTORY_ROLE=builder \
+    "$root/factory/bin/heavy" bash "$root/factory/checks.sh") &&
+    [[ $(tail -1 "$RUNS") == full ]]
 }
 
 t_checks_runs_record_gate_and_heavy_inputs() {

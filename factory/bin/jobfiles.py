@@ -206,4 +206,4 @@ def checks(path):
     except (OSError, UnicodeDecodeError):
         pass
     return {"verdict": v, "commit": h.get("COMMIT"), "checks_sh": h.get("CHECKS_SH"),
-            "base_commit": h.get("BASE_COMMIT")}
+            "base_commit": h.get("BASE_COMMIT"), "passed_commit": h.get("PASSED_COMMIT")}
