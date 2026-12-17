@@ -6977,6 +6977,7 @@ def pass_for(*records, **settings):
 
 assert pass_for(full, short) == (full["commit"], "test_code.py::test_code PASSED\n")
 assert not pass_for(short)
+assert not pass_for(full, None)
 assert not pass_for(full, base="changed")
 assert not pass_for(full, checks_sh="changed")
 assert not pass_for(full, dict(full, exit_code=1))

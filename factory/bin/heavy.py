@@ -237,7 +237,7 @@ def same_checks_across_modes(script):
 
 
 def checks_key(run):
-    if run.get("diagnostic_only") is True and not completed_check(run):
+    if stopped_diagnostic(run):
         return None
     key = run["commit"], run["base"], run["checks_sh"]
     if not all(isinstance(value, str) and value for value in key):
@@ -250,6 +250,10 @@ def completed_check(run):
     if type(code) is not int or type(run["stopped"]) is not bool:
         raise ValueError("invalid checks exit")
     return not (run["stopped"] and code in (130, 143))
+
+
+def stopped_diagnostic(run):
+    return isinstance(run, dict) and run.get("diagnostic_only") is True and not completed_check(run)
 
 
 def saved_checks(directory, run):
@@ -428,7 +432,7 @@ def prune_builder_logs(log, directory):
     for line in log:
         try:
             run = json.loads(line)
-            if run.get("diagnostic_only") is True and not completed_check(run):
+            if stopped_diagnostic(run):
                 continue
             key = run["commit"], run["base"], run["checks_sh"]
             digest = run.get("output")
