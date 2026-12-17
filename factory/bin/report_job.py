@@ -514,8 +514,30 @@ NIT_DEVIATIONS_HEADING = "Deviations requested by reviewers"
 
 
 def nit_deviation_rows(job, round_number=None):
-    return [f"- `{item['nit']}` (round {n}): {item['text']}" for n, items in job.get("nit_deviations", {}).items()
-            if round_number is None or n == str(round_number) for item in items]
+    rows = {}
+    for n, items in job.get("nit_deviations", {}).items():
+        if round_number is not None and n != str(round_number):
+            continue
+        for item in items:
+            origin = item.get("carried_from")
+            carried = f", carried from round {origin}" if origin is not None else ""
+            rows[(origin or int(n), item["nit"], item["text"])] = (
+                f"- `{item['nit']}` (round {n}{carried}): {item['text']}")
+    return list(rows.values())
+
+
+def refresh_nit_deviations(round_dir, job):
+    """Relabel the nit evidence in a report copied when CI recovered."""
+    path = round_dir / "report.md"
+    try:
+        old = path.read_text(encoding="utf-8")
+        rows = "\n".join(nit_deviation_rows(job, job["round"]))
+        section = f"## {NIT_DEVIATIONS_HEADING}\n\n{rows}\n"
+        pattern = rf"^## {NIT_DEVIATIONS_HEADING}\n[\s\S]*?(?=^## |\Z)"
+        report, replaced = re.subn(pattern, lambda _: section + "\n", old, count=1, flags=re.M)
+        path.write_text(report if replaced else old.rstrip() + "\n\n" + section, encoding="utf-8")
+    except INPUT_ERRORS:
+        return
 
 
 def write(worktree, base_ref, round_dir, verdict, lcov_before, lcov_after, *, passed_commit=None, passed_output=None):

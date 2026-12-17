@@ -420,9 +420,12 @@ stack caches per checkout is rebuilt per job unless it is shared here. See
   this round's nits.md and answer it with `- ui F1: fixed: <what changed>`
   under `## Nits`. If every path touched by the round's commits was in the
   reviewed diff, the factory records the item in the report and merge
-  comment. The approver escalates if behaviour changed, the fix goes beyond
-  the nit, or the requesting lens did not pass the re-review. When the
-  factory cannot verify the attribution or file scope, it asks the human.
+  comment. Later rounds carry the unchanged line when the requesting lens
+  passed its re-review. If the nit round ended before re-review, the next
+  round carries the line and requires that lens to review it. The approver
+  escalates if behaviour changed, the fix goes beyond the nit, or there is
+  no passed re-review. The factory asks the human about reworded deviations,
+  failed re-reviews, and items whose attribution or file scope it cannot verify.
 - When intake accepts a smaller scope, each bullet under
   `## Left out of scope` becomes a `needs-triage` issue with its reason and
   open question. GitHub links it as a sub-issue. If the link fails or the

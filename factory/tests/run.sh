@@ -5667,6 +5667,7 @@ t_review_requested_deviations_are_recorded_after_a_fixed_nit() {
 
 ## Deviations from spec
 - [requested by code F1] Shortened the label despite the text freeze.
+- [requested by code F1] Updated the accessible name despite the text freeze.
 - [requested by code F2] Hid the control despite the text freeze.
 - [requested by code F9] Changed a different label.
 - [requested by approver F1] Changed the timeout.
@@ -5713,12 +5714,76 @@ assert item in j.nit_deviations(job, build, [item])
   check "approver sees the request and a passed re-review" "$(cat "$SPECS")" \
     $'code F1 (re-review PASS): Shortened the label despite the text freeze.\n>   Review request: y.txt:1 Shorten the label.' &&
   check "approver is told when to escalate" "$(cat "$SPECS")" \
-    "Escalate if a fix changes behaviour, goes beyond the review request, or the requesting lens did not pass" || return 1
+    "Escalate if a fix changes behaviour, goes beyond the review request, or the requesting lens has no passed" || return 1
   jobpy "
+from copy import deepcopy
+from unittest.mock import patch
+
 job = j.load('$id')
-job['skipped_reviews'] = {'code': 'carried'}
-assert 'no passed re-review' in ' '.join(j.approver_notes(job))
+unreviewed = deepcopy(job)
+unreviewed.pop('nit_deviation_reviews')
+unreviewed['skipped_reviews'] = {'code': 'carried'}
+assert 'code F1 (no passed re-review' in ' '.join(j.approver_notes(unreviewed))
 assert '**Deviations requested by reviewers**\n\n- \`code F1\` (round 2): Shortened the label' in j.merge_summary(job, [])
+
+third = deepcopy(job)
+third.update(round=3, reviews={}, skipped_reviews={})
+third.pop('deviation_questions')
+j.round_dir(third).mkdir()
+build = j.job_dir(third['id']) / 'build.md'
+label = '[requested by code F1] Shortened the label despite the text freeze.'
+name = '[requested by code F1] Updated the accessible name despite the text freeze.'
+reworded = label.replace('Shortened', 'Renamed')
+review = j.round_dir(job) / 'review-code.md'
+original = review.read_text()
+
+def ask(state, *items):
+    build.write_text('STATUS: READY\n\n## Deviations from spec\n' + ''.join('- ' + item + '\n' for item in items))
+    with patch.object(j, 'fetch_issue', return_value={'comments': []}), patch.object(j.TICKETS, 'comment'), \
+            patch.object(j, 'notify'):
+        j.ask_deviations_early(state)
+    return [q['text'] for q in state.get('deviation_questions', {}).values()]
+
+passed = deepcopy(third)
+assert ask(passed, label, name, reworded) == [reworded]
+assert [item['carried_from'] for item in passed['nit_deviations']['3']] == [2, 2]
+passed.update(reviews={'code': 'PASS'}, skipped_reviews={'code': 'previous PASS'})
+notes = ' '.join(j.approver_notes(passed))
+assert 're-review PASS in round 2, carried from round 2' in notes and 'code F1 (no passed re-review' not in notes
+assert 'round 3, carried from round 2' in j.merge_summary(passed, [])
+assert 'round 3, carried from round 2' in ' '.join(j.report_job.nit_deviation_rows(passed, 3))
+
+recovered = deepcopy(third)
+head = recovered['review_head']
+recovered['carry'] = {'round': 2, 'head': head, 'passed': ['code']}
+with patch.object(j, 'open_approval'), patch.object(j, 'finish_transition'), patch.object(j, 'save'), \
+        patch.object(j, 'sync'):
+    j.resume_after_ci(recovered, j.round_dir(job), head, False)
+assert 'round 3, carried from round 2' in (j.round_dir(recovered) / 'report.md').read_text()
+
+failed = deepcopy(third)
+failed['nit_deviation_reviews']['2']['code'] = 'CHANGES'
+assert ask(failed, label) == [label]
+assert '3' not in failed['nit_deviations']
+
+pending = deepcopy(third)
+pending.pop('nit_deviation_reviews')
+review.unlink()
+try:
+    assert not ask(pending, label)
+    assert pending['nit_deviations']['3'][0]['carried_from'] == 2
+    assert 'code F1 (no passed re-review' in ' '.join(j.approver_notes(pending))
+    head = j.git(pending, 'rev-parse', 'HEAD').stdout.strip()
+    with patch.object(j, 'rerun_lenses', return_value=set()), patch.object(j, 'record_diff'):
+        j.open_review(pending, head)
+    assert pending['reviews']['code'] == 'pending' and 'code' not in pending['skipped_reviews']
+    j.record_review_verdicts(pending, {'code': 'PASS'})
+    assert 're-review PASS, carried from round 2' in ' '.join(j.approver_notes(pending))
+    pending.update(round=4, reviews={'code': 'PASS'}, skipped_reviews={'code': 'previous PASS'})
+    assert not ask(pending, label)
+    assert 're-review PASS in round 3, carried from round 2' in ' '.join(j.approver_notes(pending))
+finally:
+    review.write_text(original)
 "
 }
 
